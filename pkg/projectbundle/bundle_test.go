@@ -61,8 +61,9 @@ func TestLoadRejectsUnsafeBundleFilePathsBeforeWriting(t *testing.T) {
 
 func TestLoadRejectsAliasedBundleFilePathsBeforeWriting(t *testing.T) {
 	tests := []struct {
-		name  string
-		files map[string]string
+		name      string
+		files     map[string]string
+		wantError string
 	}{
 		{
 			name: "case folded files",
@@ -86,9 +87,61 @@ func TestLoadRejectsAliasedBundleFilePathsBeforeWriting(t *testing.T) {
 			},
 		},
 		{
+			name: "case folded parent directories",
+			files: map[string]string{
+				"assets/Feature/a.txt": projectbundle.EncodeFile([]byte("a")),
+				"assets/feature/b.txt": projectbundle.EncodeFile([]byte("b")),
+			},
+		},
+		{
+			name: "unicode normalized parent directories",
+			files: map[string]string{
+				"assets/caf\u00e9/a.txt":  projectbundle.EncodeFile([]byte("a")),
+				"assets/cafe\u0301/b.txt": projectbundle.EncodeFile([]byte("b")),
+			},
+		},
+		{
+			name:      "windows short name parent directory",
+			wantError: "invalid bundle file path",
+			files: map[string]string{
+				"assets/PROGRAM FILES/a.txt": projectbundle.EncodeFile([]byte("a")),
+				"assets/progra~1/b.txt":      projectbundle.EncodeFile([]byte("b")),
+			},
+		},
+		{
+			name:      "windows numbered short name parent directory",
+			wantError: "invalid bundle file path",
+			files: map[string]string{
+				"assets/PROGRAM FILES/a.txt": projectbundle.EncodeFile([]byte("a")),
+				"assets/PROGRAM FOO/b.txt":   projectbundle.EncodeFile([]byte("b")),
+				"assets/progra~2/c.txt":      projectbundle.EncodeFile([]byte("c")),
+			},
+		},
+		{
+			name: "exact file and directory prefix",
+			files: map[string]string{
+				"assets/feature":       projectbundle.EncodeFile([]byte("file")),
+				"assets/feature/a.txt": projectbundle.EncodeFile([]byte("nested")),
+			},
+		},
+		{
+			name: "normalized file and directory prefix",
+			files: map[string]string{
+				"assets/Feature":       projectbundle.EncodeFile([]byte("file")),
+				"assets/feature/a.txt": projectbundle.EncodeFile([]byte("nested")),
+			},
+		},
+		{
 			name: "generated go mod",
 			files: map[string]string{
 				"GO.MOD": projectbundle.EncodeFile([]byte("module attacker\n")),
+			},
+		},
+		{
+			name:      "generated plugin main short name",
+			wantError: "invalid bundle file path",
+			files: map[string]string{
+				"PLUGIN~1.GO": projectbundle.EncodeFile([]byte("package main\n")),
 			},
 		},
 		{
@@ -123,8 +176,12 @@ func TestLoadRejectsAliasedBundleFilePathsBeforeWriting(t *testing.T) {
 
 			loader := projectbundle.NewLoader(cacheDir, "")
 			_, err := loader.Load("aliased-path-test", bundle)
-			if err == nil || !strings.Contains(err.Error(), "bundle file path collision") {
-				t.Fatalf("Load() error = %v, want bundle file path collision", err)
+			wantError := test.wantError
+			if wantError == "" {
+				wantError = "bundle file path collision"
+			}
+			if err == nil || !strings.Contains(err.Error(), wantError) {
+				t.Fatalf("Load() error = %v, want %s", err, wantError)
 			}
 			if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
 				t.Fatalf("cache directory was created before rejecting aliases: %v", statErr)
@@ -174,8 +231,11 @@ func TestLoadProjectBundle(t *testing.T) {
 		ModulePath:  "gonvexapp/test-project",
 		PackageName: "app",
 		Files: map[string]string{
-			"app/register.go":     projectbundle.EncodeFile(source),
-			"migrations/0001.sql": projectbundle.EncodeFile([]byte("SELECT 1;\n")),
+			"app/register.go":              projectbundle.EncodeFile(source),
+			"assets/feature/one/data.txt":  projectbundle.EncodeFile([]byte("one")),
+			"assets/feature/two/data.txt":  projectbundle.EncodeFile([]byte("two")),
+			"migrations/nested/0001.sql":   projectbundle.EncodeFile([]byte("SELECT 1;\n")),
+			"migrations/nested/README.txt": projectbundle.EncodeFile([]byte("migration")),
 		},
 	}
 	bundle.Hash = projectbundle.HashFiles(bundle.Files)

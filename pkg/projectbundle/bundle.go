@@ -237,52 +237,112 @@ type bundlePathReservation struct {
 
 func preflightBundlePaths(files map[string]string, hash string) (map[string]string, error) {
 	localized := make(map[string]string, len(files))
-	reservations := []bundlePathReservation{
-		{key: bundlePathKey("app"), path: "app", directory: true},
-		{key: bundlePathKey("go.mod"), path: "go.mod"},
-		{key: bundlePathKey("plugin_main.go"), path: "plugin_main.go"},
+	reservations := newBundlePathReservations()
+	generated := []bundlePathReservation{
+		{path: "app", directory: true},
+		{path: "go.mod"},
+		{path: "plugin_main.go"},
 	}
 	if hash != "" {
-		reservations = append(reservations, bundlePathReservation{
-			key:  bundlePathKey("gonvex_project_" + safeHashPrefix(hash) + ".so"),
-			path: "compiled plugin output",
+		generated = append(generated, bundlePathReservation{
+			path: "gonvex_project_" + safeHashPrefix(hash) + ".so",
 		})
+	}
+	for _, reservation := range generated {
+		if err := reservations.add(reservation); err != nil {
+			return nil, err
+		}
 	}
 	for _, relPath := range sortedKeys(files) {
 		localPath, err := localBundlePath(relPath)
 		if err != nil {
 			return nil, fmt.Errorf("invalid bundle file path %q: %w", relPath, err)
 		}
-		// app is a generated directory and its descendants must use that exact
-		// raw prefix. A case-folded alias such as APP/evil.go is a sibling on
-		// Linux but overwrites app/evil.go on case-insensitive hosts, allowing
-		// the same signed bundle to compile different source by platform.
-		if strings.HasPrefix(bundlePathKey(relPath), bundlePathKey("app")+"/") && !strings.HasPrefix(relPath, "app/") {
-			return nil, fmt.Errorf("bundle file path collision between %q and %q", "app", relPath)
+		segments := strings.Split(relPath, "/")
+		for index := range segments {
+			prefix := strings.Join(segments[:index+1], "/")
+			if err := reservations.add(bundlePathReservation{
+				path:      prefix,
+				directory: index < len(segments)-1,
+			}); err != nil {
+				return nil, err
+			}
 		}
 		localized[relPath] = localPath
-		reservations = append(reservations, bundlePathReservation{
-			key:  bundlePathKey(relPath),
-			path: relPath,
-		})
-	}
-	sort.Slice(reservations, func(i, j int) bool {
-		if reservations[i].key != reservations[j].key {
-			return reservations[i].key < reservations[j].key
-		}
-		return reservations[i].path < reservations[j].path
-	})
-	for index := 1; index < len(reservations); index++ {
-		previous := reservations[index-1]
-		current := reservations[index]
-		if previous.key == current.key {
-			return nil, fmt.Errorf("bundle file path collision between %q and %q", previous.path, current.path)
-		}
-		if !previous.directory && strings.HasPrefix(current.key, previous.key+"/") {
-			return nil, fmt.Errorf("bundle file path collision between %q and %q", previous.path, current.path)
-		}
 	}
 	return localized, nil
+}
+
+type bundlePathReservations struct {
+	canonical map[string]bundlePathReservation
+}
+
+func newBundlePathReservations() *bundlePathReservations {
+	return &bundlePathReservations{
+		canonical: map[string]bundlePathReservation{},
+	}
+}
+
+func (reservations *bundlePathReservations) add(candidate bundlePathReservation) error {
+	candidate.key = bundlePathKey(candidate.path)
+	if existing, ok := reservations.canonical[candidate.key]; ok {
+		// Multiple files commonly share the exact same parent directory. Only
+		// that exact directory spelling and type may reuse a reservation.
+		if existing.path == candidate.path && existing.directory && candidate.directory {
+			return nil
+		}
+		return bundlePathCollision(existing.path, candidate.path)
+	}
+	reservations.canonical[candidate.key] = candidate
+	return nil
+}
+
+func bundlePathCollision(left string, right string) error {
+	if right < left {
+		left, right = right, left
+	}
+	return fmt.Errorf("bundle file path collision between %q and %q", left, right)
+}
+
+func isWindowsShortNameAlias(segment string) bool {
+	base := segment
+	extension := ""
+	if dot := strings.LastIndexByte(segment, '.'); dot >= 0 {
+		base = segment[:dot]
+		extension = segment[dot+1:]
+	}
+	tilde := strings.LastIndexByte(base, '~')
+	if tilde < 1 || tilde > 6 || tilde == len(base)-1 {
+		return false
+	}
+	if !isWindowsShortNameComponent(base[:tilde], 6) || (extension != "" && !isWindowsShortNameComponent(extension, 3)) {
+		return false
+	}
+	for index := tilde + 1; index < len(base); index++ {
+		if base[index] < '0' || base[index] > '9' || index == tilde+1 && base[index] == '0' {
+			return false
+		}
+	}
+	return true
+}
+
+func isWindowsShortNameComponent(component string, maxLength int) bool {
+	if component == "" || len(component) > maxLength {
+		return false
+	}
+	for index := 0; index < len(component); index++ {
+		if !isWindowsShortNameByte(component[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWindowsShortNameByte(character byte) bool {
+	if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' {
+		return true
+	}
+	return strings.ContainsRune("$%'-_@~`!(){}^#&", rune(character))
 }
 
 func localBundlePath(relPath string) (string, error) {
@@ -308,6 +368,12 @@ func localBundlePath(relPath string) (string, error) {
 		// those aliases before a segment such as ".. " can become traversal.
 		if strings.HasSuffix(segment, " ") || strings.HasSuffix(segment, ".") {
 			return "", fmt.Errorf("path segment has a trailing space or period")
+		}
+		// A literal DOS 8.3 name may resolve to a different long-name sibling
+		// depending on filesystem settings and creation order. Reject the alias
+		// syntax on every host so one signed bundle has one path identity.
+		if isWindowsShortNameAlias(segment) {
+			return "", fmt.Errorf("path segment is a Windows short-name alias")
 		}
 	}
 	localized, err := filepath.Localize(relPath)
