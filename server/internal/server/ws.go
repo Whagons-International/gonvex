@@ -933,10 +933,10 @@ func (c *wsConn) revalidateAppAuth(ctx context.Context) error {
 			c.mu.Unlock()
 			return fmt.Errorf("tenant permissions changed")
 		}
+		// Revalidation must preserve the same signed identity exposed at socket
+		// admission; replacing it with the profile email would silently revoke a
+		// valid developer session after the first membership refresh.
 		c.user = &gonvex.User{ID: identity.Subject, Email: identity.Email}
-		if membership.Email != "" {
-			c.user.Email = membership.Email
-		}
 		c.authCheckedAt = time.Now()
 		c.firebaseAuth.ExpiresAt = identity.ExpiresAt
 		c.mu.Unlock()

@@ -72,10 +72,11 @@ func (s *Server) authenticateSocketWithState(ctx context.Context, projectID stri
 		if err != nil {
 			return socketAuthentication{}, err
 		}
+		// Keep the signed Firebase email in the application identity. The stored
+		// membership email can legitimately differ (for example, a private
+		// profile address), while application developer gates must re-check the
+		// exact verified email that the runtime admitted against developerEmails.
 		user := &gonvex.User{ID: identity.Subject, Email: identity.Email}
-		if membership.Email != "" {
-			user.Email = membership.Email
-		}
 		return socketAuthentication{
 			User: user, Permissions: membership.Permissions, ProjectID: projectID, TenantID: tenant,
 			Firebase: &firebaseSocketAuthContext{

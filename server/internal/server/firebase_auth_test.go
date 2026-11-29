@@ -562,7 +562,7 @@ func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
 	developer, _, _, _, err := runtime.authenticateSocket(
 		context.Background(), runtimeProject, "", signer.token(t, developerClaims), "tenant-b",
 	)
-	if err != nil || developer.ID != "developer-subject" {
+	if err != nil || developer.ID != "developer-subject" || developer.Email != "developer@example.test" {
 		t.Fatalf("explicit whitelisted developer exception was not preserved: user=%#v err=%v", developer, err)
 	}
 	if _, err := db.Exec(`DELETE FROM "developerEmails" WHERE email = 'developer@example.test'`); err != nil {
@@ -693,6 +693,47 @@ func TestFirebaseExpiryAndPermissionChangeInvalidateLiveAndCachedState(t *testin
 	secondDirective := runtime.queryCacheDirective(second.ProjectID, second.TenantID, callerContext{user: second.User, permissions: second.Permissions})
 	if firstDirective.Scope == secondDirective.Scope || firstDirective.SyncScope == secondDirective.SyncScope {
 		t.Fatal("changed Firebase permissions reused a prior query or sync resume scope")
+	}
+}
+
+func TestFirebaseSocketPreservesSignedEmailAcrossMembershipProfileMismatch(t *testing.T) {
+	signer := newFirebaseTestSigner(t)
+	runtime := New(config.Config{
+		RequireAuth: true, FirebaseProjectID: "firebase-project", FirebaseJWKSURL: signer.jwks.URL,
+	})
+	runtime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, identity firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		return &firebaseTenantMembership{
+			UserID: "developer-row", FirebaseUID: identity.Subject,
+			Email: "private-profile@example.test", Permissions: map[string]any{"globalRoles": []any{"developer"}},
+		}, nil
+	}
+	claims := validFirebaseClaims("firebase-project")
+	claims["sub"] = "developer-uid"
+	claims["email"] = "signed-developer@example.test"
+
+	authentication, err := runtime.authenticateSocketWithState(
+		context.Background(), "project-a", "", signer.token(t, claims), "tenant-a",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authentication.User.ID != "developer-uid" || authentication.User.Email != "signed-developer@example.test" {
+		t.Fatalf("application identity = %#v, want signed Firebase subject and email", authentication.User)
+	}
+	if authentication.Firebase == nil || authentication.Firebase.MembershipUserID != "developer-row" {
+		t.Fatalf("membership revalidation context = %#v", authentication.Firebase)
+	}
+	connection := &wsConn{
+		server: runtime, project: authentication.ProjectID, tenant: authentication.TenantID,
+		user: authentication.User, perms: authentication.Permissions, auth: true,
+		authToken: signer.token(t, claims), authCheckedAt: time.Now().Add(-firebaseMembershipRevalidationInterval),
+		firebaseAuth: authentication.Firebase, subs: map[string]querySubscription{}, syncs: map[string]*syncSubscription{},
+	}
+	if err := connection.revalidateAppAuth(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if connection.user.Email != "signed-developer@example.test" {
+		t.Fatalf("revalidated application email = %q, want signed Firebase email", connection.user.Email)
 	}
 }
 
