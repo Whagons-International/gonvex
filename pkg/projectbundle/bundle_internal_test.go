@@ -30,6 +30,14 @@ func readHashCompatibilityFixture(t *testing.T) hashCompatibilityFixture {
 
 func TestBundleHashCompatibilityFixture(t *testing.T) {
 	fixture := readHashCompatibilityFixture(t)
+	canonicalNames := sortedKeys(fixture.Files)
+	legacyNames := legacyTypeScriptSortedKeys(fixture.Files)
+	if canonicalNames[2] != "app/\ue000.go" || canonicalNames[3] != "app/\U00010000.go" {
+		t.Fatalf("canonical supplementary-plane order = %q, want BMP before non-BMP", canonicalNames[2:])
+	}
+	if legacyNames[2] != "app/\U00010000.go" || legacyNames[3] != "app/\ue000.go" {
+		t.Fatalf("legacy TypeScript supplementary-plane order = %q, want UTF-16 order", legacyNames[2:])
+	}
 	if got := HashFiles(fixture.Files); got != fixture.CanonicalHash {
 		t.Fatalf("canonical hash = %q, want %q", got, fixture.CanonicalHash)
 	}

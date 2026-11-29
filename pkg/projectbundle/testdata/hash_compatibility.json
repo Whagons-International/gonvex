@@ -1,8 +1,10 @@
 {
   "files": {
     "app/register.go": "cGFja2FnZSBhcHAKCmltcG9ydCAiZ2l0aHViLmNvbS9nb252ZXgvZ29udmV4L3BrZy9nb252ZXgiCgpmdW5jIFJlZ2lzdGVyKGFwcCAqZ29udmV4LkFwcCkgewoJYXBwLlF1ZXJ5KCJmaXh0dXJlLmVjaG8iLCBGaXh0dXJlRWNobykKfQo=",
-    "app/worker.go": "cGFja2FnZSBhcHAKCmltcG9ydCAiZ2l0aHViLmNvbS9nb252ZXgvZ29udmV4L3BrZy9nb252ZXgiCgp0eXBlIGZpeHR1cmVBcmdzIHN0cnVjdCB7CglNZXNzYWdlIHN0cmluZyBganNvbjoibWVzc2FnZSJgCn0KCmZ1bmMgRml4dHVyZUVjaG8oXyAqZ29udmV4LlF1ZXJ5Q3R4LCBhcmdzIGZpeHR1cmVBcmdzKSAoZml4dHVyZUFyZ3MsIGVycm9yKSB7CglyZXR1cm4gYXJncywgbmlsCn0K"
+    "app/worker.go": "cGFja2FnZSBhcHAKCmltcG9ydCAiZ2l0aHViLmNvbS9nb252ZXgvZ29udmV4L3BrZy9nb252ZXgiCgp0eXBlIGZpeHR1cmVBcmdzIHN0cnVjdCB7CglNZXNzYWdlIHN0cmluZyBganNvbjoibWVzc2FnZSJgCn0KCmZ1bmMgRml4dHVyZUVjaG8oXyAqZ29udmV4LlF1ZXJ5Q3R4LCBhcmdzIGZpeHR1cmVBcmdzKSAoZml4dHVyZUFyZ3MsIGVycm9yKSB7CglyZXR1cm4gYXJncywgbmlsCn0K",
+    "app/𐀀.go": "cGFja2FnZSBhcHAK",
+    "app/.go": "cGFja2FnZSBhcHAK"
   },
-  "canonicalHash": "bd4e420f0896db9b517b72ef2706ef4b414dfd029031d91a72f37d8f480689c2",
-  "legacyTypeScriptHash": "6a9cd0cfa80973d40f874273b8e3f1b2e8d944c66b4e26fc80012100a33b7aeb"
+  "canonicalHash": "d59e66687dc83cdc8d328ffd9c48c5b2a8b920ae7f734aba80c9278f92bc57fb",
+  "legacyTypeScriptHash": "60f3646cacc30e726553869018fe34241719e0102c95b3083bd6f661676abb51"
 }

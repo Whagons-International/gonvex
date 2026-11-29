@@ -97,6 +97,18 @@ func TestLoadRejectsAliasedBundleFilePathsBeforeWriting(t *testing.T) {
 				"APP": projectbundle.EncodeFile([]byte("package app\n")),
 			},
 		},
+		{
+			name: "required app directory uppercase descendant",
+			files: map[string]string{
+				"APP/evil.go": projectbundle.EncodeFile([]byte("package app\n")),
+			},
+		},
+		{
+			name: "required app directory mixed-case nested descendant",
+			files: map[string]string{
+				"App/nested/evil.go": projectbundle.EncodeFile([]byte("package app\n")),
+			},
+		},
 	}
 
 	for _, test := range tests {

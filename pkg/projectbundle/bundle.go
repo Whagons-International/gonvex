@@ -1,6 +1,7 @@
 package projectbundle
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gonvex/gonvex/pkg/gonvex"
 	"github.com/gonvex/gonvex/pkg/manifest"
@@ -251,6 +253,13 @@ func preflightBundlePaths(files map[string]string, hash string) (map[string]stri
 		if err != nil {
 			return nil, fmt.Errorf("invalid bundle file path %q: %w", relPath, err)
 		}
+		// app is a generated directory and its descendants must use that exact
+		// raw prefix. A case-folded alias such as APP/evil.go is a sibling on
+		// Linux but overwrites app/evil.go on case-insensitive hosts, allowing
+		// the same signed bundle to compile different source by platform.
+		if strings.HasPrefix(bundlePathKey(relPath), bundlePathKey("app")+"/") && !strings.HasPrefix(relPath, "app/") {
+			return nil, fmt.Errorf("bundle file path collision between %q and %q", "app", relPath)
+		}
 		localized[relPath] = localPath
 		reservations = append(reservations, bundlePathReservation{
 			key:  bundlePathKey(relPath),
@@ -439,7 +448,7 @@ func HashFiles(files map[string]string) string {
 // to hydrate and replace persisted manifests created by older clients.
 func legacyTypeScriptHashFiles(files map[string]string) string {
 	hasher := sha256.New()
-	for _, path := range sortedKeys(files) {
+	for _, path := range legacyTypeScriptSortedKeys(files) {
 		hasher.Write([]byte(path))
 		hasher.Write([]byte{':'})
 		hasher.Write([]byte(files[path]))
@@ -534,6 +543,34 @@ func sortedKeys(files map[string]string) []string {
 	for key := range files {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(i, j int) bool {
+		return canonicalFilenameCompare(keys[i], keys[j]) < 0
+	})
+	return keys
+}
+
+// canonicalFilenameCompare orders names by their UTF-8 bytes. This is the
+// cross-language source-bundle order used by both Go and the TypeScript CLI.
+func canonicalFilenameCompare(left string, right string) int {
+	return bytes.Compare([]byte(left), []byte(right))
+}
+
+// legacyTypeScriptSortedKeys preserves Array.prototype.sort's historical
+// UTF-16 code-unit ordering for manifests emitted before canonical framing.
+func legacyTypeScriptSortedKeys(files map[string]string) []string {
+	keys := make([]string, 0, len(files))
+	for key := range files {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		left := utf16.Encode([]rune(keys[i]))
+		right := utf16.Encode([]rune(keys[j]))
+		for index := 0; index < len(left) && index < len(right); index++ {
+			if left[index] != right[index] {
+				return left[index] < right[index]
+			}
+		}
+		return len(left) < len(right)
+	})
 	return keys
 }
