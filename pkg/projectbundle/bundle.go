@@ -3,6 +3,7 @@ package projectbundle
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -17,6 +18,8 @@ import (
 	"github.com/gonvex/gonvex/pkg/gonvex"
 	"github.com/gonvex/gonvex/pkg/manifest"
 	"golang.org/x/sync/singleflight"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 var safeProjectID = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -110,6 +113,9 @@ func (l *Loader) Load(projectID string, bundle manifest.SourceBundle) (*gonvex.A
 	if len(bundle.Files) == 0 {
 		return nil, fmt.Errorf("bundle has no source files")
 	}
+	if actualHash := HashFiles(bundle.Files); bundle.Hash != actualHash {
+		return nil, fmt.Errorf("bundle hash does not match source files")
+	}
 	l.mu.RLock()
 	if cached, ok := l.apps[projectID]; ok && cached.hash == bundle.Hash && cached.app != nil {
 		l.mu.RUnlock()
@@ -157,27 +163,29 @@ func (l *Loader) Load(projectID string, bundle manifest.SourceBundle) (*gonvex.A
 	return app, nil
 }
 
-func (l *Loader) compileBundle(projectID string, modulePath string, packageName string, bundle manifest.SourceBundle) (*gonvex.App, error) {
-	projectDir := filepath.Join(l.cacheDir, sanitizeProjectID(projectID))
-	targets := make(map[string]string, len(bundle.Files))
-	for relPath := range bundle.Files {
-		target, err := bundleFileTarget(projectDir, relPath)
-		if err != nil {
-			return nil, fmt.Errorf("invalid bundle file path %q: %w", relPath, err)
+func (l *Loader) compileBundle(projectID string, modulePath string, packageName string, bundle manifest.SourceBundle) (_ *gonvex.App, resultErr error) {
+	localizedPaths, err := preflightBundlePaths(bundle.Files, bundle.Hash)
+	if err != nil {
+		return nil, err
+	}
+	cacheRoot, projectDir, err := newProjectWorkDir(l.cacheDir, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cleanupErr := removeProjectWorkDir(cacheRoot, projectDir); cleanupErr != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove project bundle workspace: %w", cleanupErr))
 		}
-		targets[relPath] = target
-	}
+	}()
 
-	if err := os.RemoveAll(projectDir); err != nil {
-		return nil, fmt.Errorf("reset project bundle cache: %w", err)
-	}
 	appDir := filepath.Join(projectDir, "app")
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create project bundle dir: %w", err)
 	}
 
 	needsGodantic := false
-	for relPath, encoded := range bundle.Files {
+	for _, relPath := range sortedKeys(bundle.Files) {
+		encoded := bundle.Files[relPath]
 		content, err := decodeFile(encoded)
 		if err != nil {
 			return nil, fmt.Errorf("decode %s: %w", relPath, err)
@@ -185,20 +193,23 @@ func (l *Loader) compileBundle(projectID string, modulePath string, packageName 
 		if strings.Contains(string(content), godanticImportPath) {
 			needsGodantic = true
 		}
-		target := targets[relPath]
+		target, err := bundleFileTarget(projectDir, localizedPaths[relPath])
+		if err != nil {
+			return nil, fmt.Errorf("resolve bundle file path %q: %w", relPath, err)
+		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return nil, fmt.Errorf("create dir for %s: %w", relPath, err)
 		}
-		if err := os.WriteFile(target, content, 0o644); err != nil {
+		if err := writeFileExclusive(target, content, 0o644); err != nil {
 			return nil, fmt.Errorf("write %s: %w", relPath, err)
 		}
 	}
 
 	buildModulePath := modulePath + "/" + safeHashPrefix(bundle.Hash)
-	if err := os.WriteFile(filepath.Join(projectDir, "plugin_main.go"), []byte(renderPluginMain(buildModulePath, packageName)), 0o644); err != nil {
+	if err := writeFileExclusive(filepath.Join(projectDir, "plugin_main.go"), []byte(renderPluginMain(buildModulePath, packageName)), 0o644); err != nil {
 		return nil, fmt.Errorf("write plugin main: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(projectDir, "go.mod"), []byte(renderGoMod(buildModulePath, bundle.GoVersion, l.moduleRoot, needsGodantic)), 0o644); err != nil {
+	if err := writeFileExclusive(filepath.Join(projectDir, "go.mod"), []byte(renderGoMod(buildModulePath, bundle.GoVersion, l.moduleRoot, needsGodantic)), 0o644); err != nil {
 		return nil, fmt.Errorf("write go.mod: %w", err)
 	}
 
@@ -209,7 +220,51 @@ func (l *Loader) compileBundle(projectID string, modulePath string, packageName 
 	return app, nil
 }
 
-func bundleFileTarget(projectDir string, relPath string) (string, error) {
+type bundlePathReservation struct {
+	key       string
+	path      string
+	directory bool
+}
+
+func preflightBundlePaths(files map[string]string, hash string) (map[string]string, error) {
+	localized := make(map[string]string, len(files))
+	reservations := []bundlePathReservation{
+		{key: bundlePathKey("app"), path: "app", directory: true},
+		{key: bundlePathKey("go.mod"), path: "go.mod"},
+		{key: bundlePathKey("plugin_main.go"), path: "plugin_main.go"},
+		{key: bundlePathKey("gonvex_project_" + safeHashPrefix(hash) + ".so"), path: "compiled plugin output"},
+	}
+	for _, relPath := range sortedKeys(files) {
+		localPath, err := localBundlePath(relPath)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bundle file path %q: %w", relPath, err)
+		}
+		localized[relPath] = localPath
+		reservations = append(reservations, bundlePathReservation{
+			key:  bundlePathKey(relPath),
+			path: relPath,
+		})
+	}
+	sort.Slice(reservations, func(i, j int) bool {
+		if reservations[i].key != reservations[j].key {
+			return reservations[i].key < reservations[j].key
+		}
+		return reservations[i].path < reservations[j].path
+	})
+	for index := 1; index < len(reservations); index++ {
+		previous := reservations[index-1]
+		current := reservations[index]
+		if previous.key == current.key {
+			return nil, fmt.Errorf("bundle file path collision between %q and %q", previous.path, current.path)
+		}
+		if !previous.directory && strings.HasPrefix(current.key, previous.key+"/") {
+			return nil, fmt.Errorf("bundle file path collision between %q and %q", previous.path, current.path)
+		}
+	}
+	return localized, nil
+}
+
+func localBundlePath(relPath string) (string, error) {
 	if strings.ContainsRune(relPath, '\x00') {
 		return "", fmt.Errorf("path contains NUL")
 	}
@@ -238,23 +293,92 @@ func bundleFileTarget(projectDir string, relPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("path cannot be represented on this platform: %w", err)
 	}
+	return localized, nil
+}
 
+func bundleFileTarget(projectDir string, localizedPath string) (string, error) {
 	root, err := filepath.Abs(projectDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve project bundle directory: %w", err)
 	}
-	target, err := filepath.Abs(filepath.Join(root, localized))
+	target, err := filepath.Abs(filepath.Join(root, localizedPath))
 	if err != nil {
 		return "", fmt.Errorf("resolve bundle file target: %w", err)
 	}
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
+	if err := requireStrictDescendant(root, target); err != nil {
 		return "", fmt.Errorf("check bundle file containment: %w", err)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path escapes the project bundle directory")
-	}
 	return target, nil
+}
+
+func bundlePathKey(path string) string {
+	return norm.NFC.String(cases.Fold().String(norm.NFC.String(path)))
+}
+
+func projectCacheKey(projectID string) string {
+	digest := sha256.Sum256([]byte(strings.TrimSpace(projectID)))
+	return hex.EncodeToString(digest[:])
+}
+
+func newProjectWorkDir(cacheDir string, projectID string) (string, string, error) {
+	cacheRoot, err := filepath.Abs(cacheDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve project bundle cache: %w", err)
+	}
+	if err := os.MkdirAll(cacheRoot, 0o700); err != nil {
+		return "", "", fmt.Errorf("create project bundle cache: %w", err)
+	}
+	cacheRoot, err = filepath.EvalSymlinks(cacheRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve project bundle cache links: %w", err)
+	}
+	projectDir, err := os.MkdirTemp(cacheRoot, "project-"+projectCacheKey(projectID)+"-")
+	if err != nil {
+		return "", "", fmt.Errorf("create project bundle workspace: %w", err)
+	}
+	if err := requireStrictDescendant(cacheRoot, projectDir); err != nil {
+		return "", "", fmt.Errorf("check project bundle workspace containment: %w", err)
+	}
+	return cacheRoot, projectDir, nil
+}
+
+func removeProjectWorkDir(cacheRoot string, projectDir string) error {
+	if err := requireStrictDescendant(cacheRoot, projectDir); err != nil {
+		return err
+	}
+	return os.RemoveAll(projectDir)
+}
+
+func requireStrictDescendant(root string, target string) error {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve root: %w", err)
+	}
+	target, err = filepath.Abs(target)
+	if err != nil {
+		return fmt.Errorf("resolve target: %w", err)
+	}
+
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return fmt.Errorf("compare paths: %w", err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("path is not strictly within root")
+	}
+	return nil
+}
+
+func writeFileExclusive(path string, content []byte, mode fs.FileMode) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(content); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 func HashFiles(files map[string]string) string {
@@ -295,13 +419,14 @@ func sanitizeProjectID(projectID string) string {
 
 func safeHashPrefix(hash string) string {
 	hash = strings.TrimSpace(hash)
-	if len(hash) > 12 {
-		hash = hash[:12]
+	if len(hash) >= 12 {
+		prefix := hash[:12]
+		if _, err := hex.DecodeString(prefix); err == nil {
+			return strings.ToLower(prefix)
+		}
 	}
-	if hash == "" {
-		return "bundle"
-	}
-	return hash
+	digest := sha256.Sum256([]byte(hash))
+	return hex.EncodeToString(digest[:])[:12]
 }
 
 func renderPluginMain(modulePath string, _ string) string {

@@ -59,6 +59,89 @@ func TestLoadRejectsUnsafeBundleFilePathsBeforeWriting(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsAliasedBundleFilePathsBeforeWriting(t *testing.T) {
+	tests := []struct {
+		name  string
+		files map[string]string
+	}{
+		{
+			name: "case folded files",
+			files: map[string]string{
+				"app/Foo.go": projectbundle.EncodeFile([]byte("package app\n")),
+				"app/foo.go": projectbundle.EncodeFile([]byte("package app\n")),
+			},
+		},
+		{
+			name: "unicode normalized files",
+			files: map[string]string{
+				"app/caf\u00e9.go":  projectbundle.EncodeFile([]byte("package app\n")),
+				"app/cafe\u0301.go": projectbundle.EncodeFile([]byte("package app\n")),
+			},
+		},
+		{
+			name: "case folded file and directory",
+			files: map[string]string{
+				"app/Feature":      projectbundle.EncodeFile([]byte("package app\n")),
+				"app/feature/x.go": projectbundle.EncodeFile([]byte("package app\n")),
+			},
+		},
+		{
+			name: "generated go mod",
+			files: map[string]string{
+				"GO.MOD": projectbundle.EncodeFile([]byte("module attacker\n")),
+			},
+		},
+		{
+			name: "required app directory",
+			files: map[string]string{
+				"APP": projectbundle.EncodeFile([]byte("package app\n")),
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cacheDir := filepath.Join(t.TempDir(), "cache")
+			bundle := manifest.SourceBundle{
+				Hash:        projectbundle.HashFiles(test.files),
+				ModulePath:  "gonvexapp/aliased-path-test",
+				PackageName: "app",
+				Files:       test.files,
+			}
+
+			loader := projectbundle.NewLoader(cacheDir, "")
+			_, err := loader.Load("aliased-path-test", bundle)
+			if err == nil || !strings.Contains(err.Error(), "bundle file path collision") {
+				t.Fatalf("Load() error = %v, want bundle file path collision", err)
+			}
+			if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
+				t.Fatalf("cache directory was created before rejecting aliases: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsMismatchedBundleHashBeforeWriting(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	bundle := manifest.SourceBundle{
+		Hash:        strings.Repeat("0", 64),
+		ModulePath:  "gonvexapp/mismatched-hash-test",
+		PackageName: "app",
+		Files: map[string]string{
+			"app/register.go": projectbundle.EncodeFile([]byte("package app\n")),
+		},
+	}
+
+	loader := projectbundle.NewLoader(cacheDir, "")
+	_, err := loader.Load("mismatched-hash-test", bundle)
+	if err == nil || !strings.Contains(err.Error(), "bundle hash does not match source files") {
+		t.Fatalf("Load() error = %v, want bundle hash mismatch", err)
+	}
+	if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
+		t.Fatalf("cache directory was created before rejecting mismatched hash: %v", statErr)
+	}
+}
+
 func TestLoadProjectBundle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Go plugin bundles are not supported on Windows; use Linux/macOS runtime for plugin-backed sync tests")

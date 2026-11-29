@@ -16,7 +16,7 @@ import (
 	"github.com/traefik/yaegi/stdlib"
 )
 
-func (l *Loader) compileAndRegister(projectDir string, packageName string, _ string) (*gonvex.App, error) {
+func (l *Loader) compileAndRegister(_ string, projectDir string, packageName string, _ string) (*gonvex.App, error) {
 	interpreter := interp.New(interp.Options{})
 	interpreter.Use(stdlib.Symbols)
 	interpreter.Use(gonvexHostSymbols())
