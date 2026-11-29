@@ -1,12 +1,86 @@
 package projectbundle
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 )
+
+type hashCompatibilityFixture struct {
+	Files                map[string]string `json:"files"`
+	CanonicalHash        string            `json:"canonicalHash"`
+	LegacyTypeScriptHash string            `json:"legacyTypeScriptHash"`
+}
+
+func readHashCompatibilityFixture(t *testing.T) hashCompatibilityFixture {
+	t.Helper()
+	payload, err := os.ReadFile(filepath.Join("testdata", "hash_compatibility.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture hashCompatibilityFixture
+	if err := json.Unmarshal(payload, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	return fixture
+}
+
+func TestBundleHashCompatibilityFixture(t *testing.T) {
+	fixture := readHashCompatibilityFixture(t)
+	if got := HashFiles(fixture.Files); got != fixture.CanonicalHash {
+		t.Fatalf("canonical hash = %q, want %q", got, fixture.CanonicalHash)
+	}
+	if got := legacyTypeScriptHashFiles(fixture.Files); got != fixture.LegacyTypeScriptHash {
+		t.Fatalf("legacy TypeScript hash = %q, want %q", got, fixture.LegacyTypeScriptHash)
+	}
+	for name, claimedHash := range map[string]string{
+		"canonical": fixture.CanonicalHash,
+		"legacy":    fixture.LegacyTypeScriptHash,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := verifyBundleHash(fixture.Files, claimedHash)
+			if err != nil {
+				t.Fatalf("verifyBundleHash() error = %v", err)
+			}
+			if got != fixture.CanonicalHash {
+				t.Fatalf("verified hash = %q, want canonical %q", got, fixture.CanonicalHash)
+			}
+		})
+	}
+	if _, err := verifyBundleHash(fixture.Files, strings.Repeat("0", 64)); err == nil || !strings.Contains(err.Error(), "bundle hash does not match source files") {
+		t.Fatalf("verifyBundleHash() mismatch error = %v", err)
+	}
+	tampered := cloneFiles(fixture.Files)
+	tampered["app/worker.go"] += "A"
+	for name, claimedHash := range map[string]string{
+		"canonical": fixture.CanonicalHash,
+		"legacy":    fixture.LegacyTypeScriptHash,
+	} {
+		t.Run("reject tampered content with "+name+" claim", func(t *testing.T) {
+			if _, err := verifyBundleHash(tampered, claimedHash); err == nil || !strings.Contains(err.Error(), "bundle hash does not match source files") {
+				t.Fatalf("verifyBundleHash() tampered-content error = %v", err)
+			}
+		})
+	}
+	for name, files := range map[string]map[string]string{
+		"unsafe legacy path": {
+			"app:register.go": fixture.Files["app/register.go"],
+		},
+		"aliased legacy paths": {
+			"app/Worker.go": fixture.Files["app/worker.go"],
+			"app/worker.go": fixture.Files["app/worker.go"],
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := verifyBundleHash(files, legacyTypeScriptHashFiles(files)); err == nil {
+				t.Fatal("legacy hash accepted invalid or colliding paths")
+			}
+		})
+	}
+}
 
 func TestProjectWorkDirPreservesCacheMarkersForUnsafeAndCollidingIDs(t *testing.T) {
 	testRoot := t.TempDir()

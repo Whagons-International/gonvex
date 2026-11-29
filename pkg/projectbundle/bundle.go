@@ -113,9 +113,16 @@ func (l *Loader) Load(projectID string, bundle manifest.SourceBundle) (*gonvex.A
 	if len(bundle.Files) == 0 {
 		return nil, fmt.Errorf("bundle has no source files")
 	}
-	if actualHash := HashFiles(bundle.Files); bundle.Hash != actualHash {
-		return nil, fmt.Errorf("bundle hash does not match source files")
+	// Snapshot the untrusted map before validation and hashing so a caller cannot
+	// change the path/content set between verification and compilation.
+	bundle.Files = cloneFiles(bundle.Files)
+	canonicalHash, err := verifyBundleHash(bundle.Files, bundle.Hash)
+	if err != nil {
+		return nil, err
 	}
+	// Canonicalize accepted legacy manifests immediately. Cache keys, generated
+	// module paths, and plugin filenames must have one identity for one file set.
+	bundle.Hash = canonicalHash
 	l.mu.RLock()
 	if cached, ok := l.apps[projectID]; ok && cached.hash == bundle.Hash && cached.app != nil {
 		l.mu.RUnlock()
@@ -232,7 +239,12 @@ func preflightBundlePaths(files map[string]string, hash string) (map[string]stri
 		{key: bundlePathKey("app"), path: "app", directory: true},
 		{key: bundlePathKey("go.mod"), path: "go.mod"},
 		{key: bundlePathKey("plugin_main.go"), path: "plugin_main.go"},
-		{key: bundlePathKey("gonvex_project_" + safeHashPrefix(hash) + ".so"), path: "compiled plugin output"},
+	}
+	if hash != "" {
+		reservations = append(reservations, bundlePathReservation{
+			key:  bundlePathKey("gonvex_project_" + safeHashPrefix(hash) + ".so"),
+			path: "compiled plugin output",
+		})
 	}
 	for _, relPath := range sortedKeys(files) {
 		localPath, err := localBundlePath(relPath)
@@ -381,6 +393,34 @@ func writeFileExclusive(path string, content []byte, mode fs.FileMode) error {
 	return file.Close()
 }
 
+func cloneFiles(files map[string]string) map[string]string {
+	cloned := make(map[string]string, len(files))
+	for path, content := range files {
+		cloned[path] = content
+	}
+	return cloned
+}
+
+func verifyBundleHash(files map[string]string, claimedHash string) (string, error) {
+	// Validate normalized path shape and aliases before considering either hash.
+	// This keeps the temporary legacy verifier from becoming a path-normalizing
+	// or collision-based downgrade oracle.
+	if _, err := preflightBundlePaths(files, ""); err != nil {
+		return "", err
+	}
+	canonicalHash := HashFiles(files)
+	legacyHash := legacyTypeScriptHashFiles(files)
+	if claimedHash != canonicalHash && claimedHash != legacyHash {
+		return "", fmt.Errorf("bundle hash does not match source files")
+	}
+	// The generated output name uses the canonical identity even when the
+	// manifest supplied the accepted legacy digest.
+	if _, err := preflightBundlePaths(files, canonicalHash); err != nil {
+		return "", err
+	}
+	return canonicalHash, nil
+}
+
 func HashFiles(files map[string]string) string {
 	hasher := sha256.New()
 	keys := sortedKeys(files)
@@ -389,6 +429,21 @@ func HashFiles(files map[string]string) string {
 		hasher.Write([]byte{0})
 		hasher.Write([]byte(files[path]))
 		hasher.Write([]byte{0})
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// legacyTypeScriptHashFiles reproduces the exact source-bundle framing shipped
+// by @gonvex/cli before canonical NUL delimiters were adopted. Keep it private:
+// new producers must emit HashFiles, while the loader accepts this digest only
+// to hydrate and replace persisted manifests created by older clients.
+func legacyTypeScriptHashFiles(files map[string]string) string {
+	hasher := sha256.New()
+	for _, path := range sortedKeys(files) {
+		hasher.Write([]byte(path))
+		hasher.Write([]byte{':'})
+		hasher.Write([]byte(files[path]))
+		hasher.Write([]byte{';'})
 	}
 	return hex.EncodeToString(hasher.Sum(nil))
 }

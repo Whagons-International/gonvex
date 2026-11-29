@@ -1239,8 +1239,13 @@ async function buildSourceBundle(root: string, files: string[], projectID: strin
     encodedFiles[`migrations/${rel}`] = Buffer.from(source).toString("base64");
   }
   const hash = createHash("sha256");
+  // Match projectbundle.HashFiles exactly. The runtime temporarily accepts the
+  // older path+":"+content+";" framing only for persisted manifest migration.
   for (const path of Object.keys(encodedFiles).sort()) {
-    hash.update(`${path}:${encodedFiles[path]};`);
+    hash.update(path);
+    hash.update("\0");
+    hash.update(encodedFiles[path]!);
+    hash.update("\0");
   }
   return {
     hash: hash.digest("hex"),
