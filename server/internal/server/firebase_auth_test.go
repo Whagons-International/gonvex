@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gonvex/gonvex/pkg/gonvex"
+	"github.com/gonvex/gonvex/pkg/manifest"
 	"github.com/gonvex/gonvex/server/internal/config"
 )
 
@@ -692,5 +693,237 @@ func TestFirebaseExpiryAndPermissionChangeInvalidateLiveAndCachedState(t *testin
 	secondDirective := runtime.queryCacheDirective(second.ProjectID, second.TenantID, callerContext{user: second.User, permissions: second.Permissions})
 	if firstDirective.Scope == secondDirective.Scope || firstDirective.SyncScope == secondDirective.SyncScope {
 		t.Fatal("changed Firebase permissions reused a prior query or sync resume scope")
+	}
+}
+
+func TestSharedQueryDeliveryRevalidatesEveryConcreteListener(t *testing.T) {
+	for _, mode := range []struct {
+		name         string
+		dependencies manifest.FunctionDependencies
+		visibility   string
+	}{
+		{name: "permissions", dependencies: manifest.FunctionDependencies{ShareByPermissions: true}},
+		{name: "visibility", dependencies: manifest.FunctionDependencies{ShareByVisibility: "visibility.resolve"}, visibility: "shared-scope"},
+	} {
+		for _, scenario := range []string{"membership-removal", "token-expiry", "permission-change"} {
+			for _, revokedFirst := range []bool{true, false} {
+				order := "valid-first"
+				if revokedFirst {
+					order = "revoked-first"
+				}
+				t.Run(mode.name+"/"+scenario+"/"+order, func(t *testing.T) {
+					signer := newFirebaseTestSigner(t)
+					runtime := New(config.Config{
+						RequireAuth: true, FirebaseProjectID: "firebase-project", FirebaseJWKSURL: signer.jwks.URL,
+					})
+					if err := runtime.runtime.SyncManifest(manifest.Manifest{
+						Project: "project-a", Schema: manifest.EmptySchema(),
+						Functions: map[string]manifest.FunctionEntry{
+							"reports.shared": {Kind: manifest.FunctionKindQuery, Dependencies: mode.dependencies},
+						},
+					}); err != nil {
+						t.Fatal(err)
+					}
+					memberPermissions := map[string]any{"globalRoles": []any{"member"}}
+					runtime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, identity firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+						if identity.Subject == "revoked-user" {
+							switch scenario {
+							case "membership-removal":
+								return nil, fmt.Errorf("active tenant membership is required")
+							case "permission-change":
+								return &firebaseTenantMembership{
+									UserID: "member-" + identity.Subject, FirebaseUID: identity.Subject, Email: identity.Email,
+									Permissions: map[string]any{"globalRoles": []any{"admin"}},
+								}, nil
+							}
+						}
+						return &firebaseTenantMembership{
+							UserID: "member-" + identity.Subject, FirebaseUID: identity.Subject, Email: identity.Email,
+							Permissions: memberPermissions,
+						}, nil
+					}
+
+					makeListener := func(userID string, expired bool) (*wsConn, querySubscription, *syncSubscription, interface {
+						ReadJSON(any) error
+						SetReadDeadline(time.Time) error
+					}) {
+						t.Helper()
+						connection, peer := newSyncReadyTestConnection(t, false)
+						claims := validFirebaseClaims("firebase-project")
+						claims["sub"] = userID
+						claims["email"] = userID + "@example.test"
+						token := signer.token(t, claims)
+						expiresAt := time.Now().Add(time.Hour)
+						if expired {
+							expiresAt = time.Now().Add(-time.Second)
+						}
+						connection.server = runtime
+						connection.project = "project-a"
+						connection.tenant = "tenant-a"
+						connection.user = &gonvex.User{ID: userID, Email: userID + "@example.test"}
+						connection.perms = memberPermissions
+						connection.auth = true
+						connection.authToken = token
+						connection.authCheckedAt = time.Now().Add(-firebaseMembershipRevalidationInterval)
+						connection.firebaseAuth = &firebaseSocketAuthContext{
+							Subject: userID, MembershipUserID: "member-" + userID, ExpiresAt: expiresAt,
+						}
+						connection.cacheScope = "query-cache-" + userID
+						connection.syncScope = "sync-resume-" + userID
+						ctx, cancel := context.WithCancel(context.Background())
+						t.Cleanup(cancel)
+						listener := querySubscription{
+							conn: connection, id: "query-" + userID, project: "project-a", tenant: "tenant-a",
+							path: "reports.shared", args: json.RawMessage(`{}`),
+							caller: callerContext{user: connection.user, permissions: memberPermissions},
+							ctx:    ctx, cancel: cancel, token: newSubscriptionToken("cached-" + userID),
+							cacheScope: connection.cacheScope, visibilityKey: mode.visibility,
+						}
+						connection.subs[listener.id] = listener
+						sync := &syncSubscription{
+							conn: connection, id: "sync-" + userID, path: "sync.reports", project: "project-a", tenant: "tenant-a",
+						}
+						connection.syncs[sync.id] = sync
+						return connection, listener, sync, peer
+					}
+
+					revoked, revokedListener, revokedSync, revokedPeer := makeListener("revoked-user", scenario == "token-expiry")
+					valid, validListener, _, validPeer := makeListener("valid-user", false)
+					revokedKey, _, _ := runtime.subscriptions.groupKeyAndDependencies(revokedListener)
+					validKey, _, _ := runtime.subscriptions.groupKeyAndDependencies(validListener)
+					if revokedKey != validKey {
+						t.Fatal("test listeners did not form the same declared shared-query group")
+					}
+
+					listeners := []querySubscription{validListener, revokedListener}
+					if revokedFirst {
+						listeners[0], listeners[1] = listeners[1], listeners[0]
+					}
+					group := &sharedSubscription{
+						manager: runtime.subscriptions, project: "project-a", tenant: "tenant-a", path: "reports.shared",
+						listeners: map[*subscriptionToken]querySubscription{
+							revokedListener.token: revokedListener,
+							validListener.token:   validListener,
+						},
+					}
+					group.broadcastTo(listeners, serverMessage{
+						Type: "query.result", Path: group.path, Result: json.RawMessage(`[{"id":"safe"}]`),
+						Reason: "invalidate", CacheRevision: "fresh-revision",
+					}, 0, time.Now())
+
+					if err := validPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					var validFrame serverMessage
+					if err := validPeer.ReadJSON(&validFrame); err != nil {
+						t.Fatal(err)
+					}
+					if validFrame.Type != "query.result" || validFrame.ID != validListener.id {
+						t.Fatalf("valid listener frame = %#v", validFrame)
+					}
+
+					// Authentication invalidation may emit the non-data-bearing sync reset,
+					// but the revoked socket must receive no query result/progress/patch.
+					if err := revokedPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					var reset serverMessage
+					if err := revokedPeer.ReadJSON(&reset); err != nil {
+						t.Fatal(err)
+					}
+					if reset.Type != "sync.reset" || reset.ID != revokedSync.id {
+						t.Fatalf("revoked listener received unexpected frame: %#v", reset)
+					}
+					if err := revokedPeer.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+						t.Fatal(err)
+					}
+					var leaked serverMessage
+					if err := revokedPeer.ReadJSON(&leaked); err == nil {
+						t.Fatalf("revoked listener received query data: %#v", leaked)
+					}
+
+					revoked.mu.Lock()
+					remaining := revoked.subs[revokedListener.id]
+					revokedAuth := revoked.auth
+					revokedCache, revokedResume := revoked.cacheScope, revoked.syncScope
+					revokedSyncs := len(revoked.syncs)
+					revoked.mu.Unlock()
+					if revokedAuth || revokedCache != "" || revokedResume != "" || revokedSyncs != 0 || !revokedSync.closed {
+						t.Fatalf("revoked connection retained state: auth=%t cache=%q resume=%q syncs=%d closed=%t", revokedAuth, revokedCache, revokedResume, revokedSyncs, revokedSync.closed)
+					}
+					if remaining.caller.user != nil || remaining.token.cacheRevision.Load().(string) != "" || revokedListener.token.active.Load() {
+						t.Fatal("revoked connection retained query caller, cache revision, or active delivery token")
+					}
+					valid.mu.Lock()
+					validAuth := valid.auth
+					valid.mu.Unlock()
+					if !validAuth || !validListener.token.active.Load() {
+						t.Fatal("valid connection was cleared with the revoked listener")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestSharedQueryDeliveryRevalidatesOncePerConnectionBeforeFanout(t *testing.T) {
+	signer := newFirebaseTestSigner(t)
+	runtime := New(config.Config{
+		RequireAuth: true, FirebaseProjectID: "firebase-project", FirebaseJWKSURL: signer.jwks.URL,
+	})
+	permissions := map[string]any{"globalRoles": []any{"member"}}
+	membershipLookups := 0
+	runtime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, identity firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		membershipLookups++
+		return &firebaseTenantMembership{
+			UserID: "member-a", FirebaseUID: identity.Subject, Email: identity.Email, Permissions: permissions,
+		}, nil
+	}
+	connection, peer := newSyncReadyTestConnection(t, false)
+	claims := validFirebaseClaims("firebase-project")
+	claims["sub"] = "fanout-user"
+	claims["email"] = "fanout@example.test"
+	connection.server = runtime
+	connection.project = "project-a"
+	connection.tenant = "tenant-a"
+	connection.user = &gonvex.User{ID: "fanout-user", Email: "fanout@example.test"}
+	connection.perms = permissions
+	connection.auth = true
+	connection.authToken = signer.token(t, claims)
+	connection.authCheckedAt = time.Now().Add(-firebaseMembershipRevalidationInterval)
+	connection.firebaseAuth = &firebaseSocketAuthContext{
+		Subject: "fanout-user", MembershipUserID: "member-a", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	connection.queryFanout = true
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	listeners := make([]querySubscription, 0, 2)
+	for _, id := range []string{"query-a", "query-b"} {
+		listener := querySubscription{
+			conn: connection, id: id, project: "project-a", tenant: "tenant-a", path: "reports.shared",
+			caller: callerContext{user: connection.user, permissions: permissions},
+			ctx:    ctx, cancel: cancel, token: newSubscriptionToken(), cacheScope: "shared-cache",
+		}
+		connection.subs[id] = listener
+		listeners = append(listeners, listener)
+	}
+	group := &sharedSubscription{manager: runtime.subscriptions, project: "project-a", tenant: "tenant-a", path: "reports.shared"}
+	group.broadcastTo(listeners, serverMessage{
+		Type: "query.result", Path: group.path, Result: json.RawMessage(`[{"id":"safe"}]`),
+		Reason: "invalidate", CacheRevision: "fanout-revision",
+	}, 0, time.Now())
+
+	if membershipLookups != 1 {
+		t.Fatalf("one connection was revalidated %d times, want once", membershipLookups)
+	}
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var frame serverMessage
+	if err := peer.ReadJSON(&frame); err != nil {
+		t.Fatal(err)
+	}
+	if frame.Type != "query.fanout" || frame.QueryType != "query.result" || len(frame.IDs) != 2 {
+		t.Fatalf("fanout frame = %#v", frame)
 	}
 }

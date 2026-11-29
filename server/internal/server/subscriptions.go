@@ -265,9 +265,7 @@ func (m *subscriptionManager) attach(sub querySubscription) {
 		return
 	}
 	if lastError != "" {
-		if listenerCurrent(sub) {
-			sub.conn.write(serverMessage{Type: "query.error", ID: sub.id, Path: sub.path, Error: lastError})
-		}
+		group.sendErrorTo(sub, lastError)
 		return
 	}
 	if !created && (running || awaitingListener) {
@@ -1622,6 +1620,50 @@ func (group *sharedSubscription) firstAuthorizedListener(listeners []querySubscr
 	return querySubscription{}, false
 }
 
+// authorizedListenersForDelivery revalidates every concrete connection that
+// is about to receive shared query state. Shared execution may use one
+// representative caller, but that caller's authorization says nothing about
+// the other sockets in the group after a membership removal, token expiry, or
+// permission change.
+//
+// Callers must not hold group.mu: clearing a failed connection detaches all of
+// its query listeners and may lock this group again. A connection is checked
+// at most once per delivery pass, even when query fanout has several logical
+// listeners on the same socket. No idle sweep is needed for confidentiality:
+// every shared-query outbound path calls this filter, while client-initiated
+// operations and sync delivery independently revalidate before doing work.
+func (group *sharedSubscription) authorizedListenersForDelivery(listeners []querySubscription) []querySubscription {
+	authorized := make([]querySubscription, 0, len(listeners))
+	checked := make(map[*wsConn]bool, len(listeners))
+	for _, listener := range listeners {
+		if !listenerCurrent(listener) {
+			continue
+		}
+		if allowed, ok := checked[listener.conn]; ok {
+			if allowed && listenerCurrent(listener) {
+				authorized = append(authorized, listener)
+			}
+			continue
+		}
+		if err := listener.conn.revalidateAppAuth(listener.ctx); err != nil {
+			// Cancellation can race a snapshotted listener. It belongs only to
+			// that listener and must not clear another live listener on the same
+			// connection.
+			if listener.ctx.Err() != nil {
+				continue
+			}
+			checked[listener.conn] = false
+			listener.conn.clearAuthentication()
+			continue
+		}
+		checked[listener.conn] = true
+		if listenerCurrent(listener) {
+			authorized = append(authorized, listener)
+		}
+	}
+	return authorized
+}
+
 func (group *sharedSubscription) completeResult(result any, reason string, changedAtMS float64, startedAt time.Time) {
 	var sharedResult *visibilitySharedResult
 	var payload json.RawMessage
@@ -2030,6 +2072,7 @@ func (group *sharedSubscription) completeError(message string) {
 
 func (group *sharedSubscription) broadcastTo(listeners []querySubscription, message serverMessage, changedAtMS float64, startedAt time.Time) {
 	deliveryStarted := time.Now()
+	listeners = group.authorizedListenersForDelivery(listeners)
 	type preparedDelivery struct {
 		listener querySubscription
 		message  serverMessage
@@ -2221,18 +2264,23 @@ func (group *sharedSubscription) broadcastError(message string) {
 	group.mu.Lock()
 	listeners := group.listenerSnapshotLocked()
 	group.mu.Unlock()
+	listeners = group.authorizedListenersForDelivery(listeners)
 	for _, listener := range listeners {
-		if listener.conn == nil {
-			continue
-		}
 		if listenerCurrent(listener) {
 			listener.conn.write(serverMessage{Type: "query.error", ID: listener.id, Path: listener.path, Error: message})
 		}
 	}
 }
 
+func (group *sharedSubscription) sendErrorTo(listener querySubscription, message string) {
+	if len(group.authorizedListenersForDelivery([]querySubscription{listener})) == 0 || !listenerCurrent(listener) {
+		return
+	}
+	listener.conn.write(serverMessage{Type: "query.error", ID: listener.id, Path: listener.path, Error: message})
+}
+
 func (group *sharedSubscription) sendFullTo(listener querySubscription, payload json.RawMessage, revision uint64, reason string, changedAtMS float64) {
-	if !listenerCurrent(listener) {
+	if len(group.authorizedListenersForDelivery([]querySubscription{listener})) == 0 || !listenerCurrent(listener) {
 		return
 	}
 	revisionValue := &subscriptionRevision{Epoch: group.manager.epoch, Sequence: revision}
