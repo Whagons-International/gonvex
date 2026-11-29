@@ -20,6 +20,7 @@ export interface FilesTenantRpc {
   filesReadTarget(session: FilesSession, fileId: string): Promise<ReadTarget>;
   filesClaimUpload(key: string): Promise<ClaimResult>;
   filesReleaseUpload(key: string, consumedAt: number): Promise<void>;
+  filesCompleteUpload(key: string, consumedAt: number, actualSize: number, checksum: string): Promise<void>;
   filesDownloadTarget(key: string): Promise<DownloadTarget | null>;
 }
 
@@ -32,6 +33,7 @@ export function filesRpc(files: TenantFiles): FilesTenantRpc {
     filesReadTarget: (session, fileId) => files.readTarget(session, fileId),
     filesClaimUpload: async (key) => files.claimUpload(key),
     filesReleaseUpload: async (key, consumedAt) => files.releaseUpload(key, consumedAt),
+    filesCompleteUpload: async (key, consumedAt, actualSize, checksum) => files.completeUpload(key, consumedAt, actualSize, checksum),
     filesDownloadTarget: async (key) => files.downloadTarget(key),
   };
 }

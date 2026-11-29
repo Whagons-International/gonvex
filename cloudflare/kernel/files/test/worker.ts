@@ -50,6 +50,9 @@ export class TestFilesTenant extends DurableObject<Env> implements FilesTenantRp
   filesReadTarget(session: FilesSession, fileId: string) { return this.rpc.filesReadTarget(session, fileId); }
   filesClaimUpload(key: string) { return this.rpc.filesClaimUpload(key); }
   filesReleaseUpload(key: string, consumedAt: number) { return this.rpc.filesReleaseUpload(key, consumedAt); }
+  filesCompleteUpload(key: string, consumedAt: number, actualSize: number, checksum: string) {
+    return this.rpc.filesCompleteUpload(key, consumedAt, actualSize, checksum);
+  }
   filesDownloadTarget(key: string) { return this.rpc.filesDownloadTarget(key); }
 }
 

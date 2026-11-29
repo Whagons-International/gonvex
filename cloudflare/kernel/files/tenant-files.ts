@@ -7,13 +7,16 @@ import { FILE_NOT_FOUND, type FilesSession, mayAccess, ownerFor, visibilityFor }
 import { DEFAULT_DOWNLOAD_SECONDS, DEFAULT_UPLOAD_SECONDS, type FilesConfig, MAX_UPLOAD_BYTES, ttlSeconds } from "./config";
 import { newFileId, objectKey, parseObjectKey } from "./keys";
 import { parseStorageRequest, type StorageRequest } from "./request";
-import { FILE_COLUMNS, FILES_SCHEMA, type FileMetadata, type FileRow, metadataOf, NOW_MS_SQL, visibilityOf } from "./schema";
+import { FILE_COLUMNS, FILES_SCHEMA, type FileMetadata, type FileRow, metadataOf, NOW_MS_SQL, UPLOAD_TICKET_MIGRATIONS, visibilityOf } from "./schema";
 import { proxyUrl, type SignatureScope } from "./signing";
 import { objectUrl, presignUrl } from "./sigv4";
 import { decodeStoreContent, sha256Hex } from "./store";
 
 export const NOT_CONFIGURED = "storage is not configured";
 export const UPLOAD_CONSUMED = "upload already consumed";
+export const UPLOAD_RESERVATION_UNAVAILABLE = "upload reservation unavailable";
+export const UPLOAD_COMPLETION_REJECTED = "upload completion rejected";
+export const UPLOAD_CONTENT_TYPE_MISMATCH = "upload content type does not match reservation";
 
 /** What a stored object adds to `_gonvex_files` (the bytes are already in R2). */
 export interface StoredObject {
@@ -45,7 +48,12 @@ export interface FilesRemapResult {
   total: number;
 }
 
-export type ClaimResult = { ok: true; consumedAt: number } | { ok: false; error: string };
+export type ClaimResult = {
+  ok: true;
+  consumedAt: number;
+  reservedSize: number;
+  contentType: string;
+} | { ok: false; error: string };
 
 /** What the download proxy needs to verify a URL: the row's visibility and owner (no row: deleted or unknown). */
 export interface DownloadTarget {
@@ -117,7 +125,13 @@ export class TenantFiles {
    */
   ensureSchema(): void {
     if (this.schemaReady) return;
-    this.options.transactionSync(() => { for (const statement of FILES_SCHEMA) this.exec(statement); });
+    this.options.transactionSync(() => {
+      for (const statement of FILES_SCHEMA) this.exec(statement);
+      const columns = new Set(this.exec<{ name: string }>("PRAGMA table_info(_gonvex_storage_uploads)").map(({ name }) => name));
+      for (const [name, statement] of UPLOAD_TICKET_MIGRATIONS) {
+        if (!columns.has(name)) this.exec(statement);
+      }
+    });
     this.schemaReady = true;
   }
 
@@ -176,8 +190,11 @@ export class TenantFiles {
 
   private async generateUploadUrl(session: FilesSession, request: StorageRequest): Promise<unknown> {
     if (request.size > MAX_UPLOAD_BYTES) throw new Error("upload too large");
+    if (request.size <= 0) throw new Error("upload size must be a positive integer");
+    const contentType = request.contentType.trim();
     const config = this.config;
     const direct = request.size > config.proxyMaxBytes;
+    if (!direct && !contentType) throw new Error("upload content type is required");
     if (direct && !config.direct) throw new Error(`uploads over ${config.proxyMaxBytes} bytes need a direct upload URL, which is not configured`);
     const fileId = newFileId();
     const key = objectKey(session.projectId, session.tenantId, fileId);
@@ -187,18 +204,23 @@ export class TenantFiles {
     this.options.transactionSync(() => {
       this.exec(
         "INSERT INTO _gonvex_files (id,tenant_id,owner_id,bucket,object_key,content_type,size_bytes,visibility,status) VALUES (?,?,?,?,?,?,?,?,'pending')",
-        fileId, session.tenantId, owner, config.bucket, key, request.contentType, Math.max(request.size, 0), visibility,
+        fileId, session.tenantId, owner, config.bucket, key, contentType, request.size, visibility,
       );
       // Every proxy upload URL is ticketed (E.d.3: presign mode is no longer an unticketed bearer URL).
-      if (!direct) this.exec("INSERT INTO _gonvex_storage_uploads (object_key,project_id,file_id) VALUES (?,?,?)", key, session.projectId, fileId);
+      if (!direct) {
+        this.exec(
+          "INSERT INTO _gonvex_storage_uploads (object_key,project_id,file_id,reserved_size_bytes,content_type) VALUES (?,?,?,?,?)",
+          key, session.projectId, fileId, request.size, contentType,
+        );
+      }
     });
     const headers: Record<string, string> = {};
-    if (request.contentType) headers["Content-Type"] = request.contentType;
+    if (contentType) headers["Content-Type"] = contentType;
     if (direct) {
       // Over the Worker body limit: a presigned R2 PUT. Single use comes from a signed `If-None-Match: *`
       // (R2 refuses a second PUT to the key), and the signed Content-Length binds the declared size.
       const signed: Record<string, string> = { "if-none-match": "*", "content-length": String(request.size) };
-      if (request.contentType) signed["content-type"] = request.contentType;
+      if (contentType) signed["content-type"] = contentType;
       const url = await presignUrl(config.direct!, "PUT", objectUrl(config.direct!, key), seconds, new Date(this.now()), signed);
       headers["If-None-Match"] = "*";
       return { fileId, url, method: "PUT", headers };
@@ -318,16 +340,35 @@ export class TenantFiles {
     if (!this.configured) return { ok: false, error: NOT_CONFIGURED };
     this.ensureSchema();
     return this.options.transactionSync((): ClaimResult => {
-      const ticket = this.exec<{ project_id: string; file_id: string; consumed_at: number | null }>(
-        "SELECT project_id,file_id,consumed_at FROM _gonvex_storage_uploads WHERE object_key=?", key,
+      const ticket = this.exec<{
+        project_id: string;
+        file_id: string;
+        reserved_size_bytes: number | null;
+        content_type: string | null;
+        consumed_at: number | null;
+      }>(
+        "SELECT project_id,file_id,reserved_size_bytes,content_type,consumed_at FROM _gonvex_storage_uploads WHERE object_key=?", key,
       )[0];
       if (!ticket || ticket.consumed_at !== null) return { ok: false, error: UPLOAD_CONSUMED };
-      const status = this.exec<{ status: string }>("SELECT status FROM _gonvex_files WHERE id=? AND object_key=? AND deleted_at IS NULL", ticket.file_id, key)[0]?.status;
-      if (status !== "pending") return { ok: false, error: UPLOAD_CONSUMED };
+      const reservedSize = ticket.reserved_size_bytes;
+      if (reservedSize === null || ticket.content_type === null || !Number.isSafeInteger(reservedSize)
+          || reservedSize <= 0 || reservedSize > MAX_UPLOAD_BYTES || !ticket.content_type) {
+        return { ok: false, error: UPLOAD_RESERVATION_UNAVAILABLE };
+      }
+      const file = this.exec<{ status: string; size_bytes: number; content_type: string }>(
+        "SELECT status,size_bytes,content_type FROM _gonvex_files WHERE id=? AND object_key=? AND deleted_at IS NULL",
+        ticket.file_id, key,
+      )[0];
+      if (file?.status !== "pending") return { ok: false, error: UPLOAD_CONSUMED };
+      if (Number(file.size_bytes) !== reservedSize || file.content_type !== ticket.content_type) {
+        return { ok: false, error: UPLOAD_RESERVATION_UNAVAILABLE };
+      }
       const claimed = this.exec<{ consumed_at: number }>(
         `UPDATE _gonvex_storage_uploads SET consumed_at=${NOW_MS_SQL} WHERE object_key=? AND consumed_at IS NULL RETURNING consumed_at`, key,
       )[0];
-      return claimed ? { ok: true, consumedAt: claimed.consumed_at } : { ok: false, error: UPLOAD_CONSUMED };
+      return claimed
+        ? { ok: true, consumedAt: claimed.consumed_at, reservedSize, contentType: ticket.content_type }
+        : { ok: false, error: UPLOAD_CONSUMED };
     });
   }
 
@@ -335,6 +376,30 @@ export class TenantFiles {
   releaseUpload(key: string, consumedAt: number): void {
     this.ensureSchema();
     this.exec("UPDATE _gonvex_storage_uploads SET consumed_at=NULL WHERE object_key=? AND consumed_at=?", key, consumedAt);
+  }
+
+  /** Finalizes a successful proxy upload with the actual bytes written, releasing any unused reservation. */
+  completeUpload(key: string, consumedAt: number, actualSize: number, checksum: string): void {
+    this.ensureSchema();
+    if (!Number.isSafeInteger(actualSize) || actualSize < 0 || actualSize > MAX_UPLOAD_BYTES) {
+      throw new Error(UPLOAD_COMPLETION_REJECTED);
+    }
+    const completed = this.exec<{ id: string }>(
+      `UPDATE _gonvex_files
+       SET status='uploaded',size_bytes=?,
+           content_type=(SELECT content_type FROM _gonvex_storage_uploads WHERE object_key=? AND consumed_at=?),
+           checksum=?,uploaded_at=${NOW_MS_SQL}
+       WHERE object_key=? AND deleted_at IS NULL AND status IN ('pending','uploaded')
+         AND EXISTS (
+           SELECT 1 FROM _gonvex_storage_uploads
+           WHERE object_key=? AND consumed_at=? AND reserved_size_bytes IS NOT NULL
+             AND reserved_size_bytes>0 AND reserved_size_bytes<=?
+             AND content_type IS NOT NULL AND content_type<>'' AND reserved_size_bytes>=?
+         )
+       RETURNING id`,
+      actualSize, key, consumedAt, checksum, key, key, consumedAt, MAX_UPLOAD_BYTES, actualSize,
+    )[0];
+    if (!completed) throw new Error(UPLOAD_COMPLETION_REJECTED);
   }
 
   /**

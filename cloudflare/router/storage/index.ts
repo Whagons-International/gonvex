@@ -11,7 +11,7 @@ import { parseObjectKey } from "../../kernel/files/keys";
 import { protectStorageResponse, storageCors } from "../../kernel/files/media";
 import type { FilesTenantRpc } from "../../kernel/files/rpc";
 import { type SignatureScope, verifyProxy } from "../../kernel/files/signing";
-import { UPLOAD_CONSUMED } from "../../kernel/files/tenant-files";
+import { UPLOAD_CONSUMED, UPLOAD_CONTENT_TYPE_MISMATCH, UPLOAD_RESERVATION_UNAVAILABLE } from "../../kernel/files/tenant-files";
 
 export const STORAGE_PREFIX = "/storage/";
 
@@ -174,17 +174,9 @@ async function download(request: Request, key: string, query: ProxyQuery, now: n
 
 async function upload(request: Request, key: string, query: ProxyQuery, now: number, bucket: R2Bucket, config: FilesConfig, options: StorageRouteOptions): Promise<Response> {
   if (query.upload !== 1 || !await verifyProxy(config.secret, key, query.exp, query.sig, { kind: "upload" }, now)) return text(403, INVALID_SIGNATURE);
-  const contentType = request.headers.get("content-type") ?? "";
   const declared = request.headers.get("content-length");
   const length = declared !== null && /^\d+$/.test(declared) ? Number(declared) : undefined;
-  if (length !== undefined && length > MAX_UPLOAD_BYTES) return text(413, "upload too large");
-  // A body of unknown length is buffered, so it is capped at the `store` limit (a 128 MB isolate); see README.
-  let body: ReadableStream | ArrayBuffer | null = request.body;
-  if (length === undefined) {
-    const buffered = await readCapped(request.body, MAX_STORE_BYTES);
-    if (!buffered) return text(413, "upload too large");
-    body = buffered;
-  }
+  if (length !== undefined && (!Number.isSafeInteger(length) || length > MAX_UPLOAD_BYTES)) return text(413, "upload too large");
   const parsed = parseObjectKey(key);
   if (!parsed) return json(409, { error: UPLOAD_CONSUMED });
   const tenant = options.tenant(parsed.tenant);
@@ -194,21 +186,59 @@ async function upload(request: Request, key: string, query: ProxyQuery, now: num
   } catch (error) {
     return json(502, { error: String((error as Error)?.message ?? error) });
   }
-  if (!claim.ok) return json(claim.error === UPLOAD_CONSUMED ? 409 : 502, { error: claim.error });
+  if (!claim.ok) {
+    const conflict = claim.error === UPLOAD_CONSUMED || claim.error === UPLOAD_RESERVATION_UNAVAILABLE;
+    return json(conflict ? 409 : 502, { error: claim.error });
+  }
+  const release = () => tenant.filesReleaseUpload(key, claim.consumedAt).catch(() => undefined);
+  const contentType = request.headers.get("content-type") ?? "";
+  if (contentType !== claim.contentType) {
+    await release();
+    return json(400, { error: UPLOAD_CONTENT_TYPE_MISMATCH });
+  }
+  if (length !== undefined && length > claim.reservedSize) {
+    await release();
+    return text(413, "upload too large");
+  }
+  // Unknown-length bodies are buffered before R2 sees a byte. The ticket is
+  // the actual limit; 32 MiB remains only the isolate-safety outer bound.
+  let body: ReadableStream | ArrayBuffer | null = request.body;
+  if (length === undefined) {
+    let buffered: ArrayBuffer | undefined;
+    try {
+      buffered = await readCapped(request.body, Math.min(claim.reservedSize, MAX_STORE_BYTES));
+    } catch (error) {
+      await release();
+      return json(502, { error: String((error as Error)?.message ?? error) });
+    }
+    if (!buffered) {
+      await release();
+      return text(413, "upload too large");
+    }
+    body = buffered;
+  }
   let failure: string | undefined;
+  let stored: R2Object | null = null;
   try {
     // `If-None-Match: *` at the store, atomically with the write (storage.rs put_once).
-    const put = await bucket.put(key, body, {
+    stored = await bucket.put(key, body, {
       onlyIf: new Headers({ "if-none-match": "*" }),
-      ...(contentType ? { httpMetadata: { contentType } } : {}),
+      httpMetadata: { contentType: claim.contentType },
     });
-    if (!put) failure = UPLOAD_CONSUMED;
+    if (!stored) failure = UPLOAD_CONSUMED;
   } catch (error) {
     failure = String((error as Error)?.message ?? error);
   }
   if (failure !== undefined) {
-    await tenant.filesReleaseUpload(key, claim.consumedAt).catch(() => undefined);
+    await release();
     return json(failure === UPLOAD_CONSUMED ? 409 : 502, { error: failure });
+  }
+  try {
+    await tenant.filesCompleteUpload(key, claim.consumedAt, stored!.size, stored!.etag.replace(/^"|"$/g, ""));
+  } catch (error) {
+    // The immutable object exists and the ticket stays consumed. A later
+    // metadata read can still finalize it by HEAD, as before this RPC existed.
+    return json(502, { error: String((error as Error)?.message ?? error) });
   }
   return json(200, { storageId: key.split("/").pop() ?? "" });
 }
