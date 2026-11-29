@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -71,18 +72,30 @@ func (f *firebaseTestSigner) token(t *testing.T, claims map[string]any) string {
 }
 
 func (f *firebaseTestSigner) server(project string) *Server {
-	return New(config.Config{FirebaseProjectID: project, FirebaseJWKSURL: f.jwks.URL})
+	runtime := New(config.Config{FirebaseProjectID: project, FirebaseJWKSURL: f.jwks.URL})
+	allowFirebaseTestMembership(runtime)
+	return runtime
+}
+
+func allowFirebaseTestMembership(runtime *Server) {
+	runtime.firebaseMembershipLookup = func(_ context.Context, _ string, tenantID string, identity firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		return &firebaseTenantMembership{
+			UserID: identity.Subject, FirebaseUID: identity.Subject, Email: identity.Email,
+			Permissions: map[string]any{"globalRoles": []any{"member"}, "tenantId": tenantID},
+		}, nil
+	}
 }
 
 func validFirebaseClaims(project string) map[string]any {
 	now := time.Now().Unix()
 	return map[string]any{
-		"iss":   "https://securetoken.google.com/" + project,
-		"aud":   project,
-		"sub":   "firebase-user-123",
-		"email": "malek.gabriel33@gmail.com",
-		"iat":   now - 60,
-		"exp":   now + 3600,
+		"iss":            "https://securetoken.google.com/" + project,
+		"aud":            project,
+		"sub":            "firebase-user-123",
+		"email":          "malek.gabriel33@gmail.com",
+		"email_verified": true,
+		"iat":            now - 60,
+		"exp":            now + 3600,
 	}
 }
 
@@ -117,6 +130,7 @@ func TestVerifiedFirebaseTokenAuthenticatesWhenRuntimeRequiresAuth(t *testing.T)
 		FirebaseProjectID: "whagons-5",
 		FirebaseJWKSURL:   signer.jwks.URL,
 	})
+	allowFirebaseTestMembership(server)
 
 	user, _, project, tenant, err := server.authenticateSocket(
 		context.Background(),
@@ -217,6 +231,7 @@ func TestPublicHTTPStillRejectsMalformedFirebaseJWT(t *testing.T) {
 		FirebaseProjectID: "whagons-5",
 		FirebaseJWKSURL:   signer.jwks.URL,
 	})
+	allowFirebaseTestMembership(runtime)
 	app := gonvex.NewApp()
 	app.PublicHTTP("/external-api", func(_ *gonvex.HTTPContext, _ gonvex.HTTPRequest) (gonvex.HTTPResponse, error) {
 		return gonvex.HTTPResponse{Status: http.StatusOK}, nil
@@ -240,6 +255,7 @@ func TestPublicHTTPReceivesVerifiedFirebaseCaller(t *testing.T) {
 		FirebaseProjectID: "whagons-5",
 		FirebaseJWKSURL:   signer.jwks.URL,
 	})
+	allowFirebaseTestMembership(runtime)
 	app := gonvex.NewApp()
 	app.PublicHTTP("/optional-user", func(ctx *gonvex.HTTPContext, _ gonvex.HTTPRequest) (gonvex.HTTPResponse, error) {
 		if ctx.User == nil {
@@ -288,6 +304,7 @@ func TestFirebaseAuthenticationConfigurationIsProjectScoped(t *testing.T) {
 		RequireAuth:     true,
 		FirebaseJWKSURL: signer.jwks.URL,
 	})
+	allowFirebaseTestMembership(server)
 	server.projectEnvCache = map[string]projectEnvCacheEntry{
 		"whagons-project": {
 			values: map[string]string{
@@ -396,5 +413,284 @@ func TestUnconfiguredFirebaseProjectKeepsLegacyBehavior(t *testing.T) {
 	}
 	if user.ID != "firebase-user-123" {
 		t.Fatalf("expected legacy unverified decode, got %q", user.ID)
+	}
+}
+
+func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
+	baseURL := tenantRegistryTestPostgresURL(t)
+	databaseURL := createTenantRegistryTestDatabase(t, baseURL, "gonvex_firebase_membership_"+tenantRegistryTestSuffix(t))
+	db, err := sql.Open("pgx", databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE "users" (
+			id TEXT PRIMARY KEY,
+			"tenantId" TEXT,
+			"firebaseUid" TEXT,
+			email TEXT,
+			"isActive" BOOLEAN,
+			"developerMode" BOOLEAN,
+			"isDeveloperGhost" BOOLEAN,
+			"deletedAt" BIGINT,
+			"globalRoles" JSONB,
+			permissions JSONB
+		);
+		CREATE INDEX users_firebase_uid ON "users" ("firebaseUid");
+		CREATE INDEX users_email ON "users" (lower(email));
+		CREATE TABLE "userTenantMap" (
+			id TEXT PRIMARY KEY,
+			"tenantId" TEXT,
+			"firebaseUid" TEXT,
+			"userId" TEXT
+		);
+		CREATE INDEX user_tenant_map_lookup ON "userTenantMap" ("tenantId", "firebaseUid");
+		CREATE TABLE "developerEmails" (email TEXT PRIMARY KEY);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		INSERT INTO "users" (id, "tenantId", "firebaseUid", email, "isActive", "developerMode", "isDeveloperGhost", "globalRoles", permissions)
+		VALUES
+			('user-a', 'tenant-a', 'firebase-user-123', 'member@example.test', TRUE, FALSE, FALSE, '["manager"]', '{"kpi:read":true}'),
+			('user-disabled', 'tenant-a', 'disabled-subject', 'disabled@example.test', FALSE, FALSE, FALSE, '[]', '{}'),
+			('user-deleted', 'tenant-a', 'deleted-subject', 'deleted@example.test', TRUE, FALSE, FALSE, '[]', '{}'),
+			('user-alias', 'tenant-a', 'legacy-firebase-alias', 'alias@example.test', TRUE, FALSE, FALSE, '["viewer"]', '{}'),
+			('user-developer', 'tenant-a', 'developer-subject', 'private-profile@example.test', FALSE, TRUE, TRUE, '["developer"]', '{}');
+		UPDATE "users" SET "deletedAt" = 1 WHERE id = 'user-deleted';
+		INSERT INTO "userTenantMap" (id, "tenantId", "firebaseUid", "userId") VALUES
+			('map-disabled', 'tenant-b', 'disabled-subject', 'user-disabled'),
+			('map-deleted', 'tenant-b', 'deleted-subject', 'user-deleted'),
+			('map-alias', 'tenant-b', 'legacy-firebase-alias', 'user-alias'),
+			('map-developer', 'tenant-b', 'developer-subject', 'user-developer');
+		INSERT INTO "developerEmails" (email) VALUES ('developer@example.test');
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	signer := newFirebaseTestSigner(t)
+	const runtimeProject = "runtime-project"
+	runtime := New(config.Config{
+		RequireAuth:       true,
+		FirebaseProjectID: "firebase-project",
+		FirebaseJWKSURL:   signer.jwks.URL,
+		ProjectDatabases:  map[string]string{runtimeProject: databaseURL},
+		TenantDatabases: map[string]string{
+			runtimeProject + ":tenant-a": databaseURL,
+			runtimeProject + ":tenant-b": databaseURL,
+		},
+	})
+	claims := validFirebaseClaims("firebase-project")
+	claims["email"] = "member@example.test"
+	token := signer.token(t, claims)
+
+	directUser, directPermissions, _, directTenant, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", token, "tenant-a",
+	)
+	if err != nil || directUser.ID != "firebase-user-123" || directTenant != "tenant-a" || directPermissions["kpi:read"] != true {
+		t.Fatalf("active direct membership was not admitted with permissions: user=%#v permissions=%#v tenant=%q err=%v", directUser, directPermissions, directTenant, err)
+	}
+	if _, _, _, _, err := runtime.authenticateSocket(context.Background(), runtimeProject, "", token, "tenant-b"); err == nil {
+		t.Fatal("a tenant-A Firebase identity selected tenant B without an explicit membership")
+	}
+	if _, _, _, _, err := runtime.authenticateSocket(context.Background(), runtimeProject, "", token, "tenant-c"); err == nil || !strings.Contains(err.Error(), "not related") {
+		t.Fatalf("unknown tenant relationship was not rejected: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO "userTenantMap" (id, "tenantId", "firebaseUid", "userId") VALUES ('map-active', 'tenant-b', 'firebase-user-123', 'user-a')`); err != nil {
+		t.Fatal(err)
+	}
+	user, permissions, project, tenant, err := runtime.authenticateSocket(context.Background(), runtimeProject, "", token, "tenant-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.ID != "firebase-user-123" || project != runtimeProject || tenant != "tenant-b" || permissions["kpi:read"] != true {
+		t.Fatalf("active membership context = user=%#v permissions=%#v project=%q tenant=%q", user, permissions, project, tenant)
+	}
+	if roles, ok := permissions["globalRoles"].([]any); !ok || len(roles) != 1 || roles[0] != "manager" {
+		t.Fatalf("active membership roles were not loaded: %#v", permissions)
+	}
+	liveAuthentication, err := runtime.authenticateSocketWithState(context.Background(), runtimeProject, "", token, "tenant-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM "userTenantMap" WHERE id = 'map-active'`); err != nil {
+		t.Fatal(err)
+	}
+	liveConnection := &wsConn{
+		server: runtime, project: runtimeProject, tenant: "tenant-b", user: liveAuthentication.User,
+		perms: liveAuthentication.Permissions, auth: true, authToken: token,
+		authCheckedAt: time.Now().Add(-firebaseMembershipRevalidationInterval), firebaseAuth: liveAuthentication.Firebase,
+		subs: map[string]querySubscription{}, syncs: map[string]*syncSubscription{},
+	}
+	if err := liveConnection.revalidateAppAuth(context.Background()); err == nil {
+		t.Fatal("deleting a live membership mapping did not revoke the existing Firebase socket")
+	}
+
+	for subject, email := range map[string]string{
+		"disabled-subject": "disabled@example.test",
+		"deleted-subject":  "deleted@example.test",
+	} {
+		claims := validFirebaseClaims("firebase-project")
+		claims["sub"] = subject
+		claims["email"] = email
+		if _, _, _, _, err := runtime.authenticateSocket(context.Background(), runtimeProject, "", signer.token(t, claims), "tenant-b"); err == nil {
+			t.Fatalf("%s user was admitted through a surviving membership mapping", subject)
+		}
+	}
+
+	aliasClaims := validFirebaseClaims("firebase-project")
+	aliasClaims["sub"] = "rotated-firebase-subject"
+	aliasClaims["email"] = "alias@example.test"
+	alias, aliasPermissions, _, _, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", signer.token(t, aliasClaims), "tenant-b",
+	)
+	if err != nil || alias.ID != "rotated-firebase-subject" {
+		t.Fatalf("verified email alias did not resolve its explicit membership: user=%#v permissions=%#v err=%v", alias, aliasPermissions, err)
+	}
+	aliasClaims["email_verified"] = false
+	if _, _, _, _, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", signer.token(t, aliasClaims), "tenant-b",
+	); err == nil {
+		t.Fatal("unverified email alias was admitted to a tenant membership")
+	}
+
+	developerClaims := validFirebaseClaims("firebase-project")
+	developerClaims["sub"] = "developer-subject"
+	developerClaims["email"] = "developer@example.test"
+	developer, _, _, _, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", signer.token(t, developerClaims), "tenant-b",
+	)
+	if err != nil || developer.ID != "developer-subject" {
+		t.Fatalf("explicit whitelisted developer exception was not preserved: user=%#v err=%v", developer, err)
+	}
+	if _, err := db.Exec(`DELETE FROM "developerEmails" WHERE email = 'developer@example.test'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", signer.token(t, developerClaims), "tenant-b",
+	); err == nil {
+		t.Fatal("disabled developer was admitted after removal from the explicit allowlist")
+	}
+}
+
+func TestFirebaseMembershipRemovalClearsQuerySyncAndResumeState(t *testing.T) {
+	signer := newFirebaseTestSigner(t)
+	runtime := New(config.Config{
+		RequireAuth: true, FirebaseProjectID: "firebase-project", FirebaseJWKSURL: signer.jwks.URL, QueryCacheEnabled: true,
+	})
+	active := true
+	permissions := map[string]any{"globalRoles": []any{"member"}}
+	runtime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, identity firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		if !active {
+			return nil, fmt.Errorf("active tenant membership is required")
+		}
+		return &firebaseTenantMembership{UserID: "member-a", FirebaseUID: identity.Subject, Email: identity.Email, Permissions: permissions}, nil
+	}
+	token := signer.token(t, validFirebaseClaims("firebase-project"))
+	authentication, err := runtime.authenticateSocketWithState(context.Background(), "project-a", "", token, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directive := runtime.queryCacheDirective(authentication.ProjectID, authentication.TenantID, callerContext{user: authentication.User, permissions: authentication.Permissions})
+	connection := &wsConn{
+		server: runtime, project: authentication.ProjectID, tenant: authentication.TenantID,
+		user: authentication.User, perms: authentication.Permissions, auth: true, authToken: token,
+		authCheckedAt: time.Now().Add(-firebaseMembershipRevalidationInterval), firebaseAuth: authentication.Firebase,
+		cacheScope: directive.Scope, syncScope: directive.SyncScope,
+		subs: map[string]querySubscription{}, syncs: map[string]*syncSubscription{},
+	}
+	query := querySubscription{
+		conn: connection, id: "query-a", project: "project-a", tenant: "tenant-a",
+		caller: callerContext{user: authentication.User, permissions: authentication.Permissions},
+		token:  newSubscriptionToken("cached-revision"),
+	}
+	connection.subs[query.id] = query
+	sync := &syncSubscription{conn: connection, id: "sync-a", project: "project-a", tenant: "tenant-a", path: "sync.kpiCards"}
+	connection.syncs[sync.id] = sync
+
+	active = false
+	runtime.executeSubscription(context.Background(), query, "test", 0)
+
+	connection.mu.Lock()
+	remainingQuery := connection.subs[query.id]
+	authenticated := connection.auth
+	cacheScope := connection.cacheScope
+	syncScope := connection.syncScope
+	remainingSyncs := len(connection.syncs)
+	connection.mu.Unlock()
+	if authenticated || cacheScope != "" || syncScope != "" || remainingSyncs != 0 {
+		t.Fatalf("revoked Firebase membership retained auth/resume state: auth=%t cache=%q sync=%q syncs=%d", authenticated, cacheScope, syncScope, remainingSyncs)
+	}
+	if remainingQuery.caller.user != nil || remainingQuery.token.cacheRevision.Load().(string) != "" {
+		t.Fatal("revoked Firebase membership retained a live query caller or cache revision")
+	}
+	if !sync.closed {
+		t.Fatal("revoked Firebase membership left the prior sync stream open")
+	}
+
+	syncConnection := &wsConn{
+		server: runtime, project: authentication.ProjectID, tenant: authentication.TenantID,
+		user: authentication.User, perms: authentication.Permissions, auth: true, authToken: token,
+		authCheckedAt: time.Now().Add(-firebaseMembershipRevalidationInterval), firebaseAuth: authentication.Firebase,
+		subs: map[string]querySubscription{}, syncs: map[string]*syncSubscription{},
+	}
+	liveSync := &syncSubscription{conn: syncConnection, id: "sync-delivery", project: "project-a", tenant: "tenant-a", path: "sync.kpiCards"}
+	syncConnection.syncs[liveSync.id] = liveSync
+	if err := runtime.deliverSync(liveSync); err != nil {
+		t.Fatal(err)
+	}
+	syncConnection.mu.Lock()
+	syncAuthenticated := syncConnection.auth
+	syncCount := len(syncConnection.syncs)
+	syncConnection.mu.Unlock()
+	if syncAuthenticated || syncCount != 0 || !liveSync.closed {
+		t.Fatalf("revoked Firebase membership survived sync delivery: auth=%t syncs=%d closed=%t", syncAuthenticated, syncCount, liveSync.closed)
+	}
+}
+
+func TestFirebaseExpiryAndPermissionChangeInvalidateLiveAndCachedState(t *testing.T) {
+	signer := newFirebaseTestSigner(t)
+	runtime := New(config.Config{
+		RequireAuth: true, FirebaseProjectID: "firebase-project", FirebaseJWKSURL: signer.jwks.URL, QueryCacheEnabled: true,
+	})
+	permissions := map[string]any{"globalRoles": []any{"member"}}
+	runtime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, identity firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		return &firebaseTenantMembership{UserID: "member-a", FirebaseUID: identity.Subject, Email: identity.Email, Permissions: permissions}, nil
+	}
+	token := signer.token(t, validFirebaseClaims("firebase-project"))
+	first, err := runtime.authenticateSocketWithState(context.Background(), "project-a", "", token, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDirective := runtime.queryCacheDirective(first.ProjectID, first.TenantID, callerContext{user: first.User, permissions: first.Permissions})
+	connection := &wsConn{
+		server: runtime, project: first.ProjectID, tenant: first.TenantID, user: first.User, perms: first.Permissions,
+		auth: true, authToken: token, authCheckedAt: time.Now(), firebaseAuth: first.Firebase,
+		cacheScope: firstDirective.Scope, syncScope: firstDirective.SyncScope,
+		subs: map[string]querySubscription{}, syncs: map[string]*syncSubscription{},
+	}
+	connection.firebaseAuth.ExpiresAt = time.Now().Add(-time.Second)
+	if err := connection.revalidateAppAuth(context.Background()); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expired Firebase socket revalidation = %v", err)
+	}
+
+	connection.firebaseAuth.ExpiresAt = time.Now().Add(time.Hour)
+	connection.authCheckedAt = time.Now().Add(-firebaseMembershipRevalidationInterval)
+	permissions = map[string]any{"globalRoles": []any{"admin"}}
+	if err := connection.revalidateAppAuth(context.Background()); err == nil || !strings.Contains(err.Error(), "permissions changed") {
+		t.Fatalf("changed Firebase permissions did not invalidate the live scope: %v", err)
+	}
+	connection.clearAuthentication()
+	if connection.cacheScope != "" || connection.syncScope != "" {
+		t.Fatal("permission change retained a stale resume scope")
+	}
+	second, err := runtime.authenticateSocketWithState(context.Background(), "project-a", "", token, "tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondDirective := runtime.queryCacheDirective(second.ProjectID, second.TenantID, callerContext{user: second.User, permissions: second.Permissions})
+	if firstDirective.Scope == secondDirective.Scope || firstDirective.SyncScope == secondDirective.SyncScope {
+		t.Fatal("changed Firebase permissions reused a prior query or sync resume scope")
 	}
 }

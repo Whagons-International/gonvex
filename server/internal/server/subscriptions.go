@@ -1612,6 +1612,7 @@ func (group *sharedSubscription) firstAuthorizedListener(listeners []querySubscr
 		}
 		if err := listener.conn.revalidateAppAuth(listener.ctx); err != nil {
 			if listener.ctx.Err() == nil {
+				listener.conn.clearAuthentication()
 				listener.conn.write(serverMessage{Type: "query.error", ID: listener.id, Error: "authentication is required"})
 			}
 			continue

@@ -70,35 +70,55 @@ func (s *Server) firebaseIdentityFromToken(ctx context.Context, firebaseProjectI
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("authentication is required")
 	}
-	return s.verifyFirebaseIDToken(ctx, firebaseProjectID, token)
+	identity, err := s.verifyFirebaseIDTokenIdentity(ctx, firebaseProjectID, token)
+	if err != nil {
+		return nil, err
+	}
+	return identity.User, nil
 }
 
 func (s *Server) verifyFirebaseIDToken(ctx context.Context, firebaseProjectID string, token string) (*gonvex.User, error) {
+	identity, err := s.verifyFirebaseIDTokenIdentity(ctx, firebaseProjectID, token)
+	if err != nil {
+		return nil, err
+	}
+	return identity.User, nil
+}
+
+type firebaseTokenIdentity struct {
+	User          *gonvex.User
+	Subject       string
+	Email         string
+	EmailVerified bool
+	ExpiresAt     time.Time
+}
+
+func (s *Server) verifyFirebaseIDTokenIdentity(ctx context.Context, firebaseProjectID string, token string) (firebaseTokenIdentity, error) {
 	parts := strings.Split(strings.TrimSpace(token), ".")
 	if len(parts) != 3 {
-		return nil, fmt.Errorf("the Firebase ID token is malformed")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token is malformed")
 	}
 	var header struct {
 		Algorithm string `json:"alg"`
 		KeyID     string `json:"kid"`
 	}
 	if err := decodeJWTPart(parts[0], &header); err != nil || header.Algorithm != "RS256" || header.KeyID == "" {
-		return nil, fmt.Errorf("the Firebase ID token has an invalid header")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token has an invalid header")
 	}
 	key, err := s.firebasePublicKey(ctx, header.KeyID, false)
 	if err != nil {
-		return nil, err
+		return firebaseTokenIdentity{}, err
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return nil, fmt.Errorf("the Firebase ID token has an invalid signature")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token has an invalid signature")
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) != nil {
 		// A key can rotate before its cache TTL expires. Refresh once first.
 		refreshed, refreshErr := s.firebasePublicKey(ctx, header.KeyID, true)
 		if refreshErr != nil || rsa.VerifyPKCS1v15(refreshed, crypto.SHA256, digest[:], signature) != nil {
-			return nil, fmt.Errorf("the Firebase ID token signature is invalid")
+			return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token signature is invalid")
 		}
 	}
 	var claims struct {
@@ -106,33 +126,39 @@ func (s *Server) verifyFirebaseIDToken(ctx context.Context, firebaseProjectID st
 		Audience  string `json:"aud"`
 		Subject   string `json:"sub"`
 		Email     string `json:"email"`
+		Verified  bool   `json:"email_verified"`
 		ExpiresAt int64  `json:"exp"`
 		IssuedAt  int64  `json:"iat"`
 	}
 	if err := decodeJWTPart(parts[1], &claims); err != nil {
-		return nil, fmt.Errorf("the Firebase ID token claims are malformed")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token claims are malformed")
 	}
 	project := strings.TrimSpace(firebaseProjectID)
 	now := time.Now().Unix()
 	if claims.Issuer != "https://securetoken.google.com/"+project {
-		return nil, fmt.Errorf("the Firebase ID token issuer is invalid")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token issuer is invalid")
 	}
 	if claims.Audience != project {
-		return nil, fmt.Errorf("the Firebase ID token audience is invalid")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token audience is invalid")
 	}
 	if strings.TrimSpace(claims.Subject) == "" {
-		return nil, fmt.Errorf("the Firebase ID token has no subject")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token has no subject")
 	}
 	if claims.ExpiresAt <= now {
-		return nil, fmt.Errorf("the Firebase ID token has expired")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token has expired")
 	}
 	// Small forward tolerance for clock skew between Google and this runtime.
 	if claims.IssuedAt > now+300 {
-		return nil, fmt.Errorf("the Firebase ID token was issued in the future")
+		return firebaseTokenIdentity{}, fmt.Errorf("the Firebase ID token was issued in the future")
 	}
-	return &gonvex.User{
-		ID:    strings.TrimSpace(claims.Subject),
-		Email: strings.ToLower(strings.TrimSpace(claims.Email)),
+	subject := strings.TrimSpace(claims.Subject)
+	email := strings.ToLower(strings.TrimSpace(claims.Email))
+	return firebaseTokenIdentity{
+		User:          &gonvex.User{ID: subject, Email: email},
+		Subject:       subject,
+		Email:         email,
+		EmailVerified: claims.Verified,
+		ExpiresAt:     time.Unix(claims.ExpiresAt, 0).UTC(),
 	}, nil
 }
 

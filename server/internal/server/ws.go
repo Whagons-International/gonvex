@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -376,6 +377,7 @@ type wsConn struct {
 	auth              bool
 	authToken         string
 	authCheckedAt     time.Time
+	firebaseAuth      *firebaseSocketAuthContext
 	cacheScope        string
 	syncScope         string
 	connectedAt       time.Time
@@ -537,12 +539,16 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 		if c.tenantPinned {
 			currentTenant = c.tenant
 		}
-		user, permissions, project, tenant, err := c.server.authenticateSocket(ctx, requestedProject, currentTenant, message.Token, message.Tenant)
+		authentication, err := c.server.authenticateSocketWithState(ctx, requestedProject, currentTenant, message.Token, message.Tenant)
 		if err != nil {
 			c.clearAuthentication()
 			c.write(serverMessage{Type: "auth.error", ID: message.ID, Error: err.Error()})
 			return
 		}
+		user := authentication.User
+		permissions := authentication.Permissions
+		project := authentication.ProjectID
+		tenant := authentication.TenantID
 		caller := callerContext{user: user, permissions: permissions}
 		directive := c.server.queryCacheDirective(project, tenant, caller)
 		cacheScope := ""
@@ -563,6 +569,7 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 		c.auth = true
 		c.authToken = message.Token
 		c.authCheckedAt = time.Now()
+		c.firebaseAuth = authentication.Firebase
 		c.cacheScope = cacheScope
 		c.syncScope = connSyncScope
 		c.syncReadyMany = message.Capabilities != nil && message.Capabilities.SyncReadyMany == 1
@@ -852,12 +859,14 @@ func transactionEntryFromClientTelemetry(project string, tenant string, message 
 }
 
 func (c *wsConn) requireAuth(ctx context.Context, errorType string, id string) bool {
-	if !c.server.projectRequiresAuthentication(ctx, c.project) {
-		return true
-	}
+	requiresAuthentication := c.server.projectRequiresAuthentication(ctx, c.project)
 	c.mu.Lock()
+	hasFirebaseAuth := c.firebaseAuth != nil
 	authenticated := c.auth
 	c.mu.Unlock()
+	if !requiresAuthentication && !hasFirebaseAuth {
+		return true
+	}
 	if authenticated && c.revalidateAppAuth(ctx) == nil {
 		return true
 	}
@@ -875,6 +884,11 @@ func (c *wsConn) revalidateAppAuth(ctx context.Context) error {
 	tenant := c.tenant
 	checkedAt := c.authCheckedAt
 	authenticated := c.auth
+	var firebaseAuth *firebaseSocketAuthContext
+	if c.firebaseAuth != nil {
+		copied := *c.firebaseAuth
+		firebaseAuth = &copied
+	}
 	c.mu.Unlock()
 	nativeEnabled := false
 	if strings.TrimSpace(c.server.projectRegistryURL()) != "" {
@@ -884,7 +898,7 @@ func (c *wsConn) revalidateAppAuth(ctx context.Context) error {
 			return fmt.Errorf("project authentication configuration is unavailable")
 		}
 	}
-	if !c.server.config.RequireAuth && !nativeEnabled {
+	if !c.server.config.RequireAuth && !nativeEnabled && firebaseAuth == nil {
 		return nil
 	}
 	if !authenticated {
@@ -894,7 +908,41 @@ func (c *wsConn) revalidateAppAuth(ctx context.Context) error {
 	if nativeEnabled && !nativeToken {
 		return fmt.Errorf("a Gonvex app session is required")
 	}
-	if !nativeToken || time.Since(checkedAt) < 5*time.Second {
+	if firebaseAuth != nil {
+		if !time.Now().Before(firebaseAuth.ExpiresAt) {
+			return fmt.Errorf("the Firebase ID token has expired")
+		}
+		if time.Since(checkedAt) < firebaseMembershipRevalidationInterval {
+			return nil
+		}
+		identity, membership, err := c.server.authenticateFirebaseTenant(ctx, project, tenant, token)
+		if err != nil {
+			return err
+		}
+		if identity.Subject != firebaseAuth.Subject || membership.UserID != firebaseAuth.MembershipUserID {
+			return fmt.Errorf("tenant membership changed")
+		}
+		c.mu.Lock()
+		if c.authToken != token || c.firebaseAuth == nil ||
+			c.firebaseAuth.Subject != firebaseAuth.Subject ||
+			c.firebaseAuth.MembershipUserID != firebaseAuth.MembershipUserID {
+			c.mu.Unlock()
+			return nil
+		}
+		if !reflect.DeepEqual(c.perms, membership.Permissions) {
+			c.mu.Unlock()
+			return fmt.Errorf("tenant permissions changed")
+		}
+		c.user = &gonvex.User{ID: identity.Subject, Email: identity.Email}
+		if membership.Email != "" {
+			c.user.Email = membership.Email
+		}
+		c.authCheckedAt = time.Now()
+		c.firebaseAuth.ExpiresAt = identity.ExpiresAt
+		c.mu.Unlock()
+		return nil
+	}
+	if !nativeToken || time.Since(checkedAt) < firebaseMembershipRevalidationInterval {
 		return nil
 	}
 	session, _, err := c.server.validateAppSession(ctx, project, token, tenant)
@@ -925,6 +973,7 @@ func (c *wsConn) clearAuthentication() {
 	c.auth = false
 	c.authToken = ""
 	c.authCheckedAt = time.Time{}
+	c.firebaseAuth = nil
 	c.cacheScope = ""
 	c.syncScope = ""
 	for id, sub := range c.subs {

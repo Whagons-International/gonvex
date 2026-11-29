@@ -12,24 +12,43 @@ import (
 	"github.com/gonvex/gonvex/server/internal/landlord"
 )
 
+type socketAuthentication struct {
+	User        *gonvex.User
+	Permissions map[string]any
+	ProjectID   string
+	TenantID    string
+	Firebase    *firebaseSocketAuthContext
+}
+
 func (s *Server) authenticateSocket(ctx context.Context, projectID string, currentTenantID string, token string, requestedTenantID string) (*gonvex.User, map[string]any, string, string, error) {
-	if err := s.requireProjectDatabase(projectID); err != nil {
+	authentication, err := s.authenticateSocketWithState(ctx, projectID, currentTenantID, token, requestedTenantID)
+	if err != nil {
 		return nil, nil, "", "", err
+	}
+	return authentication.User, authentication.Permissions, authentication.ProjectID, authentication.TenantID, nil
+}
+
+func (s *Server) authenticateSocketWithState(ctx context.Context, projectID string, currentTenantID string, token string, requestedTenantID string) (socketAuthentication, error) {
+	if err := s.requireProjectDatabase(projectID); err != nil {
+		return socketAuthentication{}, err
 	}
 	if strings.HasPrefix(strings.TrimSpace(token), "gvx_session_") {
 		session, tenantID, err := s.validateAppSession(ctx, projectID, token, requestedTenantID)
 		if err != nil {
-			return nil, nil, "", "", err
+			return socketAuthentication{}, err
 		}
-		return &gonvex.User{ID: session.User.ID, Email: session.User.Email}, session.Permissions, session.ProjectID, tenantID, nil
+		return socketAuthentication{
+			User: &gonvex.User{ID: session.User.ID, Email: session.User.Email}, Permissions: session.Permissions,
+			ProjectID: session.ProjectID, TenantID: tenantID,
+		}, nil
 	}
 	if strings.TrimSpace(s.projectRegistryURL()) != "" {
 		nativeEnabled, err := s.nativeAppAuthEnabled(ctx, projectID)
 		if err != nil {
-			return nil, nil, "", "", fmt.Errorf("project authentication configuration is unavailable")
+			return socketAuthentication{}, fmt.Errorf("project authentication configuration is unavailable")
 		}
 		if nativeEnabled {
-			return nil, nil, "", "", fmt.Errorf("a Gonvex app session is required")
+			return socketAuthentication{}, fmt.Errorf("a Gonvex app session is required")
 		}
 	}
 	// Both fallbacks below hand the app an identity taken from the presented
@@ -37,47 +56,65 @@ func (s *Server) authenticateSocket(ctx context.Context, projectID string, curre
 	// when the token's signature was checked, which firebaseIdentityFromToken
 	// does whenever the project declares Firebase configuration.
 	firebaseProjectID := s.firebaseProjectID(ctx, projectID)
-	appIdentity := func() (*gonvex.User, string, error) {
-		user, err := s.firebaseIdentityFromToken(ctx, firebaseProjectID, token)
-		if err != nil {
-			return nil, "", err
-		}
+	appIdentity := func() (socketAuthentication, error) {
 		tenant := tenantIDFromRequest(projectID, requestedTenantID)
 		if requestedTenantID == "" {
 			tenant = tenantIDFromRequest(projectID, currentTenantID)
 		}
-		return user, tenant, nil
+		if firebaseProjectID == "" {
+			user, err := s.firebaseIdentityFromToken(ctx, firebaseProjectID, token)
+			if err != nil {
+				return socketAuthentication{}, err
+			}
+			return socketAuthentication{User: user, Permissions: map[string]any{}, ProjectID: projectID, TenantID: tenant}, nil
+		}
+		identity, membership, err := s.authenticateFirebaseTenant(ctx, projectID, tenant, token)
+		if err != nil {
+			return socketAuthentication{}, err
+		}
+		user := &gonvex.User{ID: identity.Subject, Email: identity.Email}
+		if membership.Email != "" {
+			user.Email = membership.Email
+		}
+		return socketAuthentication{
+			User: user, Permissions: membership.Permissions, ProjectID: projectID, TenantID: tenant,
+			Firebase: &firebaseSocketAuthContext{
+				Subject: identity.Subject, MembershipUserID: membership.UserID, ExpiresAt: identity.ExpiresAt,
+			},
+		}, nil
 	}
 	hasVerifiedAppIdentity := firebaseProjectID != ""
 
 	if s.config.LandlordURL == "" {
 		if s.config.RequireAuth && !hasVerifiedAppIdentity {
-			return nil, nil, "", "", fmt.Errorf("landlord database URL is not configured")
+			return socketAuthentication{}, fmt.Errorf("landlord database URL is not configured")
 		}
-		user, tenant, err := appIdentity()
+		authentication, err := appIdentity()
 		if err != nil {
-			return nil, nil, "", "", err
+			return socketAuthentication{}, err
 		}
-		return user, map[string]any{}, projectID, tenant, nil
+		return authentication, nil
 	}
 
 	session, err := landlord.ValidateSession(ctx, s.config.LandlordURL, token, requestedTenantID)
 	if err != nil {
 		if s.config.RequireAuth && !hasVerifiedAppIdentity {
-			return nil, nil, "", "", err
+			return socketAuthentication{}, err
 		}
-		user, tenant, identityErr := appIdentity()
+		authentication, identityErr := appIdentity()
 		if identityErr != nil {
-			return nil, nil, "", "", identityErr
+			return socketAuthentication{}, identityErr
 		}
-		return user, map[string]any{}, projectID, tenant, nil
+		return authentication, nil
 	}
 	user := &gonvex.User{ID: session.UserID, Email: session.Email}
 	permissions, err := s.loadTenantPermissions(ctx, projectID, session.ActiveTenantID, session.UserID)
 	if err != nil {
-		return nil, nil, "", "", err
+		return socketAuthentication{}, err
 	}
-	return user, permissions, projectID, session.ActiveTenantID, nil
+	return socketAuthentication{
+		User: user, Permissions: permissions, ProjectID: projectID, TenantID: session.ActiveTenantID,
+	}, nil
 }
 
 func devUserFromJWT(token string) *gonvex.User {
