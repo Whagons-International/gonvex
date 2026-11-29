@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -158,6 +159,15 @@ func (l *Loader) Load(projectID string, bundle manifest.SourceBundle) (*gonvex.A
 
 func (l *Loader) compileBundle(projectID string, modulePath string, packageName string, bundle manifest.SourceBundle) (*gonvex.App, error) {
 	projectDir := filepath.Join(l.cacheDir, sanitizeProjectID(projectID))
+	targets := make(map[string]string, len(bundle.Files))
+	for relPath := range bundle.Files {
+		target, err := bundleFileTarget(projectDir, relPath)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bundle file path %q: %w", relPath, err)
+		}
+		targets[relPath] = target
+	}
+
 	if err := os.RemoveAll(projectDir); err != nil {
 		return nil, fmt.Errorf("reset project bundle cache: %w", err)
 	}
@@ -175,7 +185,7 @@ func (l *Loader) compileBundle(projectID string, modulePath string, packageName 
 		if strings.Contains(string(content), godanticImportPath) {
 			needsGodantic = true
 		}
-		target := filepath.Join(projectDir, filepath.FromSlash(relPath))
+		target := targets[relPath]
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return nil, fmt.Errorf("create dir for %s: %w", relPath, err)
 		}
@@ -197,6 +207,54 @@ func (l *Loader) compileBundle(projectID string, modulePath string, packageName 
 		return nil, err
 	}
 	return app, nil
+}
+
+func bundleFileTarget(projectDir string, relPath string) (string, error) {
+	if strings.ContainsRune(relPath, '\x00') {
+		return "", fmt.Errorf("path contains NUL")
+	}
+	// Bundle paths are slash-separated on every platform. Reject backslashes
+	// everywhere so Windows-rooted and traversal forms cannot be interpreted
+	// differently by the host that compiles the bundle.
+	if strings.ContainsRune(relPath, '\\') {
+		return "", fmt.Errorf("path contains a backslash")
+	}
+	// Colons can introduce Windows drive-relative paths or alternate data
+	// streams. They are not emitted by the slash-normalized bundle builder.
+	if strings.ContainsRune(relPath, ':') {
+		return "", fmt.Errorf("path contains a colon")
+	}
+	if !fs.ValidPath(relPath) {
+		return "", fmt.Errorf("path is not a clean relative file path")
+	}
+	for _, segment := range strings.Split(relPath, "/") {
+		// Win32 normalizes trailing spaces and periods in short paths. Reject
+		// those aliases before a segment such as ".. " can become traversal.
+		if strings.HasSuffix(segment, " ") || strings.HasSuffix(segment, ".") {
+			return "", fmt.Errorf("path segment has a trailing space or period")
+		}
+	}
+	localized, err := filepath.Localize(relPath)
+	if err != nil {
+		return "", fmt.Errorf("path cannot be represented on this platform: %w", err)
+	}
+
+	root, err := filepath.Abs(projectDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve project bundle directory: %w", err)
+	}
+	target, err := filepath.Abs(filepath.Join(root, localized))
+	if err != nil {
+		return "", fmt.Errorf("resolve bundle file target: %w", err)
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", fmt.Errorf("check bundle file containment: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path escapes the project bundle directory")
+	}
+	return target, nil
 }
 
 func HashFiles(files map[string]string) string {
