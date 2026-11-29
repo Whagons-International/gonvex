@@ -10,7 +10,7 @@ import { rfc3339 } from "../schema";
 import { proxySignature, proxyUrl } from "../signing";
 import { presignUrl } from "../sigv4";
 import { decodeStoreContent } from "../store";
-import { TenantFiles, UPLOAD_RESERVATION_UNAVAILABLE } from "../tenant-files";
+import { TenantFiles, UPLOAD_COMPLETION_REJECTED, UPLOAD_RESERVATION_UNAVAILABLE } from "../tenant-files";
 import { handleStorageRequest } from "../../../router/storage/index";
 import type { TestFilesTenant } from "./worker";
 
@@ -63,6 +63,15 @@ async function post(url: string, body: BodyInit, contentType = "application/octe
 const bytes = (text: string) => new TextEncoder().encode(text);
 const PNG = bytes("\x89PNG-0123456789");
 
+function stream(...chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+}
+
 async function uploaded(t: ReturnType<typeof tenant>, who: FilesSession, options: Record<string, unknown> = {}, body: Uint8Array = PNG, contentType = "image/png") {
   const target = await t.as(who).call("generateUploadUrl", { contentType, size: body.byteLength, ...options }) as Upload;
   const response = await post(target.url, body, contentType);
@@ -80,11 +89,37 @@ describe("signed proxy uploads", () => {
       body: bytes("four"),
       headers: { "content-type": "text/plain", "content-length": "4" },
     });
-    expect(response.status).toBe(413);
-    expect(await response.text()).toBe("upload too large");
+    const responseBody = await response.text();
+    expect([response.status, responseBody]).toEqual([413, "upload too large"]);
     const key = objectKey("proj", t.id, target.fileId);
     expect(await env.FILES.head(key)).toBeNull();
     expect(await t.rows("SELECT consumed_at FROM _gonvex_storage_uploads WHERE object_key = ?", key)).toEqual([{ consumed_at: null }]);
+  });
+
+  it.each([
+    ["declared ceiling", 8],
+    ["reservation ceiling", 3],
+  ])("caps a known-length stream at its %s when Content-Length understates the actual bytes", async (_label, reservation) => {
+    const t = tenant();
+    const target = await t.as(t.alice).call("generateUploadUrl", { size: reservation, contentType: "text/plain", visibility: "tenant" }) as Upload;
+    const key = objectKey("proj", t.id, target.fileId);
+    const response = await handleStorageRequest(new Request(target.url, {
+      method: "POST",
+      body: stream(bytes("ab"), bytes("cd")),
+      headers: { "content-type": "text/plain", "content-length": "3" },
+    }), { bucket: env.FILES, config, tenant: () => t.rpc });
+
+    const responseBody = await response.text();
+    expect([response.status, responseBody]).toEqual([413, "upload too large"]);
+    expect(await env.FILES.head(key)).toBeNull();
+    expect(await t.rows("SELECT status,size_bytes,checksum FROM _gonvex_files WHERE id=?", target.fileId)).toEqual([
+      { status: "pending", size_bytes: reservation, checksum: "" },
+    ]);
+    expect(await t.rows("SELECT consumed_at,claimed_size_bytes FROM _gonvex_storage_uploads WHERE object_key=?", key)).toEqual([
+      { consumed_at: null, claimed_size_bytes: null },
+    ]);
+    const download = await t.as(t.alice).call("generateDownloadUrl", { fileId: target.fileId }) as string;
+    expect((await SELF.fetch(download)).status).toBe(404);
   });
 
   it("mints a ticketed POST URL, accepts it once and answers Rust's statuses and bodies", async () => {
@@ -137,6 +172,35 @@ describe("signed proxy uploads", () => {
     expect((await post(target.url, bytes("abc"), "text/plain")).status).toBe(200);
   });
 
+  it("atomically refuses invalid type and declared size even when release is broken, without calling R2", async () => {
+    const t = tenant();
+    const target = await t.as(t.alice).call("generateUploadUrl", { size: 3, contentType: "text/plain" }) as Upload;
+    let releases = 0;
+    let puts = 0;
+    const tenantWithBrokenRelease = {
+      filesClaimUpload: (...args: Parameters<FilesTenantRpc["filesClaimUpload"]>) => t.rpc.filesClaimUpload(...args),
+      filesReleaseUpload: async () => { releases++; throw new Error("release unavailable"); },
+    } as unknown as FilesTenantRpc;
+    const bucket = { put: async () => { puts++; throw new Error("R2 must not be called"); } } as unknown as R2Bucket;
+    const route = (request: Request) => handleStorageRequest(request, { bucket, config, tenant: () => tenantWithBrokenRelease });
+
+    const badType = await route(new Request(target.url, {
+      method: "POST", body: bytes("abc"), headers: { "content-type": "application/json", "content-length": "3" },
+    }));
+    expect(badType.status).toBe(400);
+    expect(await badType.json()).toEqual({ error: "upload content type does not match reservation" });
+
+    const tooLarge = await route(new Request(target.url, {
+      method: "POST", body: bytes("four"), headers: { "content-type": "text/plain", "content-length": "4" },
+    }));
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.text()).toBe("upload too large");
+    expect({ releases, puts }).toEqual({ releases: 0, puts: 0 });
+    expect(await t.rows("SELECT consumed_at,claimed_size_bytes FROM _gonvex_storage_uploads WHERE file_id=?", target.fileId)).toEqual([
+      { consumed_at: null, claimed_size_bytes: null },
+    ]);
+  });
+
   it("caps an unknown-length stream at its ticket reservation before R2 sees it", async () => {
     const t = tenant();
     const target = await t.as(t.alice).call("generateUploadUrl", { size: 3, contentType: "application/octet-stream" }) as Upload;
@@ -153,6 +217,37 @@ describe("signed proxy uploads", () => {
     expect(response.status).toBe(413);
     expect(await env.FILES.head(objectKey("proj", t.id, target.fileId))).toBeNull();
     expect(await t.rows("SELECT consumed_at FROM _gonvex_storage_uploads WHERE file_id=?", target.fileId)).toEqual([{ consumed_at: null }]);
+  });
+
+  it("completion, HEAD finalization and download all reject an over-claim proxy object", async () => {
+    const t = tenant();
+    const target = await t.as(t.alice).call("generateUploadUrl", { size: 3, contentType: "text/plain", visibility: "tenant" }) as Upload;
+    const key = objectKey("proj", t.id, target.fileId);
+    const claim = await t.rpc.filesClaimUpload(key, "text/plain", 3);
+    expect(claim.ok).toBe(true);
+    if (!claim.ok) throw new Error(claim.error);
+    await env.FILES.put(key, bytes("four"), { httpMetadata: { contentType: "text/plain" } });
+
+    expect(await t.within((instance) => {
+      try {
+        instance.files.completeUpload(key, claim.consumedAt, 4, "text/plain", "bad-etag");
+      } catch (error) {
+        return String((error as Error).message);
+      }
+      return "completed";
+    })).toBe(UPLOAD_COMPLETION_REJECTED);
+    const download = await t.as(t.alice).call("generateDownloadUrl", { fileId: target.fileId }) as string;
+    expect((await SELF.fetch(download)).status).toBe(404);
+    expect(await t.within(async (instance) => {
+      try {
+        await instance.files.metadata(t.alice, target.fileId, true);
+      } catch (error) {
+        return String((error as Error).message);
+      }
+      return "finalized";
+    })).toBe("file is not uploaded");
+    expect(await env.FILES.head(key)).toBeNull();
+    expect(await t.rows("SELECT status,checksum FROM _gonvex_files WHERE id=?", target.fileId)).toEqual([{ status: "pending", checksum: "" }]);
   });
 
   it("serializes concurrent uses of the same ticket", async () => {
@@ -240,8 +335,8 @@ describe("signed proxy uploads", () => {
         config,
       }).ensureSchema();
     });
-    expect(await t.rows("SELECT name FROM pragma_table_info('_gonvex_storage_uploads') WHERE name IN ('reserved_size_bytes','content_type') ORDER BY name")).toEqual([
-      { name: "content_type" }, { name: "reserved_size_bytes" },
+    expect(await t.rows("SELECT name FROM pragma_table_info('_gonvex_storage_uploads') WHERE name IN ('reserved_size_bytes','content_type','claimed_size_bytes') ORDER BY name")).toEqual([
+      { name: "claimed_size_bytes" }, { name: "content_type" }, { name: "reserved_size_bytes" },
     ]);
     const response = await post(target.url, bytes("abc"), "text/plain");
     expect(response.status).toBe(409);
@@ -279,12 +374,12 @@ describe("signed proxy uploads", () => {
     const t = tenant();
     expect(await t.as(t.alice).fails("generateUploadUrl", { size: (128 << 20) + 1 })).toBe("upload too large");
     const target = await t.as(t.alice).call("generateUploadUrl", { size: 1, contentType: "application/octet-stream" }) as Upload;
-    const response = await SELF.fetch(target.url, { method: "POST", body: "x", headers: { "content-length": String((128 << 20) + 1) } }).catch(() => undefined);
-    // workerd may refuse a lying Content-Length itself; when it reaches the router the answer is Rust's 413.
-    if (response) {
-      expect(response.status).toBe(413);
-      expect(await response.text()).toBe("upload too large");
-    }
+    const response = await handleStorageRequest(new Request(target.url, {
+      method: "POST", body: stream(bytes("x")),
+      headers: { "content-type": "application/octet-stream", "content-length": String((128 << 20) + 1) },
+    }), { bucket: env.FILES, config, tenant: () => t.rpc });
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe("upload too large");
   });
 });
 
@@ -785,7 +880,7 @@ describe("rows read and written (PR numbers)", () => {
     const target = await t.as(t.alice).call("generateUploadUrl", { visibility: "tenant", size: PNG.byteLength, contentType: "image/png" }) as Upload;
     const table = [
       await measure("generateUploadUrl", () => t.as(t.alice).call("generateUploadUrl", { visibility: "tenant", size: 1, contentType: "application/octet-stream" })),
-      await measure("proxy upload (claim)", () => post(target.url, PNG)),
+      await measure("proxy upload (claim)", () => post(target.url, PNG, "image/png")),
       await measure("getMetadata (finalize)", () => t.as(t.alice).call("getMetadata", { fileId: target.fileId })),
       await measure("getUrl", () => t.as(t.alice).call("getUrl", { fileId: target.fileId })),
       await measure("proxy download (lookup)", async () => (await SELF.fetch(await t.as(t.alice).call("getUrl", { fileId: target.fileId }) as string)).arrayBuffer()),
@@ -795,10 +890,10 @@ describe("rows read and written (PR numbers)", () => {
     // [operation, statements, rows read, rows written] on the tenant object. Writes count index entries.
     expect(table).toEqual([
       ["generateUploadUrl", 2, 0, 6],
-      ["proxy upload (claim)", 4, 5, 2],
+      ["proxy upload (claim)", 4, 11, 2],
       ["getMetadata (finalize)", 1, 1, 0],
       ["getUrl", 1, 1, 0],
-      ["proxy download (lookup)", 2, 2, 0], // getUrl's row, then the proxy's lookup
+      ["proxy download (lookup)", 2, 3, 0], // getUrl's row, then the proxy's file + ticket lookup
       ["store", 1, 1, 4],
       ["delete", 2, 2, 1],
     ]);

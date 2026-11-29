@@ -15,8 +15,9 @@ D.1 "Storage and files" and E.d, with IB1 (0001) and 0012 R6, R12, R13 and R26. 
 | `GET/HEAD/POST/PUT/OPTIONS /storage/{*key}` | router Worker | `router/storage/index.ts` |
 | Proxy signatures, SigV4 presign, keys, inline allowlist, payload parsing | anywhere | `signing.ts`, `sigv4.ts`, `keys.ts`, `media.ts`, `request.ts` |
 
-Known-length uploads and downloads stream between the router and R2; unknown-length uploads are bounded and buffered
-before R2 sees them. Bytes never pass through the tenant object, which handles only ticket and metadata RPCs.
+Known-length uploads pass through a counted `FixedLengthStream` before R2, while unknown-length uploads are bounded
+and buffered before R2 sees them. Downloads stream directly. Bytes never pass through the tenant object, which
+handles only ticket and metadata RPCs.
 
 ## Wiring it in (for the packages that own the objects)
 
@@ -67,11 +68,12 @@ headers (`accept-ranges`, `content-length`, `content-range`, `content-type`, `et
   URL is signed with its owner bound in (`"gonvex-storage-private:"` domain, message `"{key}\n{exp}\n{ownerId}"`), and
   only owner-checked mints produce it. A plain download signature, which is what any unchecked mint produces, gets
   403 on a private file.
-- Every proxy ticket binds the declared maximum size and requested content type. A declared or unknown-length body
-  above that reservation is rejected before R2 is called; smaller bodies succeed and immediately finalize the row
-  with their actual size. New upload URLs require a positive size and non-empty content type; a request with a
-  different content type is refused without consuming the ticket. Migrated legacy tickets with no reservation fail
-  closed and must be regenerated.
+- Every proxy ticket binds the declared maximum size and requested content type. The ticket claim atomically checks
+  the request's content type and declared length, then durably records the effective byte ceiling. Invalid requests
+  never consume a ticket or call R2. Known- and unknown-length bodies are both capped before R2 can atomically commit
+  an object; completion, HEAD finalization and download re-check the durable ceiling. Smaller bodies succeed and
+  immediately finalize the row with their actual size. New upload URLs require a positive size and non-empty content
+  type. Migrated legacy tickets with no reservation or claim ceiling fail closed and must be regenerated.
 
 **Platform-forced:**
 - `store` decodes at most 32 MiB (R26): `storage content exceeds the 33554432 byte limit`. Its bytes are decoded and
@@ -81,14 +83,16 @@ headers (`accept-ranges`, `content-length`, `content-range`, `content-type`, `et
   proxy ticket for it. Proxy uploads still support an HTTP body without `Content-Length`, but URL generation always
   requires its positive maximum size reservation.
 - A proxy upload with no `Content-Length` is buffered to the smaller of its ticket reservation and 32 MiB (413 above
-  either). The 32 MiB value is an isolate-safety outer bound, not an alternate upload allowance.
+  either). A known-length upload streams through the smaller declared/reserved ceiling. The 32 MiB value is an
+  isolate-safety outer bound for unknown-length bodies, not an alternate upload allowance.
 - Proxy URL TTLs are clamped to 1 s – 7 days, as presigned ones are (E.d.3).
 
 ## Tests
 
-`pnpm test` runs `vitest run --root kernel/files`: 40 tests in workerd with a SQLite-backed tenant object, the real
+`pnpm test` runs `vitest run --root kernel/files`: 44 tests in workerd with a SQLite-backed tenant object, the real
 router and a local R2 bucket. They cover uploads (reservations, single use, concurrent reuse, tenant isolation,
-legacy migration, release on failed PUT/R2, every 403/409/413, OPTIONS,
+legacy migration, release on failed PUT/R2, lying known-length streams, atomic invalid-request refusal, recovery
+guards on completion/finalize/download, every 403/409/413, OPTIONS,
 query errors), downloads (headers, inline allowlist, 206 ranges, HEAD, deleted files), the IB1 refusals on every route,
 finalize (Action and inside a Reducer through K04's host), `store` and its cap, direct presigned uploads, SigV4 against
 the AWS documentation vector, the payload parser, and rows read and written per operation.
@@ -100,10 +104,10 @@ Rows on the tenant object (from the test; writes include index entries):
 | Operation | Statements | Rows read | Rows written |
 |---|---|---|---|
 | `generateUploadUrl` (row + ticket) | 2 | 0 | 6 |
-| proxy upload: claim + actual-size completion | 4 | 5 | 2 |
+| proxy upload: claim + actual-size completion | 4 | 11 | 2 |
 | `getMetadata` after proxy completion | 1 | 1 | 0 |
 | `getUrl` (uploaded) | 1 | 1 | 0 |
-| proxy download: row lookup | 1 | 1 | 0 |
+| proxy download: file + ticket lookup | 1 | 2 | 0 |
 | `store` | 1 | 1 | 4 |
 | `delete` | 2 | 2 | 1 |
 

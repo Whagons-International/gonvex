@@ -26,6 +26,7 @@ export const UPLOADS_TABLE_DDL = `CREATE TABLE IF NOT EXISTS _gonvex_storage_upl
   file_id TEXT NOT NULL DEFAULT '',
   reserved_size_bytes INTEGER,
   content_type TEXT,
+  claimed_size_bytes INTEGER,
   consumed_at INTEGER
 )`;
 
@@ -36,6 +37,7 @@ export const UPLOADS_TABLE_DDL = `CREATE TABLE IF NOT EXISTS _gonvex_storage_upl
 export const UPLOAD_TICKET_MIGRATIONS = [
   ["reserved_size_bytes", "ALTER TABLE _gonvex_storage_uploads ADD COLUMN reserved_size_bytes INTEGER"],
   ["content_type", "ALTER TABLE _gonvex_storage_uploads ADD COLUMN content_type TEXT"],
+  ["claimed_size_bytes", "ALTER TABLE _gonvex_storage_uploads ADD COLUMN claimed_size_bytes INTEGER"],
 ] as const;
 
 export const FILES_SCHEMA: readonly string[] = [

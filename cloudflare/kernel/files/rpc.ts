@@ -18,9 +18,9 @@ export interface FilesTenantRpc {
   filesPrepareStore(session: FilesSession, request: { contentType: string; visibility: string; ownerId: string }, fileId: string, size: number, checksum: string): Promise<StoredObject>;
   filesRecordStored(session: FilesSession, stored: StoredObject): Promise<FileMetadata>;
   filesReadTarget(session: FilesSession, fileId: string): Promise<ReadTarget>;
-  filesClaimUpload(key: string): Promise<ClaimResult>;
+  filesClaimUpload(key: string, contentType: string, declaredSize: number | undefined): Promise<ClaimResult>;
   filesReleaseUpload(key: string, consumedAt: number): Promise<void>;
-  filesCompleteUpload(key: string, consumedAt: number, actualSize: number, checksum: string): Promise<void>;
+  filesCompleteUpload(key: string, consumedAt: number, actualSize: number, contentType: string, checksum: string): Promise<void>;
   filesDownloadTarget(key: string): Promise<DownloadTarget | null>;
 }
 
@@ -31,9 +31,9 @@ export function filesRpc(files: TenantFiles): FilesTenantRpc {
     filesPrepareStore: async (session, request, fileId, size, checksum) => files.prepareStore(session, request, fileId, size, checksum),
     filesRecordStored: async (session, stored) => files.recordStored(session, stored),
     filesReadTarget: (session, fileId) => files.readTarget(session, fileId),
-    filesClaimUpload: async (key) => files.claimUpload(key),
+    filesClaimUpload: async (key, contentType, declaredSize) => files.claimUpload(key, contentType, declaredSize),
     filesReleaseUpload: async (key, consumedAt) => files.releaseUpload(key, consumedAt),
-    filesCompleteUpload: async (key, consumedAt, actualSize, checksum) => files.completeUpload(key, consumedAt, actualSize, checksum),
+    filesCompleteUpload: async (key, consumedAt, actualSize, contentType, checksum) => files.completeUpload(key, consumedAt, actualSize, contentType, checksum),
     filesDownloadTarget: async (key) => files.downloadTarget(key),
   };
 }

@@ -4,7 +4,7 @@
 // HEAD, delete); upload and download bytes stream through the router, never
 // through the tenant object.
 import { FILE_NOT_FOUND, type FilesSession, mayAccess, ownerFor, visibilityFor } from "./access";
-import { DEFAULT_DOWNLOAD_SECONDS, DEFAULT_UPLOAD_SECONDS, type FilesConfig, MAX_UPLOAD_BYTES, ttlSeconds } from "./config";
+import { DEFAULT_DOWNLOAD_SECONDS, DEFAULT_UPLOAD_SECONDS, type FilesConfig, MAX_STORE_BYTES, MAX_UPLOAD_BYTES, ttlSeconds } from "./config";
 import { newFileId, objectKey, parseObjectKey } from "./keys";
 import { parseStorageRequest, type StorageRequest } from "./request";
 import { FILE_COLUMNS, FILES_SCHEMA, type FileMetadata, type FileRow, metadataOf, NOW_MS_SQL, UPLOAD_TICKET_MIGRATIONS, visibilityOf } from "./schema";
@@ -17,6 +17,7 @@ export const UPLOAD_CONSUMED = "upload already consumed";
 export const UPLOAD_RESERVATION_UNAVAILABLE = "upload reservation unavailable";
 export const UPLOAD_COMPLETION_REJECTED = "upload completion rejected";
 export const UPLOAD_CONTENT_TYPE_MISMATCH = "upload content type does not match reservation";
+export const UPLOAD_TOO_LARGE = "upload too large";
 
 /** What a stored object adds to `_gonvex_files` (the bytes are already in R2). */
 export interface StoredObject {
@@ -52,8 +53,31 @@ export type ClaimResult = {
   ok: true;
   consumedAt: number;
   reservedSize: number;
+  maxSize: number;
   contentType: string;
 } | { ok: false; error: string };
+
+interface UploadReservation {
+  object_key: string;
+  reserved_size_bytes: number | null;
+  content_type: string | null;
+  claimed_size_bytes: number | null;
+  consumed_at: number | null;
+}
+
+interface DownloadTargetRow {
+  visibility: string;
+  owner_id: string;
+  deleted_at: number | null;
+  status: string;
+  size_bytes: number;
+  content_type: string;
+  upload_key: string | null;
+  reserved_size_bytes: number | null;
+  upload_content_type: string | null;
+  claimed_size_bytes: number | null;
+  consumed_at: number | null;
+}
 
 /** What the download proxy needs to verify a URL: the row's visibility and owner (no row: deleted or unknown). */
 export interface DownloadTarget {
@@ -262,17 +286,38 @@ export class TenantFiles {
     if (!row || row.deleted_at !== null || !mayAccess(row, session)) throw new Error(FILE_NOT_FOUND);
     if (finalize && row.status === "pending") {
       const head = await this.bucket.head(row.object_key);
-      if (head) row = this.finalize(fileId, head) ?? row;
+      if (head) {
+        const reservation = this.uploadReservation(row.object_key);
+        if (reservation && !this.validProxyObject(reservation, head.size, head.httpMetadata?.contentType ?? "")) {
+          // A proxy object that does not match the durable claim can never be
+          // finalized. Remove the immutable orphan before reporting failure.
+          await this.bucket.delete(row.object_key);
+          throw new Error("file is not uploaded");
+        }
+        row = this.finalize(fileId, head, reservation !== undefined) ?? row;
+      }
     }
     return row;
   }
 
   /** The finalize UPDATE (storage.rs:657-670); `undefined` if another call finalized it first. */
-  private finalize(fileId: string, head: R2Object): FileRow | undefined {
+  private finalize(fileId: string, head: R2Object, proxy: boolean): FileRow | undefined {
+    const proxyGuard = proxy
+      ? `AND EXISTS (
+           SELECT 1 FROM _gonvex_storage_uploads u
+           WHERE u.object_key=_gonvex_files.object_key AND u.consumed_at IS NOT NULL
+             AND u.reserved_size_bytes IS NOT NULL AND u.reserved_size_bytes>0 AND u.reserved_size_bytes<=?
+             AND u.claimed_size_bytes IS NOT NULL AND u.claimed_size_bytes>=0
+             AND u.content_type=? AND u.content_type<>''
+             AND u.reserved_size_bytes>=? AND u.claimed_size_bytes>=?
+         )`
+      : "";
+    const binds: SqlStorageValue[] = [head.size, head.httpMetadata?.contentType ?? "", head.etag.replace(/^"|"$/g, ""), fileId];
+    if (proxy) binds.push(MAX_UPLOAD_BYTES, head.httpMetadata?.contentType ?? "", head.size, head.size);
     return this.exec<FileRow & Record<string, SqlStorageValue>>(
       `UPDATE _gonvex_files SET status='uploaded',size_bytes=?,content_type=COALESCE(NULLIF(?,''),content_type),checksum=?,uploaded_at=${NOW_MS_SQL}
-       WHERE id=? AND status='pending' RETURNING ${FILE_COLUMNS}`,
-      head.size, head.httpMetadata?.contentType ?? "", head.etag.replace(/^"|"$/g, ""), fileId,
+       WHERE id=? AND status='pending' ${proxyGuard} RETURNING ${FILE_COLUMNS}`,
+      ...binds,
     )[0];
   }
 
@@ -336,7 +381,7 @@ export class TenantFiles {
    * when consumed, or when the file row is no longer `pending`. A key with no
    * ticket is refused too: the kernel mints no unticketed proxy upload URL.
    */
-  claimUpload(key: string): ClaimResult {
+  claimUpload(key: string, contentType: string, declaredSize: number | undefined): ClaimResult {
     if (!this.configured) return { ok: false, error: NOT_CONFIGURED };
     this.ensureSchema();
     return this.options.transactionSync((): ClaimResult => {
@@ -345,9 +390,10 @@ export class TenantFiles {
         file_id: string;
         reserved_size_bytes: number | null;
         content_type: string | null;
+        claimed_size_bytes: number | null;
         consumed_at: number | null;
       }>(
-        "SELECT project_id,file_id,reserved_size_bytes,content_type,consumed_at FROM _gonvex_storage_uploads WHERE object_key=?", key,
+        "SELECT project_id,file_id,reserved_size_bytes,content_type,claimed_size_bytes,consumed_at FROM _gonvex_storage_uploads WHERE object_key=?", key,
       )[0];
       if (!ticket || ticket.consumed_at !== null) return { ok: false, error: UPLOAD_CONSUMED };
       const reservedSize = ticket.reserved_size_bytes;
@@ -363,11 +409,21 @@ export class TenantFiles {
       if (Number(file.size_bytes) !== reservedSize || file.content_type !== ticket.content_type) {
         return { ok: false, error: UPLOAD_RESERVATION_UNAVAILABLE };
       }
+      // Request validation and consumption are one transaction. A refusal
+      // never needs a compensating release RPC and therefore cannot strand a
+      // ticket when that RPC is unavailable.
+      if (contentType !== ticket.content_type) return { ok: false, error: UPLOAD_CONTENT_TYPE_MISMATCH };
+      if (declaredSize !== undefined && (!Number.isSafeInteger(declaredSize) || declaredSize < 0
+          || declaredSize > MAX_UPLOAD_BYTES || declaredSize > reservedSize)) {
+        return { ok: false, error: UPLOAD_TOO_LARGE };
+      }
+      const maxSize = declaredSize ?? Math.min(reservedSize, MAX_STORE_BYTES);
       const claimed = this.exec<{ consumed_at: number }>(
-        `UPDATE _gonvex_storage_uploads SET consumed_at=${NOW_MS_SQL} WHERE object_key=? AND consumed_at IS NULL RETURNING consumed_at`, key,
+        `UPDATE _gonvex_storage_uploads SET consumed_at=${NOW_MS_SQL},claimed_size_bytes=?
+         WHERE object_key=? AND consumed_at IS NULL RETURNING consumed_at`, maxSize, key,
       )[0];
       return claimed
-        ? { ok: true, consumedAt: claimed.consumed_at, reservedSize, contentType: ticket.content_type }
+        ? { ok: true, consumedAt: claimed.consumed_at, reservedSize, maxSize, contentType: ticket.content_type }
         : { ok: false, error: UPLOAD_CONSUMED };
     });
   }
@@ -375,11 +431,11 @@ export class TenantFiles {
   /** A failed PUT releases its claim (storage.rs:452-468). */
   releaseUpload(key: string, consumedAt: number): void {
     this.ensureSchema();
-    this.exec("UPDATE _gonvex_storage_uploads SET consumed_at=NULL WHERE object_key=? AND consumed_at=?", key, consumedAt);
+    this.exec("UPDATE _gonvex_storage_uploads SET consumed_at=NULL,claimed_size_bytes=NULL WHERE object_key=? AND consumed_at=?", key, consumedAt);
   }
 
   /** Finalizes a successful proxy upload with the actual bytes written, releasing any unused reservation. */
-  completeUpload(key: string, consumedAt: number, actualSize: number, checksum: string): void {
+  completeUpload(key: string, consumedAt: number, actualSize: number, actualContentType: string, checksum: string): void {
     this.ensureSchema();
     if (!Number.isSafeInteger(actualSize) || actualSize < 0 || actualSize > MAX_UPLOAD_BYTES) {
       throw new Error(UPLOAD_COMPLETION_REJECTED);
@@ -394,10 +450,12 @@ export class TenantFiles {
            SELECT 1 FROM _gonvex_storage_uploads
            WHERE object_key=? AND consumed_at=? AND reserved_size_bytes IS NOT NULL
              AND reserved_size_bytes>0 AND reserved_size_bytes<=?
-             AND content_type IS NOT NULL AND content_type<>'' AND reserved_size_bytes>=?
+             AND claimed_size_bytes IS NOT NULL AND claimed_size_bytes>=0
+             AND content_type=? AND content_type<>''
+             AND reserved_size_bytes>=? AND claimed_size_bytes>=?
          )
        RETURNING id`,
-      actualSize, key, consumedAt, checksum, key, key, consumedAt, MAX_UPLOAD_BYTES, actualSize,
+      actualSize, key, consumedAt, checksum, key, key, consumedAt, MAX_UPLOAD_BYTES, actualContentType, actualSize, actualSize,
     )[0];
     if (!completed) throw new Error(UPLOAD_COMPLETION_REJECTED);
   }
@@ -409,16 +467,48 @@ export class TenantFiles {
   downloadTarget(key: string): DownloadTarget | null {
     const parsed = parseObjectKey(key);
     if (!parsed) return null;
-    let row: { visibility: string; owner_id: string; deleted_at: number | null } | undefined;
+    let row: DownloadTargetRow | undefined;
     try {
-      row = this.exec<{ visibility: string; owner_id: string; deleted_at: number | null }>(
-        "SELECT visibility,owner_id,deleted_at FROM _gonvex_files WHERE id=? AND object_key=?", parsed.fileId, key,
+      row = this.exec<DownloadTargetRow & Record<string, SqlStorageValue>>(
+        `SELECT f.visibility,f.owner_id,f.deleted_at,f.status,f.size_bytes,f.content_type,
+                u.object_key AS upload_key,u.reserved_size_bytes,u.content_type AS upload_content_type,
+                u.claimed_size_bytes,u.consumed_at
+         FROM _gonvex_files f LEFT JOIN _gonvex_storage_uploads u ON u.object_key=f.object_key
+         WHERE f.id=? AND f.object_key=?`, parsed.fileId, key,
       )[0];
     } catch (error) {
       if (String((error as Error)?.message).includes("no such table")) return null;
       throw error;
     }
     if (!row || row.deleted_at !== null) return null;
+    if (row.upload_key !== null) {
+      const reservation: UploadReservation = {
+        object_key: row.upload_key,
+        reserved_size_bytes: row.reserved_size_bytes,
+        content_type: row.upload_content_type,
+        claimed_size_bytes: row.claimed_size_bytes,
+        consumed_at: row.consumed_at,
+      };
+      if (row.status !== "uploaded" || !this.validProxyObject(reservation, Number(row.size_bytes), row.content_type)) return null;
+    }
     return { visibility: row.visibility, ownerId: row.owner_id };
+  }
+
+  private uploadReservation(key: string): UploadReservation | undefined {
+    return this.exec<UploadReservation & Record<string, SqlStorageValue>>(
+      "SELECT object_key,reserved_size_bytes,content_type,claimed_size_bytes,consumed_at FROM _gonvex_storage_uploads WHERE object_key=?",
+      key,
+    )[0];
+  }
+
+  private validProxyObject(ticket: UploadReservation, size: number, contentType: string): boolean {
+    const reserved = ticket.reserved_size_bytes;
+    const claimed = ticket.claimed_size_bytes;
+    return ticket.consumed_at !== null
+      && Number.isSafeInteger(reserved) && reserved! > 0 && reserved! <= MAX_UPLOAD_BYTES
+      && Number.isSafeInteger(claimed) && claimed! >= 0
+      && Number.isSafeInteger(size) && size >= 0 && size <= reserved! && size <= claimed!
+      && typeof ticket.content_type === "string" && ticket.content_type.length > 0
+      && contentType === ticket.content_type;
   }
 }
