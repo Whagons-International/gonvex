@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,6 +118,11 @@ type Server struct {
 	syncPrunedAt          map[string]time.Time
 	runtimeHydrationMu    sync.RWMutex
 	runtimeHydrationFails map[string]struct{}
+	// refusedBundles remembers projects whose persisted Go bundle the native
+	// plugin policy refused (project -> bundle hash), so per-request hydration
+	// does not re-read the control database or re-log for them. A successful
+	// sync of that project clears its entry; the policy only changes on restart.
+	refusedBundles        map[string]string
 	runtimeHydrationReady atomic.Bool
 	telegramAlerts        *telegramAlertManager
 }
@@ -206,6 +213,12 @@ func (s *Server) postgresScheduledJobStore() *postgresScheduledJobStore {
 	})
 }
 
+func newProjectBundleLoader(cfg config.Config) *projectbundle.Loader {
+	loader := projectbundle.NewLoader(cfg.PluginCacheDir, cfg.GonvexModuleRoot)
+	loader.SetNativePluginPolicy(nativePluginPolicy(cfg))
+	return loader
+}
+
 func newServer(cfg config.Config, app *gonvex.App, ephemeral ephemeralBackend, cache *rowsCache) *Server {
 	if app == nil {
 		app = gonvex.NewApp()
@@ -215,7 +228,7 @@ func newServer(cfg config.Config, app *gonvex.App, ephemeral ephemeralBackend, c
 		ctx:     serverContext,
 		cancel:  cancel,
 		config:  cfg,
-		runtime: runtime.NewWithLoader(projectbundle.NewLoader(cfg.PluginCacheDir, cfg.GonvexModuleRoot)),
+		runtime: runtime.NewWithLoader(newProjectBundleLoader(cfg)),
 		app:     app,
 		storage: storage.NewFactory(storage.Config{
 			Endpoint:        cfg.S3Endpoint,
@@ -248,6 +261,7 @@ func newServer(cfg config.Config, app *gonvex.App, ephemeral ephemeralBackend, c
 		appAuthVersions:       map[string]uint64{},
 		syncPrunedAt:          map[string]time.Time{},
 		runtimeHydrationFails: map[string]struct{}{},
+		refusedBundles:        map[string]string{},
 		provisionTenant:       provisionTenantDatabase,
 	}
 	server.dataFiles = datafiles.NewManager(os.Getenv("GONVEX_DATA_DIR"))
@@ -865,6 +879,14 @@ func (s *Server) handleDevSync(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid Gonvex sync key"})
 		return
 	}
+	// A valid project key proves who is deploying, not that the project may run
+	// native code in this shared process. Refuse before any schema, migration or
+	// compile work so a rejected deploy leaves nothing half-applied.
+	if next.Bundle != nil && len(next.Bundle.Files) > 0 && !s.runtime.NativePluginAllowed(next.Project) {
+		syncErr = projectbundle.ErrNativePluginNotAllowed
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": projectbundle.ErrNativePluginNotAllowed.Error()})
+		return
+	}
 	if err := s.requireProjectDatabase(next.Project); err != nil {
 		syncErr = err
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -1339,8 +1361,13 @@ func (s *Server) hydrateRuntimeState(ctx context.Context) {
 		return
 	}
 	s.clearRuntimeHydrationFailure("__catalog__")
+	refused := []string{}
 	for _, next := range manifests {
 		if err := s.syncRuntimeManifest(next); err != nil {
+			if errors.Is(err, projectbundle.ErrNativePluginNotAllowed) {
+				refused = append(refused, next.Project)
+				continue
+			}
 			slog.Warn("load persisted Gonvex runtime manifest", "project", next.Project, "error", err)
 			continue
 		}
@@ -1351,6 +1378,10 @@ func (s *Server) hydrateRuntimeState(ctx context.Context) {
 			s.markSchemaFingerprint(next.Project, schemaFingerprint(next.Schema, next.Functions))
 		}
 		s.registerProjectCrons(next.Project)
+	}
+	if len(refused) > 0 {
+		sort.Strings(refused)
+		slog.Error("persisted Go bundles were not loaded: these projects are not trusted for native plugins; add operator-owned ones to GONVEX_NATIVE_PLUGIN_PROJECTS", "projects", refused)
 	}
 }
 
@@ -1371,7 +1402,7 @@ func (s *Server) hydrateRuntimeStateForProject(ctx context.Context, projectID st
 	if !haveDB {
 		s.hydrateProjects()
 	}
-	if s.runtime.AppForProject(projectID) != nil {
+	if s.runtime.AppForProject(projectID) != nil || s.bundleRefused(projectID) {
 		return
 	}
 	next, ok, err := s.loadRuntimeManifest(ctx, projectID)
@@ -1396,11 +1427,41 @@ func (s *Server) hydrateRuntimeStateForProject(ctx context.Context, projectID st
 
 func (s *Server) syncRuntimeManifest(next manifest.Manifest) error {
 	if err := s.runtime.SyncManifest(next); err != nil {
-		s.markRuntimeHydrationFailure(next.Project)
+		// A persisted bundle for an untrusted project is skipped by policy, not a
+		// broken runtime: keep /healthz green so it cannot block a deploy.
+		if errors.Is(err, projectbundle.ErrNativePluginNotAllowed) {
+			s.clearRuntimeHydrationFailure(next.Project)
+			s.rememberRefusedBundle(next)
+		} else {
+			s.markRuntimeHydrationFailure(next.Project)
+		}
 		return err
 	}
 	s.clearRuntimeHydrationFailure(next.Project)
+	s.runtimeHydrationMu.Lock()
+	delete(s.refusedBundles, next.Project)
+	s.runtimeHydrationMu.Unlock()
 	return nil
+}
+
+func (s *Server) rememberRefusedBundle(next manifest.Manifest) {
+	hash := ""
+	if next.Bundle != nil {
+		hash = next.Bundle.Hash
+	}
+	s.runtimeHydrationMu.Lock()
+	if s.refusedBundles == nil {
+		s.refusedBundles = map[string]string{}
+	}
+	s.refusedBundles[next.Project] = hash
+	s.runtimeHydrationMu.Unlock()
+}
+
+func (s *Server) bundleRefused(projectID string) bool {
+	s.runtimeHydrationMu.RLock()
+	defer s.runtimeHydrationMu.RUnlock()
+	_, refused := s.refusedBundles[projectID]
+	return refused
 }
 
 func (s *Server) markRuntimeHydrationFailure(projectID string) {

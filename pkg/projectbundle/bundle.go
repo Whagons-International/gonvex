@@ -41,6 +41,32 @@ type Loader struct {
 	// from opening the same Go plugin identity more than once in a worker.
 	sharedBundles     map[string]*gonvex.App
 	sharedBundleLoads singleflight.Group
+	// allowNativePlugin decides which projects may compile and dlopen a native
+	// Go plugin into this process. nil denies every project: callers must
+	// install an explicit policy with SetNativePluginPolicy.
+	allowNativePlugin func(projectID string) bool
+}
+
+// ErrNativePluginNotAllowed rejects a source bundle for a project the operator
+// has not trusted to run native Go inside the shared runtime process.
+var ErrNativePluginNotAllowed = errors.New("native Go plugins are not enabled for this project on this runtime; an operator must add its project ID to GONVEX_NATIVE_PLUGIN_PROJECTS")
+
+// SetNativePluginPolicy installs the project trust check used before any
+// bundle is written, compiled or opened. A loaded plugin shares the runtime's
+// address space, environment and credentials, so only operator-owned projects
+// may pass.
+func (l *Loader) SetNativePluginPolicy(allow func(projectID string) bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.allowNativePlugin = allow
+}
+
+// NativePluginAllowed reports whether projectID may load a native Go plugin.
+func (l *Loader) NativePluginAllowed(projectID string) bool {
+	l.mu.RLock()
+	allow := l.allowNativePlugin
+	l.mu.RUnlock()
+	return allow != nil && allow(strings.TrimSpace(projectID))
 }
 
 var (
@@ -108,6 +134,12 @@ func (l *Loader) Load(projectID string, bundle manifest.SourceBundle) (*gonvex.A
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return nil, fmt.Errorf("project id is required to load a bundle")
+	}
+	// Decide trust before touching the bundle: even compiling it runs the Go
+	// toolchain (cgo, go mod tidy) with the runtime's environment, and its
+	// output is echoed back to the caller.
+	if !l.NativePluginAllowed(projectID) {
+		return nil, fmt.Errorf("%w: project %q", ErrNativePluginNotAllowed, projectID)
 	}
 	if bundle.Hash == "" {
 		return nil, fmt.Errorf("bundle hash is required")

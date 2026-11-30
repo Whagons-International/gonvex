@@ -48,6 +48,11 @@ func (r *Runtime) SyncManifest(next manifest.Manifest) error {
 	return nil
 }
 
+// NativePluginAllowed reports whether projectID may load a synced Go bundle.
+func (r *Runtime) NativePluginAllowed(projectID string) bool {
+	return r.loader.NativePluginAllowed(projectID)
+}
+
 func (r *Runtime) AppForProject(projectID string) *gonvex.App {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
