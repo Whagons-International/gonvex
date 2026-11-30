@@ -70,6 +70,7 @@ func TestDevSyncAcceptsLegacyTypeScriptBundleHash(t *testing.T) {
 	}
 
 	server := New(config.Config{
+		NativePluginProjects:     []string{"*"},
 		AllowUnauthenticatedSync: true,
 		GonvexModuleRoot:         moduleRoot,
 		PluginCacheDir:           t.TempDir(),
@@ -129,8 +130,9 @@ func TestPersistedLegacyTypeScriptBundleHydrates(t *testing.T) {
 	}
 
 	server := New(config.Config{
-		GonvexModuleRoot: moduleRoot,
-		PluginCacheDir:   t.TempDir(),
+		NativePluginProjects: []string{"*"},
+		GonvexModuleRoot:     moduleRoot,
+		PluginCacheDir:       t.TempDir(),
 	})
 	// hydrateRuntimeState and hydrateRuntimeStateForProject both pass persisted
 	// manifests through this boundary after decoding them from Postgres.
@@ -183,6 +185,7 @@ func TestDevSyncLoadsProjectBundle(t *testing.T) {
 	}
 
 	server := New(config.Config{
+		NativePluginProjects:     []string{"*"},
 		AllowUnauthenticatedSync: true,
 		GonvexModuleRoot:         moduleRoot,
 		PluginCacheDir:           t.TempDir(),
@@ -259,6 +262,7 @@ func TestDevSyncRecycleHeaderOnlyForModuleReplacement(t *testing.T) {
 	}
 
 	server := New(config.Config{
+		NativePluginProjects:     []string{"*"},
 		GonvexModuleRoot:         moduleRoot,
 		PluginCacheDir:           t.TempDir(),
 		AllowUnauthenticatedSync: true,

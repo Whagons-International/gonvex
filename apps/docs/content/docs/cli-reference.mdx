@@ -231,6 +231,13 @@ npx gonvex dev -- vite
 `--once` cannot be combined with a child command. It exits non-zero when runtime sync
 does not succeed, making it suitable for CI checks.
 
+The runtime compiles the synced Go functions into a native plugin only when the
+project is trusted for native code on that runtime: its ID is listed in the runtime's
+`GONVEX_NATIVE_PLUGIN_PROJECTS`, or its key is configured in `GONVEX_PROJECT_KEYS`.
+Otherwise the sync fails with `403` and "native Go plugins are not enabled for this
+project". The repository's `.env.example` and local `docker-compose.yml` set
+`GONVEX_NATIVE_PLUGIN_PROJECTS=*` for single-developer runtimes.
+
 The CLI loads settings in this order: command-line overrides, `.env.local`, `.env`,
 `gonvex.json`, the current runtime saved by `gonvex login`, then built-in defaults. A
 project ID encoded in a valid project key can also determine the selected project.

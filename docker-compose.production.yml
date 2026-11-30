@@ -150,6 +150,9 @@ services:
       GONVEX_ALERT_OPERATION_DURATION: ${GONVEX_ALERT_OPERATION_DURATION:-5s}
       GONVEX_ALERT_COOLDOWN: ${GONVEX_ALERT_COOLDOWN:-15m}
       GONVEX_REQUIRE_AUTH: "true"
+      # Comma-separated operator-owned project IDs whose Go bundles may load into
+      # this shared process. Dashboard-created projects stay schema-only.
+      GONVEX_NATIVE_PLUGIN_PROJECTS: ${GONVEX_NATIVE_PLUGIN_PROJECTS:-}
       GONVEX_PUBLIC_URL: https://gonvex-maker.whagons.com
       GONVEX_AUTH_URL: https://gonvex-maker.whagons.com
       GONVEX_TRUSTED_PROXY_CIDRS: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16

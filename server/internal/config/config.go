@@ -105,6 +105,13 @@ type Config struct {
 	AlertTTLU              time.Duration
 	AlertOperationDuration time.Duration
 	AlertCooldown          time.Duration
+
+	// NativePluginProjects lists the operator-owned project IDs whose synced Go
+	// bundles may be compiled and loaded into this shared runtime process, or
+	// "*" for every project (single-owner, CI and local runtimes). Projects in
+	// GONVEX_PROJECT_KEYS are operator-configured and always trusted. Unset
+	// means no other project is trusted; there is no implicit local default.
+	NativePluginProjects []string
 }
 
 func FromEnv() Config {
@@ -134,6 +141,7 @@ func FromEnv() Config {
 		DevSyncKey:                   env("GONVEX_DEV_SYNC_KEY", env("GONVEX_PROJECT_KEY", env("GONVEX_DEPLOY_KEY", ""))),
 		AdminKey:                     env("GONVEX_ADMIN_KEY", ""),
 		AllowUnauthenticatedSync:     envBool("GONVEX_ALLOW_UNAUTHENTICATED_SYNC", false),
+		NativePluginProjects:         envList("GONVEX_NATIVE_PLUGIN_PROJECTS"),
 		RequireAuth:                  envBool("GONVEX_REQUIRE_AUTH", false),
 		QueryCacheEnabled:            envBool("GONVEX_BROWSER_QUERY_CACHE_ENABLED", true),
 		TenantListenerLimit:          envInt("GONVEX_TENANT_LISTENER_LIMIT", defaultTenantListenerLimit),
