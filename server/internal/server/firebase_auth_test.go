@@ -573,6 +573,33 @@ func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
 	); err == nil {
 		t.Fatal("disabled developer was admitted after removal from the explicit allowlist")
 	}
+
+	// The email phase runs only after no subject or id row is admissible. It
+	// must still find a verified-email sibling (case-insensitively) when the
+	// subject's own row is inadmissible, and never outrank an admissible
+	// subject row.
+	if _, err := db.Exec(`
+		INSERT INTO "users" (id, "tenantId", "firebaseUid", email, "isActive", "developerMode", "isDeveloperGhost", "globalRoles", permissions)
+		VALUES
+			('user-precedence-disabled', 'tenant-a', 'precedence-subject', 'precedence@example.test', FALSE, FALSE, FALSE, '[]', '{}'),
+			('user-precedence-email', 'tenant-a', 'precedence-legacy', 'Precedence@Example.test', TRUE, FALSE, FALSE, '["viewer"]', '{}');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	precedenceClaims := validFirebaseClaims("firebase-project")
+	precedenceClaims["sub"] = "precedence-subject"
+	precedenceClaims["email"] = "precedence@example.test"
+	fallback, err := runtime.authenticateSocketWithState(context.Background(), runtimeProject, "", signer.token(t, precedenceClaims), "tenant-a")
+	if err != nil || fallback.Firebase == nil || fallback.Firebase.MembershipUserID != "user-precedence-email" {
+		t.Fatalf("verified email sibling was not admitted after an inadmissible subject row: %#v err=%v", fallback, err)
+	}
+	if _, err := db.Exec(`UPDATE "users" SET "isActive" = TRUE WHERE id = 'user-precedence-disabled'`); err != nil {
+		t.Fatal(err)
+	}
+	preferred, err := runtime.authenticateSocketWithState(context.Background(), runtimeProject, "", signer.token(t, precedenceClaims), "tenant-a")
+	if err != nil || preferred.Firebase == nil || preferred.Firebase.MembershipUserID != "user-precedence-disabled" {
+		t.Fatalf("an admissible subject row did not outrank its email sibling: %#v err=%v", preferred, err)
+	}
 }
 
 func TestFirebaseMembershipRemovalClearsQuerySyncAndResumeState(t *testing.T) {

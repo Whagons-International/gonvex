@@ -83,33 +83,60 @@ func (s *Server) resolveFirebaseTenantMembership(ctx context.Context, projectID 
 		return nil, fmt.Errorf("project database is unavailable")
 	}
 
-	candidates, err := firebaseMembershipCandidates(ctx, store.DB, tenantID, identity)
+	// Candidates are tried in a fixed precedence: exact Firebase subject, then
+	// physical user id, then (for verified emails only) an email match. The
+	// email phase cannot use an index, so it runs only when no subject or id
+	// row is admissible. That yields the same first admissible row as one
+	// combined ordered query, without scanning users on every admission.
+	membership, found, err := s.firstAdmissibleFirebaseCandidate(ctx, store.DB, tenantID, identity, firebaseSubjectCandidates)
 	if err != nil {
-		return nil, fmt.Errorf("tenant membership is unavailable")
+		return nil, err
+	}
+	if found {
+		return membership, nil
+	}
+	if identity.EmailVerified && strings.TrimSpace(identity.Email) != "" {
+		membership, found, err = s.firstAdmissibleFirebaseCandidate(ctx, store.DB, tenantID, identity, firebaseEmailCandidates)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return membership, nil
+		}
+	}
+	return nil, fmt.Errorf("active tenant membership is required")
+}
+
+type firebaseCandidateLookup func(context.Context, *sql.DB, string, firebaseTokenIdentity) ([]firebaseMembershipCandidate, error)
+
+func (s *Server) firstAdmissibleFirebaseCandidate(ctx context.Context, db *sql.DB, tenantID string, identity firebaseTokenIdentity, lookup firebaseCandidateLookup) (*firebaseTenantMembership, bool, error) {
+	candidates, err := lookup(ctx, db, tenantID, identity)
+	if err != nil {
+		return nil, false, fmt.Errorf("tenant membership is unavailable")
 	}
 	for _, candidate := range candidates {
-		if (!candidate.Active || candidate.DeveloperGhost) && !firebaseCandidateIsVerifiedDeveloper(ctx, store.DB, identity, candidate) {
+		if (!candidate.Active || candidate.DeveloperGhost) && !firebaseCandidateIsVerifiedDeveloper(ctx, db, identity, candidate) {
 			continue
 		}
-		member, membershipErr := firebaseCandidateBelongsToTenant(ctx, store.DB, tenantID, identity.Subject, candidate)
+		member, membershipErr := firebaseCandidateBelongsToTenant(ctx, db, tenantID, identity.Subject, candidate)
 		if membershipErr != nil {
-			return nil, fmt.Errorf("tenant membership is unavailable")
+			return nil, false, fmt.Errorf("tenant membership is unavailable")
 		}
 		if !member {
 			continue
 		}
 		permissions, permissionsErr := firebaseCandidatePermissions(candidate)
 		if permissionsErr != nil {
-			return nil, fmt.Errorf("tenant permissions are invalid")
+			return nil, false, fmt.Errorf("tenant permissions are invalid")
 		}
 		return &firebaseTenantMembership{
 			UserID:      candidate.ID,
 			FirebaseUID: candidate.FirebaseUID,
 			Email:       strings.ToLower(strings.TrimSpace(candidate.Email)),
 			Permissions: permissions,
-		}, nil
+		}, true, nil
 	}
-	return nil, fmt.Errorf("active tenant membership is required")
+	return nil, false, nil
 }
 
 func (s *Server) requireKnownTenantRelationship(ctx context.Context, projectID string, tenantID string) error {
@@ -134,26 +161,45 @@ func (s *Server) requireKnownTenantRelationship(ctx context.Context, projectID s
 	return nil
 }
 
-func firebaseMembershipCandidates(ctx context.Context, db *sql.DB, tenantID string, identity firebaseTokenIdentity) ([]firebaseMembershipCandidate, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT id, COALESCE("firebaseUid", ''), COALESCE(email, ''), COALESCE("tenantId", ''),
-			COALESCE("isActive", TRUE),
-			COALESCE((to_jsonb(u)->>'developerMode')::boolean, (to_jsonb(u)->>'developer_mode')::boolean, FALSE),
-			COALESCE((to_jsonb(u)->>'isDeveloperGhost')::boolean, (to_jsonb(u)->>'is_developer_ghost')::boolean, FALSE),
-			COALESCE(to_jsonb(u)->'globalRoles', to_jsonb(u)->'global_roles', '[]'::jsonb),
-			COALESCE(to_jsonb(u)->'permissions', '{}'::jsonb)
-		FROM "users" u
-		WHERE "deletedAt" IS NULL
-		  AND (
-			"firebaseUid" = $1 OR id = $1 OR
-			($2 AND $3 <> '' AND lower(email) = lower($3))
-		  )
+const firebaseMembershipCandidateColumns = `
+	SELECT id, COALESCE("firebaseUid", ''), COALESCE(email, ''), COALESCE("tenantId", ''),
+		COALESCE("isActive", TRUE),
+		COALESCE((to_jsonb(u)->>'developerMode')::boolean, (to_jsonb(u)->>'developer_mode')::boolean, FALSE),
+		COALESCE((to_jsonb(u)->>'isDeveloperGhost')::boolean, (to_jsonb(u)->>'is_developer_ghost')::boolean, FALSE),
+		COALESCE(to_jsonb(u)->'globalRoles', to_jsonb(u)->'global_roles', '[]'::jsonb),
+		COALESCE(to_jsonb(u)->'permissions', '{}'::jsonb)
+	FROM "users" u
+	WHERE "deletedAt" IS NULL`
+
+// firebaseSubjectCandidates returns rows whose Firebase subject or physical id
+// is the token subject, both index lookups, subject matches first.
+func firebaseSubjectCandidates(ctx context.Context, db *sql.DB, tenantID string, identity firebaseTokenIdentity) ([]firebaseMembershipCandidate, error) {
+	return queryFirebaseMembershipCandidates(ctx, db, firebaseMembershipCandidateColumns+`
+		  AND ("firebaseUid" = $1 OR id = $1)
 		ORDER BY
-			CASE WHEN "firebaseUid" = $1 THEN 0 WHEN id = $1 THEN 1 ELSE 2 END,
-			CASE WHEN "tenantId" = $4 THEN 0 ELSE 1 END,
+			CASE WHEN "firebaseUid" = $1 THEN 0 ELSE 1 END,
+			CASE WHEN "tenantId" = $2 THEN 0 ELSE 1 END,
 			id
 		LIMIT 100
-	`, identity.Subject, identity.EmailVerified, identity.Email, tenantID)
+	`, identity.Subject, tenantID)
+}
+
+// firebaseEmailCandidates returns the remaining rows that match the signed,
+// verified token email. Rows already covered by the subject phase are excluded.
+func firebaseEmailCandidates(ctx context.Context, db *sql.DB, tenantID string, identity firebaseTokenIdentity) ([]firebaseMembershipCandidate, error) {
+	return queryFirebaseMembershipCandidates(ctx, db, firebaseMembershipCandidateColumns+`
+		  AND lower(email) = lower($3)
+		  AND COALESCE("firebaseUid", '') <> $1
+		  AND id <> $1
+		ORDER BY
+			CASE WHEN "tenantId" = $2 THEN 0 ELSE 1 END,
+			id
+		LIMIT 100
+	`, identity.Subject, tenantID, identity.Email)
+}
+
+func queryFirebaseMembershipCandidates(ctx context.Context, db *sql.DB, query string, args ...any) ([]firebaseMembershipCandidate, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
