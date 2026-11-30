@@ -5,7 +5,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{
+    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, PublicKeyUse,
+};
 use jsonwebtoken::{
     decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation,
 };
@@ -84,6 +86,100 @@ pub async fn verify_external_token(
     identity_from_claims(configuration, claims).await
 }
 
+fn allowed_algorithm(provider: &str, alg: Algorithm) -> bool {
+    if provider == "firebase" {
+        return alg == Algorithm::RS256;
+    }
+    matches!(
+        alg,
+        Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::EdDSA
+            | Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+    )
+}
+
+fn key_algorithm_for(alg: Algorithm) -> Option<KeyAlgorithm> {
+    match alg {
+        Algorithm::ES256 => Some(KeyAlgorithm::ES256),
+        Algorithm::ES384 => Some(KeyAlgorithm::ES384),
+        Algorithm::EdDSA => Some(KeyAlgorithm::EdDSA),
+        Algorithm::RS256 => Some(KeyAlgorithm::RS256),
+        Algorithm::RS384 => Some(KeyAlgorithm::RS384),
+        Algorithm::RS512 => Some(KeyAlgorithm::RS512),
+        Algorithm::PS256 => Some(KeyAlgorithm::PS256),
+        Algorithm::PS384 => Some(KeyAlgorithm::PS384),
+        Algorithm::PS512 => Some(KeyAlgorithm::PS512),
+        _ => None,
+    }
+}
+
+fn jwk_matches_algorithm(jwk: &Jwk, alg: Algorithm) -> bool {
+    if let Some(use_) = &jwk.common.public_key_use {
+        if *use_ != PublicKeyUse::Signature {
+            return false;
+        }
+    }
+    if let Some(declared) = jwk.common.key_algorithm {
+        if key_algorithm_for(alg) != Some(declared) {
+            return false;
+        }
+    }
+    match (alg, &jwk.algorithm) {
+        (Algorithm::ES256, AlgorithmParameters::EllipticCurve(ec)) => {
+            ec.curve == EllipticCurve::P256
+        }
+        (Algorithm::ES384, AlgorithmParameters::EllipticCurve(ec)) => {
+            ec.curve == EllipticCurve::P384
+        }
+        (Algorithm::EdDSA, AlgorithmParameters::OctetKeyPair(okp)) => {
+            okp.curve == EllipticCurve::Ed25519
+        }
+        (
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512,
+            AlgorithmParameters::RSA(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+fn decode_token_with_jwk(
+    configuration: &ExternalAuthConfiguration,
+    token: &str,
+    alg: Algorithm,
+    jwk: &Jwk,
+) -> Result<Value, ExternalAuthError> {
+    if !allowed_algorithm(&configuration.provider, alg) || !jwk_matches_algorithm(jwk, alg) {
+        return Err(ExternalAuthError::InvalidToken);
+    }
+    let key = DecodingKey::from_jwk(jwk).map_err(|_| ExternalAuthError::InvalidToken)?;
+    let mut validation = Validation::new(alg);
+    validation.set_issuer(&[configuration.issuer.as_str()]);
+    validation.set_audience(&[configuration.audience.as_str()]);
+    validation.set_required_spec_claims(&["exp", "iat", "sub", "iss", "aud"]);
+    validation.leeway = 30;
+    let claims = decode::<Value>(token, &key, &validation).map_err(|error| {
+        use jsonwebtoken::errors::ErrorKind;
+        match error.kind() {
+            ErrorKind::ExpiredSignature => ExternalAuthError::Expired,
+            ErrorKind::InvalidIssuer => ExternalAuthError::WrongIssuer,
+            ErrorKind::InvalidAudience => ExternalAuthError::WrongAudience,
+            _ => ExternalAuthError::InvalidToken,
+        }
+    })?;
+    Ok(claims.claims)
+}
+
 async fn external_token_claims(
     configuration: &ExternalAuthConfiguration,
     token: &str,
@@ -103,7 +199,7 @@ async fn external_token_claims(
         return emulator_claims(configuration, token);
     }
     let header = decode_header(token).map_err(|_| ExternalAuthError::InvalidToken)?;
-    if header.alg != Algorithm::RS256 {
+    if !allowed_algorithm(&configuration.provider, header.alg) {
         return Err(ExternalAuthError::InvalidToken);
     }
     let key_id = header.kid.ok_or(ExternalAuthError::InvalidToken)?;
@@ -112,22 +208,7 @@ async fn external_token_claims(
         set = jwks(&configuration.jwks_url, true).await?;
     }
     let jwk = set.find(&key_id).ok_or(ExternalAuthError::InvalidToken)?;
-    let key = DecodingKey::from_jwk(jwk).map_err(|_| ExternalAuthError::InvalidToken)?;
-    let mut validation = Validation::new(Algorithm::RS256);
-    validation.set_issuer(&[configuration.issuer.as_str()]);
-    validation.set_audience(&[configuration.audience.as_str()]);
-    validation.set_required_spec_claims(&["exp", "iat", "sub", "iss", "aud"]);
-    validation.leeway = 30;
-    let claims = decode::<Value>(token, &key, &validation).map_err(|error| {
-        use jsonwebtoken::errors::ErrorKind;
-        match error.kind() {
-            ErrorKind::ExpiredSignature => ExternalAuthError::Expired,
-            ErrorKind::InvalidIssuer => ExternalAuthError::WrongIssuer,
-            ErrorKind::InvalidAudience => ExternalAuthError::WrongAudience,
-            _ => ExternalAuthError::InvalidToken,
-        }
-    })?;
-    Ok(claims.claims)
+    decode_token_with_jwk(configuration, token, header.alg, jwk)
 }
 
 async fn identity_from_claims(
@@ -624,5 +705,135 @@ mod tests {
             Some(Duration::from_secs(3600))
         );
         assert_eq!(cache_max_age("no-store"), None);
+    }
+
+    fn external_oidc_configuration() -> ExternalAuthConfiguration {
+        ExternalAuthConfiguration {
+            provider: "external-oidc".into(),
+            issuer: "https://auth-staging.whagons.com".into(),
+            audience: "gonvex:whagons-staging".into(),
+            jwks_url: "https://auth-staging.whagons.com/.well-known/jwks.json".into(),
+            firebase_project_id: String::new(),
+            firebase_tenant_id: String::new(),
+            signup_mode: "personal".into(),
+            firebase_admin_credentials: None,
+        }
+    }
+
+    fn test_oidc_jwks() -> JwkSet {
+        serde_json::from_value(serde_json::json!({
+            "keys": [
+                {
+                    "key_ops": ["verify"],
+                    "ext": true,
+                    "kty": "EC",
+                    "x": "O1M1cRKmQ9KmRmQjkhLoHrjx4EJYkQlQa11sM0ZoU5o",
+                    "y": "UgudwLw0Sp3c4xKY0FHaK1cVgIi_Hv-Mx8ujnIMN3qk",
+                    "crv": "P-256",
+                    "kid": "es256-test-1",
+                    "alg": "ES256",
+                    "use": "sig"
+                },
+                {
+                    "key_ops": ["verify"],
+                    "ext": true,
+                    "alg": "EdDSA",
+                    "crv": "Ed25519",
+                    "x": "XTAuzwl_7YVY8JGvJ9uG4GOggMGPTs-jehkXubBlGMs",
+                    "kty": "OKP",
+                    "kid": "ed25519-test-1",
+                    "use": "sig"
+                }
+            ]
+        }))
+        .expect("valid test JWKS")
+    }
+
+    #[tokio::test]
+    async fn external_oidc_verifies_es256_and_eddsa_jwks_tokens() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let config = external_oidc_configuration();
+        let set = test_oidc_jwks();
+        let now = chrono::Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": config.issuer,
+            "aud": config.audience,
+            "sub": "usr_test_123",
+            "email": "Alice@Example.com",
+            "email_verified": true,
+            "name": "Alice",
+            "iat": now,
+            "exp": now + 300
+        });
+
+        // Ephemeral test-only PKCS#8 DER for es256-test-1 (P-256)
+        let ec_der = STANDARD
+            .decode(concat!(
+                "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgt4EhGA6NzKE7BHbH",
+                "u6t4FVf2Bmd+HyoP4+asI9ur8tGhRANCAAQ7UzVxEqZD0qZGZCOSEugeuPHgQliR",
+                "CVBrXWwzRmhTmlILncC8NEqd3OMSmNBR2itXFYCIvx7/jMfLo5yDDd6p",
+            ))
+            .unwrap();
+        let mut es_header = Header::new(Algorithm::ES256);
+        es_header.kid = Some("es256-test-1".into());
+        let es_token = encode(&es_header, &claims, &EncodingKey::from_ec_der(&ec_der)).unwrap();
+        let es_jwk = set.find("es256-test-1").expect("es256 jwk");
+        let es_claims =
+            decode_token_with_jwk(&config, &es_token, Algorithm::ES256, es_jwk).unwrap();
+        let es_identity = identity_from_claims(&config, es_claims).await.unwrap();
+        assert_eq!(es_identity.subject, "usr_test_123");
+        assert_eq!(es_identity.email, "alice@example.com");
+        assert!(es_identity.email_verified);
+        assert_eq!(es_identity.provider, "external-oidc");
+
+        // Ephemeral test-only PKCS#8 DER for ed25519-test-1 (Ed25519)
+        let ed_der = STANDARD
+            .decode("MC4CAQAwBQYDK2VwBCIEIK0xBcOQENCnT02H7+laAPcc0NhVAbe2eK07ZOxmlXcH")
+            .unwrap();
+        let mut ed_header = Header::new(Algorithm::EdDSA);
+        ed_header.kid = Some("ed25519-test-1".into());
+        let ed_token = encode(&ed_header, &claims, &EncodingKey::from_ed_der(&ed_der)).unwrap();
+        let ed_jwk = set.find("ed25519-test-1").expect("ed25519 jwk");
+        let ed_claims =
+            decode_token_with_jwk(&config, &ed_token, Algorithm::EdDSA, ed_jwk).unwrap();
+        let ed_identity = identity_from_claims(&config, ed_claims).await.unwrap();
+        assert_eq!(ed_identity.subject, "usr_test_123");
+        assert_eq!(ed_identity.email, "alice@example.com");
+        assert!(ed_identity.email_verified);
+
+        // Firebase still strictly requires RS256 and rejects ES256/EdDSA.
+        let firebase = emulator_configuration();
+        assert!(matches!(
+            decode_token_with_jwk(&firebase, &es_token, Algorithm::ES256, es_jwk),
+            Err(ExternalAuthError::InvalidToken)
+        ));
+        assert!(matches!(
+            decode_token_with_jwk(&firebase, &ed_token, Algorithm::EdDSA, ed_jwk),
+            Err(ExternalAuthError::InvalidToken)
+        ));
+
+        // Symmetric HMAC and mismatched JWK algorithms/uses are rejected.
+        assert!(!allowed_algorithm("external-oidc", Algorithm::HS256));
+        assert!(!allowed_algorithm("external-oidc", Algorithm::HS384));
+        assert!(!allowed_algorithm("external-oidc", Algorithm::HS512));
+        assert!(matches!(
+            decode_token_with_jwk(&config, &es_token, Algorithm::EdDSA, es_jwk),
+            Err(ExternalAuthError::InvalidToken)
+        ));
+        let mut enc_jwk = es_jwk.clone();
+        enc_jwk.common.public_key_use = Some(PublicKeyUse::Encryption);
+        assert!(matches!(
+            decode_token_with_jwk(&config, &es_token, Algorithm::ES256, &enc_jwk),
+            Err(ExternalAuthError::InvalidToken)
+        ));
+
+        // Wrong audience is still surfaced distinctly.
+        let mut wrong_aud = config.clone();
+        wrong_aud.audience = "gonvex:other".into();
+        assert!(matches!(
+            decode_token_with_jwk(&wrong_aud, &es_token, Algorithm::ES256, es_jwk),
+            Err(ExternalAuthError::WrongAudience)
+        ));
     }
 }
