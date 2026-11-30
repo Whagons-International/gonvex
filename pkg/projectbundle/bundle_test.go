@@ -1,6 +1,7 @@
 package projectbundle_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -297,4 +298,24 @@ func gonvexModuleRoot() (string, error) {
 		return "", os.ErrInvalid
 	}
 	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..")), nil
+}
+
+func TestLoadRejectsUntrustedProjectBeforeWriting(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	files := map[string]string{
+		"app/register.go": projectbundle.EncodeFile([]byte("package app\n\nfunc init() { panic(\"must never run\") }\n")),
+	}
+	loader := projectbundle.NewLoader(cacheDir, "")
+	loader.SetNativePluginPolicy(func(projectID string) bool { return projectID == "operator-project" })
+
+	_, err := loader.Load("tenant-project", manifest.SourceBundle{Hash: projectbundle.HashFiles(files), PackageName: "app", Files: files})
+	if !errors.Is(err, projectbundle.ErrNativePluginNotAllowed) {
+		t.Fatalf("Load() error = %v, want ErrNativePluginNotAllowed", err)
+	}
+	if _, statErr := os.Stat(cacheDir); !os.IsNotExist(statErr) {
+		t.Fatalf("cache directory was created for an untrusted project: %v", statErr)
+	}
+	if loader.AppForProject("tenant-project") != nil {
+		t.Fatal("untrusted project has a loaded app")
+	}
 }
