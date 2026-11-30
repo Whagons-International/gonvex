@@ -3,8 +3,6 @@
 package projectbundle
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -13,7 +11,6 @@ import (
 	"plugin"
 	"reflect"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/gonvex/gonvex/pkg/gonvex"
@@ -32,11 +29,6 @@ func (l *Loader) compiledPluginPath(projectID string, hash string) string {
 		"compiled",
 		"gonvex_plugin_"+projectCacheKey(projectID)+"_"+safeHashPrefix(hash)+"_"+l.runtimeFingerprint+".so",
 	)
-}
-
-func projectCacheKey(projectID string) string {
-	digest := sha256.Sum256([]byte(strings.TrimSpace(projectID)))
-	return hex.EncodeToString(digest[:])
 }
 
 func (l *Loader) compileAndRegister(projectID string, projectDir string, _ string, hash string) (*gonvex.App, error) {

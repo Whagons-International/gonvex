@@ -1239,8 +1239,13 @@ async function buildSourceBundle(root: string, files: string[], projectID: strin
     encodedFiles[`migrations/${rel}`] = Buffer.from(source).toString("base64");
   }
   const hash = createHash("sha256");
-  for (const path of Object.keys(encodedFiles).sort()) {
-    hash.update(`${path}:${encodedFiles[path]};`);
+  // Match projectbundle.HashFiles exactly. The runtime temporarily accepts the
+  // older path+":"+content+";" framing only for persisted manifest migration.
+  for (const path of Object.keys(encodedFiles).sort(canonicalFilenameCompare)) {
+    hash.update(path);
+    hash.update("\0");
+    hash.update(encodedFiles[path]!);
+    hash.update("\0");
   }
   return {
     hash: hash.digest("hex"),
@@ -1248,6 +1253,13 @@ async function buildSourceBundle(root: string, files: string[], projectID: strin
     packageName,
     files: encodedFiles,
   };
+}
+
+// Source-bundle filenames are ordered by UTF-8 bytes in both the CLI and Go
+// runtime. Do not use JavaScript's default UTF-16 ordering here: it reverses
+// some BMP/non-BMP filename pairs.
+function canonicalFilenameCompare(left: string, right: string) {
+  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
 }
 
 async function detectPackageName(file: string) {
