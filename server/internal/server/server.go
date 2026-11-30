@@ -109,15 +109,18 @@ type Server struct {
 	runtimeErrors         chan runtimeLogEntry
 	googleKeys            googleKeyCache
 	firebaseKeys          googleKeyCache
-	authRateLimiter       appAuthRateLimiter
-	appAuthConfigMu       sync.Mutex
-	appAuthRequirements   map[string]appAuthRequirementCacheEntry
-	appAuthLookups        map[string]*appAuthRequirementLookup
-	appAuthVersions       map[string]uint64
-	syncPruneMu           sync.Mutex
-	syncPrunedAt          map[string]time.Time
-	runtimeHydrationMu    sync.RWMutex
-	runtimeHydrationFails map[string]struct{}
+	// firebaseMembershipLookup is an internal test seam. Production callers
+	// leave it nil and always use the project landlord membership lookup.
+	firebaseMembershipLookup func(context.Context, string, string, firebaseTokenIdentity) (*firebaseTenantMembership, error)
+	authRateLimiter          appAuthRateLimiter
+	appAuthConfigMu          sync.Mutex
+	appAuthRequirements      map[string]appAuthRequirementCacheEntry
+	appAuthLookups           map[string]*appAuthRequirementLookup
+	appAuthVersions          map[string]uint64
+	syncPruneMu              sync.Mutex
+	syncPrunedAt             map[string]time.Time
+	runtimeHydrationMu       sync.RWMutex
+	runtimeHydrationFails    map[string]struct{}
 	// refusedBundles remembers projects whose persisted Go bundle the native
 	// plugin policy refused (project -> bundle hash), so per-request hydration
 	// does not re-read the control database or re-log for them. A successful
