@@ -380,9 +380,32 @@ a distributed edge/WAF limit as well.
 - Set `GONVEX_PUBLIC_URL` to the externally reachable runtime URL.
 - Set `GONVEX_AUTH_URL` and the one Google client ID/secret when native Google login is offered.
 - Set `GONVEX_TRUSTED_PROXY_CIDRS` when honoring a proxy's forwarded client addresses.
+- Set `GONVEX_NATIVE_PLUGIN_PROJECTS` to the comma-separated IDs of the operator-owned
+  projects whose Go functions this runtime may run (see below).
 - Run `gonvex auth doctor` and a real Google sign-in for every production origin.
 - Monitor `/healthz`, container restarts, database capacity, and runtime logs.
 - Pin and test image versions before upgrading.
+
+### Trusted projects for Go functions
+
+A project's synced Go functions are compiled into a native plugin and loaded into the
+shared runtime process. That code runs with the runtime's environment and can reach
+every project's data, so a project key alone does not allow it. The runtime loads Go
+bundles only for:
+
+- project IDs listed in `GONVEX_NATIVE_PLUGIN_PROJECTS` (comma-separated), or every
+  project when it is `*`;
+- projects whose key is configured in `GONVEX_PROJECT_KEYS` when the runtime starts.
+
+Projects created from the dashboard are not trusted until an operator lists them.
+Untrusted projects can still sync schema-only manifests; a sync carrying Go source is
+rejected with `403`, and a stored bundle is skipped at startup with one error log line
+naming the refused projects. The variable is read at startup, so set it before
+deploying or restarting the runtime. Use `*` only on a local or single-owner runtime.
+
+```bash
+GONVEX_NATIVE_PLUGIN_PROJECTS=my-product,my-product-mobile-alias
+```
 
 <div className="docs-callout docs-callout--note">
   <span className="docs-callout__icon">i</span>

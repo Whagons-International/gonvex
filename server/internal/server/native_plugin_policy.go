@@ -16,10 +16,10 @@ import (
 //   - every ID in GONVEX_NATIVE_PLUGIN_PROJECTS, or all projects when it is "*";
 //   - projects whose key the operator configured in GONVEX_PROJECT_KEYS at boot
 //     (runtime-created dashboard projects are added to that map later and are
-//     deliberately not part of this snapshot);
-//   - every project on an unconfigured local box: no admin, sync or project key
-//     and GONVEX_REQUIRE_AUTH off, which is the zero-config `gonvex dev` setup.
+//     deliberately not part of this snapshot).
 //
+// There is no implicit trust-all default: local and test runtimes opt in with
+// GONVEX_NATIVE_PLUGIN_PROJECTS=* (see .env.example and docker-compose.yml).
 // Every other project can still sync schema-only manifests, but any source
 // bundle is rejected before it is written, compiled or opened.
 func nativePluginPolicy(cfg config.Config) func(projectID string) bool {
@@ -38,17 +38,9 @@ func nativePluginPolicy(cfg config.Config) func(projectID string) bool {
 			trusted[projectID] = struct{}{}
 		}
 	}
-	localBox := strings.TrimSpace(cfg.AdminKey) == "" &&
-		strings.TrimSpace(cfg.DevSyncKey) == "" &&
-		len(cfg.ProjectKeys) == 0 &&
-		!cfg.RequireAuth
-	switch {
-	case allowAll:
-		slog.Warn("native Go plugins are enabled for every project on this runtime (GONVEX_NATIVE_PLUGIN_PROJECTS=*); only use this on a single-owner runtime")
-	case localBox:
-		slog.Info("native Go plugins are enabled for every project: no runtime credentials are configured, so this is treated as a local dev runtime")
-		allowAll = true
-	default:
+	if allowAll {
+		slog.Warn("native Go plugins are enabled for every project on this runtime (GONVEX_NATIVE_PLUGIN_PROJECTS=*); only use this on a single-owner or local runtime")
+	} else {
 		slog.Info("native Go plugins are limited to trusted projects", "trustedProjects", len(trusted))
 	}
 	return func(projectID string) bool {

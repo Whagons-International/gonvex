@@ -42,14 +42,14 @@ type Loader struct {
 	sharedBundles     map[string]*gonvex.App
 	sharedBundleLoads singleflight.Group
 	// allowNativePlugin decides which projects may compile and dlopen a native
-	// Go plugin into this process. nil keeps the library default (every
-	// project); the runtime server always installs an operator policy.
+	// Go plugin into this process. nil denies every project: callers must
+	// install an explicit policy with SetNativePluginPolicy.
 	allowNativePlugin func(projectID string) bool
 }
 
 // ErrNativePluginNotAllowed rejects a source bundle for a project the operator
 // has not trusted to run native Go inside the shared runtime process.
-var ErrNativePluginNotAllowed = errors.New("native Go plugins are not enabled for this project on this runtime")
+var ErrNativePluginNotAllowed = errors.New("native Go plugins are not enabled for this project on this runtime; an operator must add its project ID to GONVEX_NATIVE_PLUGIN_PROJECTS")
 
 // SetNativePluginPolicy installs the project trust check used before any
 // bundle is written, compiled or opened. A loaded plugin shares the runtime's
@@ -66,7 +66,7 @@ func (l *Loader) NativePluginAllowed(projectID string) bool {
 	l.mu.RLock()
 	allow := l.allowNativePlugin
 	l.mu.RUnlock()
-	return allow == nil || allow(strings.TrimSpace(projectID))
+	return allow != nil && allow(strings.TrimSpace(projectID))
 }
 
 var (

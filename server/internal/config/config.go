@@ -109,8 +109,8 @@ type Config struct {
 	// NativePluginProjects lists the operator-owned project IDs whose synced Go
 	// bundles may be compiled and loaded into this shared runtime process, or
 	// "*" for every project (single-owner, CI and local runtimes). Projects in
-	// GONVEX_PROJECT_KEYS are operator-configured and always trusted. See
-	// server.nativePluginPolicy for the unconfigured local-box default.
+	// GONVEX_PROJECT_KEYS are operator-configured and always trusted. Unset
+	// means no other project is trusted; there is no implicit local default.
 	NativePluginProjects []string
 }
 

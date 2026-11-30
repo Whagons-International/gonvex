@@ -53,6 +53,7 @@ func TestInterpretedStorageHandler(t *testing.T) {
 	bundle.Hash = projectbundle.HashFiles(bundle.Files)
 
 	loader := projectbundle.NewLoader(t.TempDir(), moduleRoot)
+	loader.SetNativePluginPolicy(trustAllProjects)
 	app, err := loader.Load("storage-project", bundle)
 	if err != nil {
 		t.Fatalf("load bundle: %v", err)

@@ -49,6 +49,7 @@ func TestLoadRejectsUnsafeBundleFilePathsBeforeWriting(t *testing.T) {
 			}
 
 			loader := projectbundle.NewLoader(cacheDir, "")
+			loader.SetNativePluginPolicy(trustAllProjects)
 			_, err := loader.Load("unsafe-path-test", bundle)
 			if err == nil || !strings.Contains(err.Error(), "invalid bundle file path") {
 				t.Fatalf("Load() error = %v, want invalid bundle file path", err)
@@ -176,6 +177,7 @@ func TestLoadRejectsAliasedBundleFilePathsBeforeWriting(t *testing.T) {
 			}
 
 			loader := projectbundle.NewLoader(cacheDir, "")
+			loader.SetNativePluginPolicy(trustAllProjects)
 			_, err := loader.Load("aliased-path-test", bundle)
 			wantError := test.wantError
 			if wantError == "" {
@@ -203,6 +205,7 @@ func TestLoadRejectsMismatchedBundleHashBeforeWriting(t *testing.T) {
 	}
 
 	loader := projectbundle.NewLoader(cacheDir, "")
+	loader.SetNativePluginPolicy(trustAllProjects)
 	_, err := loader.Load("mismatched-hash-test", bundle)
 	if err == nil || !strings.Contains(err.Error(), "bundle hash does not match source files") {
 		t.Fatalf("Load() error = %v, want bundle hash mismatch", err)
@@ -242,6 +245,7 @@ func TestLoadProjectBundle(t *testing.T) {
 	bundle.Hash = projectbundle.HashFiles(bundle.Files)
 
 	loader := projectbundle.NewLoader(t.TempDir(), moduleRoot)
+	loader.SetNativePluginPolicy(trustAllProjects)
 	app, err := loader.Load("test-project", bundle)
 	if err != nil {
 		t.Fatalf("load bundle: %v", err)
@@ -276,6 +280,7 @@ func TestLoadSharedProjectBundleForMultipleProjects(t *testing.T) {
 	bundle.Hash = projectbundle.HashFiles(bundle.Files)
 
 	loader := projectbundle.NewLoader(t.TempDir(), moduleRoot)
+	loader.SetNativePluginPolicy(trustAllProjects)
 	var sharedApp *gonvex.App
 	for _, projectID := range []string{"web-project", "mobile-alias-project"} {
 		app, loadErr := loader.Load(projectID, bundle)
@@ -289,6 +294,18 @@ func TestLoadSharedProjectBundleForMultipleProjects(t *testing.T) {
 			t.Fatalf("shared source bundle was opened more than once")
 		}
 		sharedApp = app
+	}
+}
+
+// trustAllProjects is the explicit opt-in a local or test runtime must make;
+// a Loader without a policy refuses every bundle.
+func trustAllProjects(string) bool { return true }
+
+func TestLoaderWithoutPolicyRefusesBundles(t *testing.T) {
+	files := map[string]string{"app/register.go": projectbundle.EncodeFile([]byte("package app\n"))}
+	_, err := projectbundle.NewLoader(t.TempDir(), "").Load("any-project", manifest.SourceBundle{Hash: projectbundle.HashFiles(files), Files: files})
+	if !errors.Is(err, projectbundle.ErrNativePluginNotAllowed) {
+		t.Fatalf("Load() without a policy error = %v, want ErrNativePluginNotAllowed", err)
 	}
 }
 

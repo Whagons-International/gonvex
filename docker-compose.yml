@@ -83,6 +83,8 @@ services:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/gonvex_dev?sslmode=disable
       VALKEY_URL: redis://valkey:6379/0
       GONVEX_PLUGIN_CACHE_DIR: /var/lib/gonvex/plugins
+      # Local single-developer stack: every project may load native Go plugins.
+      GONVEX_NATIVE_PLUGIN_PROJECTS: ${GONVEX_NATIVE_PLUGIN_PROJECTS:-*}
       GONVEX_TELEMETRY_LOG: /var/lib/gonvex/telemetry.jsonl
       GONVEX_ROWS_CACHE_TTL: 10m
       S3_ENDPOINT: http://minio:9000

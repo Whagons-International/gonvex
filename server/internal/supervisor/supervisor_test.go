@@ -174,6 +174,7 @@ func runSupervisorWorkerHelper() {
 	cacheDir := os.Getenv("GONVEX_SUPERVISOR_TEST_CACHE_DIR")
 	moduleRoot := os.Getenv("GONVEX_SUPERVISOR_TEST_MODULE_ROOT")
 	loader := projectbundle.NewLoader(cacheDir, moduleRoot)
+	loader.SetNativePluginPolicy(func(string) bool { return true })
 
 	generation := strings.TrimSpace(readFileOrExit(generationFile))
 	app := loadGenerationOrExit(loader, generation)
