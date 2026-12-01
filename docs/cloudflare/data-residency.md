@@ -96,6 +96,8 @@ releases and files buckets object by object, verifying SHA-256.
 **Deploying this to an existing stack.** The kernel's objects use the default code-update strategy, so a busy
 Control can keep running the previous code (and answer "does not implement the method") until it goes idle.
 Deploy the kernel with `durable_objects.code_update_strategy: { mode: "immediate" }` to restart it at once.
+`cloudflare/kernel/assembly/release-stack.mjs` does this and keeps the stack options; see
+[releasing-a-stack.md](releasing-a-stack.md).
 
 ## What still leaves the jurisdiction
 
