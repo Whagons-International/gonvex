@@ -622,7 +622,13 @@ impl Runtime {
         let target_account: String = target.get("account_id");
         let target_role: String = target.get("role");
         tenant_tx.commit().await?;
-        if caller.member.role == "admin" && matches!(target_role.as_str(), "owner" | "admin") {
+        let (Some(caller_rank), Some(target_rank)) = (
+            membership_role_rank(&caller.member.role),
+            membership_role_rank(&target_role),
+        ) else {
+            return Err(ControlError::TenantAdminRequired);
+        };
+        if target_account == caller.member.account_id || target_rank >= caller_rank {
             return Err(ControlError::TenantAdminRequired);
         }
 
@@ -640,6 +646,31 @@ impl Runtime {
         {
             transaction.commit().await?;
             return Ok(result);
+        }
+        let inventory = sqlx::query(
+            r#"SELECT COUNT(*) AS active_memberships,
+                      COALESCE(SUM(CASE WHEN tenant_id=$2 AND member_id=$3 THEN 1 ELSE 0 END),0) AS target_memberships,
+                      EXISTS(SELECT 1 FROM account_identities
+                             WHERE account_id=$1 AND provider<>'password') AS external_identity
+               FROM account_tenant_index WHERE account_id=$1 AND status='active'"#,
+        )
+        .bind(&target_account)
+        .bind(&caller.route.tenant_id)
+        .bind(member_id)
+        .fetch_one(&mut **transaction.transaction())
+        .await?;
+        if inventory.get::<i64, _>("active_memberships") != 1
+            || inventory.get::<i64, _>("target_memberships") != 1
+        {
+            return Err(ControlError::InvalidArguments(
+                "target account must have one active tenant membership in the caller's tenant"
+                    .to_owned(),
+            ));
+        }
+        if inventory.get::<bool, _>("external_identity") {
+            return Err(ControlError::InvalidArguments(
+                "target account uses an external identity provider".to_owned(),
+            ));
         }
         sqlx::query(
             r#"INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash,updated_at)
@@ -4286,10 +4317,20 @@ fn normalize_email(value: &str) -> Result<String, ControlError> {
 }
 
 fn membership_role(value: &str) -> Result<&str, ControlError> {
-    if matches!(value, "owner" | "admin" | "member" | "viewer") {
+    if membership_role_rank(value).is_some() {
         Ok(value)
     } else {
         Err(ControlError::InvalidArguments("role is invalid".to_owned()))
+    }
+}
+
+fn membership_role_rank(value: &str) -> Option<u8> {
+    match value {
+        "viewer" => Some(0),
+        "member" => Some(1),
+        "admin" => Some(2),
+        "owner" => Some(3),
+        _ => None,
     }
 }
 
