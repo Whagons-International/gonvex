@@ -77,6 +77,86 @@ describe("passwords (decision 0007)", () => {
   });
 });
 
+describe("WHSEC-2026-101 tenant-admin password reset boundary", () => {
+  it("refuses multi-tenant and externally linked accounts before mutation, but resets a single-tenant password account", async () => {
+    const seeded = await seed({ a: ["alice", "peer", "single", "multi", "external"], b: ["multi"] });
+    const tenantA = seeded.tenants.a!;
+    for (const [name, role] of [["alice", "owner"], ["peer", "owner"], ["single", "member"], ["multi", "member"], ["external", "member"]] as const) {
+      await runInDurableObject(tenantStub(tenantA), (instance: StubTenantObject) => {
+        (instance as unknown as { sql: { run(query: string, ...args: unknown[]): void } }).sql.run(
+          "UPDATE members SET role=$2 WHERE account_id=$1",
+          seeded.members[name]!.accountId,
+          role,
+        );
+      });
+    }
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      const external = seeded.members.external!;
+      instance.sql.run(
+        "INSERT INTO account_identities(project_id,account_id,provider,issuer,subject,email,verified_email) VALUES($1,$2,'external-oidc','https://idp.example.test','external-subject',$3,TRUE)",
+        seeded.project,
+        external.accountId,
+        external.email,
+      );
+    });
+
+    const caller = await login(seeded.project, seeded.members.alice!.email);
+    await caller.client.auth({ project: seeded.project, tenant: tenantA, token: caller.session.accessToken });
+    const sessions = new Map<string, Awaited<ReturnType<typeof login>>>();
+    for (const name of ["peer", "single", "multi", "external"]) {
+      sessions.set(name, await login(seeded.project, seeded.members[name]!.email));
+    }
+    const state = (name: string) => runInDurableObject(control(), (instance: ControlObject) => ({
+      password: instance.sql.value<string | null>(
+        "SELECT password_hash FROM gonvex_account_passwords WHERE project_id=$1 AND account_id=$2",
+        seeded.project,
+        seeded.members[name]!.accountId,
+      ),
+      revoked: instance.sql.value<number>(
+        `SELECT (SELECT count(*) FROM gonvex_auth_sessions WHERE project_id=$1 AND account_id=$2 AND revoked_at IS NOT NULL)
+              +(SELECT count(*) FROM gonvex_auth_refresh_tokens WHERE project_id=$1 AND account_id=$2 AND revoked_at IS NOT NULL)`,
+        seeded.project,
+        seeded.members[name]!.accountId,
+      ),
+    }));
+    const reset = (name: string, key: string) => caller.client.call(
+      "reducer.call",
+      "control.accounts.resetMemberPassword",
+      { memberId: seeded.members[name]!.memberIds.a, newPassword: "replacement-password-1" },
+      key,
+    );
+
+    for (const [name, expected] of [
+      ["multi", "target account must have one active tenant membership in the caller's tenant"],
+      ["external", "target account uses an external identity provider"],
+    ] as const) {
+      const before = await state(name);
+      expect((await reset(name, `reset-${name}`)).error).toBe(`invalid arguments: ${expected}`);
+      expect(await state(name)).toEqual(before);
+      const live = sessions.get(name)!;
+      expect(await live.client.auth({ project: seeded.project, token: live.session.accessToken, controlOnly: true })).toMatchObject({ type: "auth.result" });
+    }
+    for (const name of ["alice", "peer"]) {
+      const before = await state(name);
+      expect((await reset(name, `reset-${name}`)).error).toBe("tenant administrator access is required");
+      expect(await state(name)).toEqual(before);
+    }
+
+    const before = await state("single");
+    expect((await reset("single", "reset-single")).result).toEqual({ updated: true });
+    const resetCost = await runInDurableObject(control(), (instance: ControlObject) => instance.lastCost);
+    console.log(`costs: resetMemberPassword ${JSON.stringify(resetCost)}`);
+    expect(resetCost.rowsRead ?? -1).toBeGreaterThanOrEqual(18);
+    expect(resetCost.rowsRead ?? -1).toBeLessThanOrEqual(21);
+    expect(resetCost.rowsWritten).toBe(6);
+    expect(resetCost.tenantCalls).toBe(2);
+    const after = await state("single");
+    expect(after.password).not.toBe(before.password);
+    expect(after.revoked ?? -1).toBeGreaterThan(before.revoked ?? -1);
+    expect((await login(seeded.project, seeded.members.single!.email, "replacement-password-1")).session.account).toMatchObject({ id: seeded.members.single!.accountId });
+  });
+});
+
 describe("provider secrets (C.3.3)", () => {
   // Rust `encrypt_control_secret("apple-secret")` with GONVEX_DASHBOARD_SESSION_SECRET="conformance-control-secret".
   const RUST_BLOB = "C174B95172DB2B13C43E243FA66A61D3C9786A567A480EEAA615D583EADFBA2CADBA530D4CE4EBFE";

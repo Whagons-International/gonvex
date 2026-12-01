@@ -1420,13 +1420,29 @@ async function resetMemberPassword(ctx: Ctx, connection: ControlConnection, args
   const route = resolveTenant(ctx, connection.projectId, caller.route.tenantId);
   const target = await tenantCall(ctx, route, (port) => port.activeMember(memberId));
   if (!target) throw invalid("active tenant member was not found");
-  if (caller.member.role === "admin" && (target.role === "owner" || target.role === "admin")) throw tenantAdminRequired();
+  const roleRank = (role: string) => ["viewer", "member", "admin", "owner"].indexOf(role);
+  const callerRank = roleRank(caller.member.role);
+  const targetRank = roleRank(target.role);
+  if (target.accountId === caller.member.accountId || callerRank < 0 || targetRank < 0 || targetRank >= callerRank) throw tenantAdminRequired();
   const subject = controlSubject(connection, "tenantAdmin");
-  const hash = hashPassword(newPassword);
   return ctx.sql.tx(() => {
     dropExpiredClaim(ctx, connection.projectId, subject, key);
     const claim = claimIdempotency(ctx, connection.projectId, subject, key, "reducer", "control.accounts.resetMemberPassword");
     if (claim) return claim.replay;
+    const inventory = ctx.sql.get(
+      `SELECT COUNT(*) AS active_memberships,
+              COALESCE(SUM(CASE WHEN tenant_id=$2 AND member_id=$3 THEN 1 ELSE 0 END),0) AS target_memberships,
+              EXISTS(SELECT 1 FROM account_identities WHERE account_id=$1 AND provider<>'password') AS external_identity
+       FROM account_tenant_index WHERE account_id=$1 AND status='active'`,
+      target.accountId,
+      caller.route.tenantId,
+      memberId,
+    );
+    if (!inventory || num(inventory.active_memberships) !== 1 || num(inventory.target_memberships) !== 1) {
+      throw invalid("target account must have one active tenant membership in the caller's tenant");
+    }
+    if (bool(inventory.external_identity)) throw invalid("target account uses an external identity provider");
+    const hash = hashPassword(newPassword);
     ctx.sql.run(
       `INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash,updated_at) VALUES($1,$2,$3,${NOW_MS})
        ON CONFLICT(project_id,account_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=${NOW_MS}`,
