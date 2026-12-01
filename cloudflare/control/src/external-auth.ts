@@ -203,8 +203,8 @@ async function identityFromClaims(
   timings?: ExchangeTimings,
   hooks?: ExternalVerifyHooks,
 ): Promise<VerifiedExternalIdentity> {
-  const subject = typeof claims.sub === "string" ? claims.sub.trim() : "";
-  if (!subject) throw external.missingSubject();
+  const tokenSubject = typeof claims.sub === "string" ? claims.sub.trim() : "";
+  if (!tokenSubject) throw external.missingSubject();
   const now = Math.floor(Date.now() / 1000);
   const issuedAt = numeric(claims.iat);
   if (issuedAt === null || !Number.isInteger(claims.iat)) throw external.invalidToken();
@@ -220,13 +220,32 @@ async function identityFromClaims(
   } else {
     authTime = Number.isInteger(claims.auth_time) ? (claims.auth_time as number) : issuedAt;
   }
+  const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
+  let issuer = configuration.issuer;
+  let subject = tokenSubject;
+  let legacyIssuer: string | undefined;
+  let legacySubject: string | undefined;
   const verified = claims.email_verified;
+  let emailVerified = verified === true || (typeof verified === "string" && verified.toLowerCase() === "true");
+  if (configuration.provider === "microsoft") {
+    const identifier = (name: "tid" | "oid"): string => {
+      const value = typeof claims[name] === "string" ? claims[name].trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) throw external.invalidToken();
+      return value;
+    };
+    issuer = identifier("tid");
+    subject = identifier("oid");
+    legacyIssuer = configuration.issuer;
+    legacySubject = tokenSubject;
+    emailVerified = !!email && claims.xms_edov === true;
+  }
   const identity: VerifiedExternalIdentity = {
     provider: configuration.provider,
-    issuer: configuration.issuer,
+    issuer,
     subject,
-    email: typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "",
-    emailVerified: verified === true || (typeof verified === "string" && verified.toLowerCase() === "true"),
+    ...(legacyIssuer && legacySubject ? { legacyIssuer, legacySubject } : {}),
+    email,
+    emailVerified,
     name: typeof claims.name === "string" ? claims.name.trim() : "",
     picture: typeof claims.picture === "string" ? claims.picture.trim() : "",
     signInProvider: typeof firebase?.sign_in_provider === "string" ? firebase.sign_in_provider : configuration.provider,

@@ -28,7 +28,7 @@ use url::Url;
 use crate::control::{
     decrypt_control_secret, issue_session, load_auth_account, refresh_session,
     resolve_external_account, session_result, session_result_from_directory, AuthAccount,
-    ControlError, RefreshSessionResult, SessionGrant,
+    ControlError, RefreshSessionResult, SessionGrant, MICROSOFT_EXPLICIT_LINK_MESSAGE,
 };
 use crate::external_auth::{verify_external_token, ExternalAuthConfiguration};
 use crate::Runtime;
@@ -375,7 +375,7 @@ async fn finish_callback(
         Err(_) => return redirect_error(&redirect_uri, &app_state, "provider_exchange_failed"),
     };
     let external = configuration.external(&provider);
-    let mut identity = match verify_external_token(&external, &id_token).await {
+    let identity = match verify_external_token(&external, &id_token).await {
         Ok(identity) => identity,
         Err(_) => return redirect_error(&redirect_uri, &app_state, "invalid_provider_identity"),
     };
@@ -383,15 +383,17 @@ async fn finish_callback(
     if !token_nonce_matches(&id_token, &nonce) {
         return redirect_error(&redirect_uri, &app_state, "invalid_provider_identity");
     }
-    if provider == "microsoft" && !identity.email.is_empty() {
-        identity.email_verified = true;
-    }
     let mut transaction = match control.begin_control_transaction(false).await {
         Ok(transaction) => transaction,
         Err(_) => return redirect_error(&redirect_uri, &app_state, "auth_service_unavailable"),
     };
     let account = match resolve_external_account(&mut transaction, &project, &identity).await {
         Ok(account) => account,
+        Err(ControlError::InvalidArguments(message))
+            if message == MICROSOFT_EXPLICIT_LINK_MESSAGE =>
+        {
+            return redirect_error(&redirect_uri, &app_state, "account_link_required")
+        }
         Err(_) => return redirect_error(&redirect_uri, &app_state, "account_creation_failed"),
     };
     let auth_code = secure_token("authcode");

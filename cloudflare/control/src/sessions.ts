@@ -34,6 +34,9 @@ export interface VerifiedExternalIdentity {
   provider: string;
   issuer: string;
   subject: string;
+  /** Previous verified key, used only to migrate already-linked identities. */
+  legacyIssuer?: string;
+  legacySubject?: string;
   email: string;
   emailVerified: boolean;
   name: string;
@@ -41,6 +44,8 @@ export interface VerifiedExternalIdentity {
   signInProvider: string;
   authTime: number;
 }
+
+export const MICROSOFT_EXPLICIT_LINK_MESSAGE = "Microsoft email belongs to an existing account; explicit account linking is required";
 
 /** `issue_session` (control.rs:3860). Must run inside a writer transaction. */
 export function issueSession(ctx: Ctx, projectId: string, accountId: string, familyId: string, refreshExpiresAt: number): SessionGrant {
@@ -413,19 +418,34 @@ function insertAccount(ctx: Ctx, projectId: string, identity: VerifiedExternalId
 
 /** `resolve_external_account` (control.rs:3680). Must run inside a writer transaction. */
 export function resolveExternalAccount(ctx: Ctx, projectId: string, identity: VerifiedExternalIdentity): AuthAccount {
-  const existing = ctx.sql.value<string>(
+  let existing = ctx.sql.value<string>(
     "SELECT account_id FROM account_identities WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4",
     projectId,
     identity.provider,
     identity.issuer,
     identity.subject,
   );
+  let matchedIssuer = identity.issuer;
+  let matchedSubject = identity.subject;
+  if (existing === undefined && identity.legacyIssuer && identity.legacySubject) {
+    existing = ctx.sql.value<string>(
+      "SELECT account_id FROM account_identities WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4",
+      projectId,
+      identity.provider,
+      identity.legacyIssuer,
+      identity.legacySubject,
+    );
+    matchedIssuer = identity.legacyIssuer;
+    matchedSubject = identity.legacySubject;
+  }
   if (existing !== undefined) {
     ctx.sql.run(
-      `UPDATE account_identities SET email=$5,verified_email=$6,sign_in_provider=$7,updated_at=${NOW_MS}
+      `UPDATE account_identities SET issuer=$5,subject=$6,email=$7,verified_email=$8,sign_in_provider=$9,updated_at=${NOW_MS}
        WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4`,
       projectId,
       identity.provider,
+      matchedIssuer,
+      matchedSubject,
       identity.issuer,
       identity.subject,
       identity.email,
@@ -439,6 +459,14 @@ export function resolveExternalAccount(ctx: Ctx, projectId: string, identity: Ve
       identity.picture,
     );
     return loadAuthAccount(ctx, projectId, existing);
+  }
+  if (identity.provider === "microsoft" && identity.email && !identity.emailVerified) {
+    const emailOwner = ctx.sql.value<string>(
+      "SELECT id FROM accounts WHERE auth_realm_id=$1 AND lower(email)=lower($2) LIMIT 1",
+      projectId,
+      identity.email,
+    );
+    if (emailOwner !== undefined) throw invalid(MICROSOFT_EXPLICIT_LINK_MESSAGE);
   }
   let resolution = "new";
   let accountId: string;

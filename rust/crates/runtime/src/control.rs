@@ -33,6 +33,8 @@ use crate::host_calls::{DatabaseCapability, DatabaseHostCalls};
 use crate::Runtime;
 
 const CONTROL_SECRET_AAD: &[u8] = b"gonvex-auth-provider";
+pub(crate) const MICROSOFT_EXPLICIT_LINK_MESSAGE: &str =
+    "Microsoft email belongs to an existing account; explicit account linking is required";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlKind {
@@ -3685,7 +3687,9 @@ pub(crate) async fn resolve_external_account(
     // The writer transaction serializes concurrent first logins for one
     // identity or verified email (formerly two advisory locks).
     require_control_writer(transaction, "external identity resolution")?;
-    if let Some(account_id) = sqlx::query_scalar::<_, String>(
+    let mut matched_issuer = identity.issuer.clone();
+    let mut matched_subject = identity.subject.clone();
+    let mut account_id = sqlx::query_scalar::<_, String>(
         r#"SELECT account_id FROM account_identities
            WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4"#,
     )
@@ -3694,15 +3698,35 @@ pub(crate) async fn resolve_external_account(
     .bind(&identity.issuer)
     .bind(&identity.subject)
     .fetch_optional(&mut **transaction.transaction())
-    .await?
-    {
+    .await?;
+    if account_id.is_none() {
+        if let (Some(legacy_issuer), Some(legacy_subject)) =
+            (&identity.legacy_issuer, &identity.legacy_subject)
+        {
+            account_id = sqlx::query_scalar::<_, String>(
+                r#"SELECT account_id FROM account_identities
+                   WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4"#,
+            )
+            .bind(project)
+            .bind(&identity.provider)
+            .bind(legacy_issuer)
+            .bind(legacy_subject)
+            .fetch_optional(&mut **transaction.transaction())
+            .await?;
+            matched_issuer = legacy_issuer.clone();
+            matched_subject = legacy_subject.clone();
+        }
+    }
+    if let Some(account_id) = account_id {
         sqlx::query(
             r#"UPDATE account_identities
-               SET email=$5,verified_email=$6,sign_in_provider=$7,updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+               SET issuer=$5,subject=$6,email=$7,verified_email=$8,sign_in_provider=$9,updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
                WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4"#,
         )
         .bind(project)
         .bind(&identity.provider)
+        .bind(&matched_issuer)
+        .bind(&matched_subject)
         .bind(&identity.issuer)
         .bind(&identity.subject)
         .bind(&identity.email)
@@ -3719,6 +3743,22 @@ pub(crate) async fn resolve_external_account(
         .execute(&mut **transaction.transaction())
         .await?;
         return load_auth_account(transaction, project, &account_id).await;
+    }
+    if identity.provider == "microsoft"
+        && !identity.email_verified
+        && !identity.email.is_empty()
+        && sqlx::query_scalar::<_, String>(
+            "SELECT id FROM accounts WHERE auth_realm_id=$1 AND lower(email)=lower($2) LIMIT 1",
+        )
+        .bind(project)
+        .bind(&identity.email)
+        .fetch_optional(&mut **transaction.transaction())
+        .await?
+        .is_some()
+    {
+        return Err(ControlError::InvalidArguments(
+            MICROSOFT_EXPLICIT_LINK_MESSAGE.to_owned(),
+        ));
     }
     let mut resolution = "new";
     let account_id = if identity.email_verified && !identity.email.is_empty() {
@@ -4874,6 +4914,96 @@ fn sha256_hex(value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn microsoft_resolution_fixture() -> (
+        tempfile::TempDir,
+        gonvex_store::ControlPlane,
+        gonvex_store::PoolRegistry,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let url = gonvex_store::database_url(&data.path().join("control.db"));
+        let pools = gonvex_store::PoolRegistry::new(gonvex_store::PoolLimits::default());
+        let control = gonvex_store::ControlPlane::connect(&url, pools.clone(), BTreeMap::new())
+            .await
+            .unwrap();
+        let pool = pools.pool(&url).await.unwrap();
+        sqlx::query("INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','gonvex-native')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES('project','microsoft',TRUE,'personal')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        (data, control, pools)
+    }
+
+    fn microsoft_identity(email: &str, verified: bool, subject: &str) -> VerifiedExternalIdentity {
+        VerifiedExternalIdentity {
+            provider: "microsoft".into(),
+            issuer: "11111111-1111-4111-8111-111111111111".into(),
+            subject: subject.into(),
+            legacy_issuer: None,
+            legacy_subject: None,
+            email: email.into(),
+            email_verified: verified,
+            name: "Microsoft user".into(),
+            picture: String::new(),
+            sign_in_provider: "microsoft".into(),
+            auth_time: Utc::now().timestamp(),
+        }
+    }
+
+    #[tokio::test]
+    async fn microsoft_unverified_existing_email_requires_explicit_link() {
+        let (_data, control, pools) = microsoft_resolution_fixture().await;
+        let pool = pools.pool(control.database_url()).await.unwrap();
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('victim','project','victim@example.test','Victim')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account_identities(project_id,account_id,provider,issuer,subject,email,verified_email) VALUES('project','victim','password','project','victim@example.test','victim@example.test',TRUE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let error = resolve_external_account(
+            &mut transaction,
+            "project",
+            &microsoft_identity("victim@example.test", false, "new-object-id"),
+        )
+        .await
+        .unwrap_err();
+        match error {
+            ControlError::InvalidArguments(message) => assert_eq!(
+                message,
+                "Microsoft email belongs to an existing account; explicit account linking is required"
+            ),
+            other => panic!("unexpected error: {other}"),
+        }
+        drop(transaction);
+
+        let mut legacy =
+            microsoft_identity("new@example.test", false, "application-specific-subject");
+        legacy.issuer =
+            "https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/v2.0".into();
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let first = resolve_external_account(&mut transaction, "project", &legacy)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let mut canonical = microsoft_identity("new@example.test", false, "stable-object-id");
+        canonical.legacy_issuer = Some(legacy.issuer);
+        canonical.legacy_subject = Some(legacy.subject);
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let second = resolve_external_account(&mut transaction, "project", &canonical)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        assert_eq!(first.id, second.id);
+        pools.close().await;
+    }
 
     #[test]
     fn registry_has_only_three_function_kinds_and_preserves_live_contracts() {

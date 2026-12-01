@@ -9,6 +9,8 @@ import { PASSWORD_ROUNDS, derive, hashPassword, verifyPassword } from "../src/pa
 import { pbkdf2Sha256 } from "../src/pbkdf2";
 import { pbkdf2Sync } from "node:crypto";
 import { decryptControlSecret, encryptControlSecret } from "../src/secrets";
+import { resolveExternalAccount, type VerifiedExternalIdentity } from "../src/sessions";
+import type { Ctx } from "../src/context";
 import type { StubTenantObject } from "../test-support/stub-tenant";
 import { Client, PASSWORD, dev, login, seed, unique, worker } from "./helpers";
 
@@ -147,6 +149,63 @@ describe("external tokens (C.3.4)", () => {
     served = [first.jwk, second.jwk];
     await verifyExternalToken(config, fetcher, oidc, await sign(second.pair.privateKey, "k2", claims));
     expect(fetches).toBe(2); // unknown kid forced one refetch
+  });
+
+  it("keys Microsoft identities by tid and oid and requires xms_edov for verified email", async () => {
+    clearJwksCache();
+    const { pair, jwk } = await keyPair("microsoft-key");
+    const tenant = "11111111-1111-4111-8111-111111111111";
+    const object = "22222222-2222-4222-8222-222222222222";
+    const issuer = `https://login.microsoftonline.com/${tenant}/v2.0`;
+    const microsoft = { ...oidc, provider: "microsoft", issuer };
+    const fetcher = (async () => Response.json({ keys: [jwk] })) as typeof fetch;
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: issuer,
+      aud: "app",
+      sub: "application-specific-subject",
+      tid: tenant,
+      oid: object,
+      iat: now,
+      exp: now + 600,
+      email: "Victim@Example.TEST",
+      email_verified: true,
+    };
+
+    const unverified = await verifyExternalToken(config, fetcher, microsoft, await sign(pair.privateKey, "microsoft-key", claims));
+    expect(unverified).toMatchObject({ issuer: tenant, subject: object, email: "victim@example.test", emailVerified: false });
+
+    clearJwksCache();
+    const stringFlag = await verifyExternalToken(
+      config,
+      fetcher,
+      microsoft,
+      await sign(pair.privateKey, "microsoft-key", { ...claims, xms_edov: "true" }),
+    );
+    expect(stringFlag.emailVerified).toBe(false);
+
+    clearJwksCache();
+    const preferredUsernameOnly = await verifyExternalToken(
+      config,
+      fetcher,
+      microsoft,
+      await sign(pair.privateKey, "microsoft-key", {
+        ...claims,
+        email: undefined,
+        preferred_username: "victim@example.test",
+        xms_edov: true,
+      }),
+    );
+    expect(preferredUsernameOnly).toMatchObject({ email: "", emailVerified: false });
+
+    clearJwksCache();
+    const verified = await verifyExternalToken(
+      config,
+      fetcher,
+      microsoft,
+      await sign(pair.privateKey, "microsoft-key", { ...claims, xms_edov: true }),
+    );
+    expect(verified).toMatchObject({ issuer: tenant, subject: object, emailVerified: true });
   });
 
   it("maps each failure to the reference's error", async () => {
@@ -312,6 +371,67 @@ describe("external tokens (C.3.4)", () => {
     // Other credentials (a rotated key) never reuse that token.
     await verifyExternalToken(lookupConfig, fetcher, { ...firebase, firebaseAdminCredentials: credentials.replace("svc@", "svc2@") }, token);
     expect(issued).toBe(3);
+  });
+});
+
+describe("Microsoft account linking (WHSEC-2026-102)", () => {
+  const microsoftIdentity = (email: string, emailVerified: boolean, subject: string): VerifiedExternalIdentity => ({
+    provider: "microsoft",
+    issuer: "11111111-1111-4111-8111-111111111111",
+    subject,
+    email,
+    emailVerified,
+    name: "Microsoft user",
+    picture: "",
+    signInProvider: "microsoft",
+    authTime: Math.floor(Date.now() / 1000),
+  });
+
+  it("requires explicit linking when a new Microsoft subject presents an existing unverified email", async () => {
+    const created = await dev<{ project: { id: string } }>("POST", "/dev/projects", { name: "microsoft-link-denial", databaseMode: "multiTenant" });
+    const project = created.project.id;
+    const email = `${unique("victim")}@control.test`;
+    await dev("POST", "/dev/internal/e2e/members", { projectId: project, email, password: PASSWORD, accountOnly: true });
+
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      const ctx = (instance as unknown as { context(): Ctx }).context();
+      ctx.sql.run("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES($1,'microsoft',TRUE,'personal')", project);
+      const before = ctx.sql.mark();
+      expect(() => ctx.sql.tx(() => resolveExternalAccount(ctx, project, microsoftIdentity(email, false, "new-object-id"))))
+        .toThrow("Microsoft email belongs to an existing account; explicit account linking is required");
+      const after = ctx.sql.mark();
+      expect(after.read - before.read).toBeGreaterThan(0);
+      expect(after.written - before.written).toBe(0);
+    });
+  });
+
+  it("allows a new unverified Microsoft email and keeps its linked subject working", async () => {
+    const created = await dev<{ project: { id: string } }>("POST", "/dev/projects", { name: "microsoft-new-account", databaseMode: "multiTenant" });
+    const project = created.project.id;
+    const email = `${unique("new-microsoft")}@control.test`;
+
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      const ctx = (instance as unknown as { context(): Ctx }).context();
+      ctx.sql.run("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES($1,'microsoft',TRUE,'personal')", project);
+      const legacy = microsoftIdentity(email, false, "application-specific-subject");
+      legacy.issuer = "https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/v2.0";
+      const first = ctx.sql.tx(() => resolveExternalAccount(ctx, project, legacy));
+      const canonical = {
+        ...microsoftIdentity(email, false, "stable-object-id"),
+        legacyIssuer: legacy.issuer,
+        legacySubject: legacy.subject,
+      };
+      const beforeMigration = ctx.sql.mark();
+      const second = ctx.sql.tx(() => resolveExternalAccount(ctx, project, canonical));
+      const afterMigration = ctx.sql.mark();
+      const third = ctx.sql.tx(() => resolveExternalAccount(ctx, project, canonical));
+      expect(second.id).toBe(first.id);
+      expect(third.id).toBe(first.id);
+      expect(afterMigration.read - beforeMigration.read).toBeGreaterThan(0);
+      expect(afterMigration.written - beforeMigration.written).toBeGreaterThan(0);
+      expect(ctx.sql.value<number>("SELECT count(*) FROM account_identities WHERE project_id=$1 AND provider='microsoft' AND issuer=$2 AND subject=$3", project, canonical.issuer, canonical.subject)).toBe(1);
+      expect(ctx.sql.value<number>("SELECT count(*) FROM accounts WHERE auth_realm_id=$1 AND lower(email)=lower($2)", project, email)).toBe(1);
+    });
   });
 });
 
