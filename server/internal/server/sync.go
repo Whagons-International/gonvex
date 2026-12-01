@@ -604,10 +604,10 @@ func currentSyncClock(ctx context.Context, databaseURL string) (syncClock, error
 }
 
 // syncCursorForClock derives the cursor epoch from the database epoch, the
-// sync definition, and the caller's visibility scope (project/tenant/user/
-// permissions). The code-bundle epoch is deliberately excluded: a resumed
-// cursor is never trusted blindly — deliverAuthoritativeSync re-runs the query
-// and repairs drift via deltas — so cursors may safely survive deploys.
+// sync definition, and the caller's visibility scope (project/tenant/user
+// identity/permissions). The code-bundle epoch is deliberately excluded: a
+// resumed cursor is never trusted blindly. deliverAuthoritativeSync re-runs
+// the query and repairs drift via deltas, so cursors may safely survive deploys.
 func syncCursorForClock(clock syncClock, definition manifest.SyncDefinition, visibilityScope string) syncCursor {
 	payload, _ := json.Marshal(struct {
 		Semantics     int                     `json:"semantics"`

@@ -552,15 +552,24 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 		caller := callerContext{user: user, permissions: permissions}
 		directive := c.server.queryCacheDirective(project, tenant, caller)
 		cacheScope := ""
-		connSyncScope := ""
+		// Sync visibility is a server-side authentication boundary, not a browser
+		// cache feature. Keep it populated even when query caching is disabled.
+		connSyncScope := syncVisibilityScope(project, tenant, caller)
 		if directive != nil {
 			cacheScope = directive.Scope
-			connSyncScope = directive.SyncScope
 		}
 		c.mu.Lock()
-		oldProject := c.project
-		oldTenant := c.tenant
-		oldSyncScope := c.syncScope
+		oldVisibilityScope := syncVisibilityScope(c.project, c.tenant, callerContext{
+			user: c.user, permissions: c.perms,
+		})
+		c.mu.Unlock()
+		// All socket authentication modes (native, landlord session, and Firebase)
+		// converge here. Drain the old principal's syncs before publishing the new
+		// identity so an in-flight reconcile cannot execute under the new caller.
+		if oldVisibilityScope != connSyncScope {
+			c.resetSyncSubscriptions("visibility-changed")
+		}
+		c.mu.Lock()
 		oldSubs := make([]querySubscription, 0, len(c.subs))
 		c.user = user
 		c.perms = permissions
@@ -611,13 +620,6 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 		c.write(serverMessage{Type: "auth.result", ID: message.ID, Result: authResult})
 		for _, sub := range subs {
 			c.server.subscriptions.attach(sub)
-		}
-		// Sync subscriptions are keyed by visibility (project/tenant/user/
-		// permissions), not by the code-bundle cache scope. A re-auth after a
-		// deploy keeps the same visibility and must not force every collection
-		// back through a full snapshot.
-		if oldProject != project || oldTenant != tenant || (oldSyncScope != "" && oldSyncScope != connSyncScope) {
-			c.resetSyncSubscriptions("visibility-changed")
 		}
 	case "query.subscribe":
 		if !c.requireAuth(ctx, "query.error", message.ID) {
