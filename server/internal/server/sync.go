@@ -355,6 +355,7 @@ func (c *wsConn) openSyncWithClock(
 		args: append(json.RawMessage(nil), message.Args...), definition: definition, cursor: base,
 		visibleKeys: syncKeySet(message.Keys), visibleHashes: cloneStringMap(message.Hashes),
 		clientDigest: strings.TrimSpace(message.Digest), fullIntegrity: message.FullIntegrity,
+		authEpoch: c.currentAuthEpoch(),
 	}
 	c.closeSync(message.ID)
 
@@ -412,7 +413,7 @@ func (c *wsConn) openSyncWithClock(
 		c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: err.Error()})
 		return
 	}
-	c.write(serverMessage{
+	c.writeSyncDelivery(subscription, serverMessage{
 		Type: "sync.snapshot", ID: message.ID, Path: message.Path, Result: rows, Cursor: &base,
 		Key: definition.Key, OrderBy: definition.OrderBy, OrderDirection: definition.OrderDirection,
 		Mode: definition.Mode, MaxRows: definition.MaxRows, MaxBytes: definition.MaxBytes,
@@ -665,7 +666,7 @@ func (s *Server) deliverSync(subscription *syncSubscription) error {
 	}
 	if latest.Revision <= subscription.cursor.Revision {
 		if forced && subscription.verified {
-			subscription.conn.write(serverMessage{
+			subscription.conn.writeSyncDelivery(subscription, serverMessage{
 				Type: "sync.syncing", ID: subscription.id, Path: subscription.path, Reason: "reconciling",
 			})
 		}
@@ -713,7 +714,7 @@ func (s *Server) deliverSync(subscription *syncSubscription) error {
 	}
 	authoritativeReconcile := forced || syncNeedsAuthoritativeReconcile(subscription.definition, changes)
 	if subscription.verified && authoritativeReconcile {
-		subscription.conn.write(serverMessage{
+		subscription.conn.writeSyncDelivery(subscription, serverMessage{
 			Type: "sync.syncing", ID: subscription.id, Path: subscription.path, Reason: "reconciling",
 		})
 	}
@@ -764,7 +765,7 @@ func (s *Server) deliverSync(subscription *syncSubscription) error {
 			}
 		}
 		cursor := syncCursor{Epoch: latest.Epoch, Revision: batch.revision}
-		subscription.conn.write(serverMessage{
+		subscription.conn.writeSyncDelivery(subscription, serverMessage{
 			Type: "sync.delta", ID: subscription.id, Path: subscription.path, Cursor: &cursor,
 			Upserts: sortedSyncRows(upserts), Deleted: sortedSyncKeys(deleted), MutationIDs: sortedSyncKeys(mutationIDs),
 			Digest: syncHashesDigest(subscription.visibleHashes),
@@ -787,12 +788,13 @@ func syncReadyServerMessage(subscription *syncSubscription, cursor syncCursor) s
 }
 
 func (s *Server) writeSyncReady(subscription *syncSubscription, message serverMessage) bool {
+	written := false
 	_, ready := s.subscriptions.listeners.whileConnected(
 		subscription.project,
 		subscription.tenant,
-		func() { subscription.conn.writeSyncReady(message) },
+		func() { written = subscription.conn.writeSyncReadyForSubscription(subscription, message) },
 	)
-	return ready
+	return ready && written
 }
 
 func (s *Server) resetSyncWhileLocked(subscription *syncSubscription, reason string) {
@@ -870,7 +872,7 @@ func (s *Server) deliverAuthoritativeSync(
 	subscription.verified = true
 	subscription.cursor = latest
 	if len(upserts) > 0 || len(deleted) > 0 || len(mutationIDs) > 0 {
-		subscription.conn.write(serverMessage{
+		subscription.conn.writeSyncDelivery(subscription, serverMessage{
 			Type: "sync.delta", ID: subscription.id, Path: subscription.path, Cursor: &latest,
 			Upserts: sortedSyncRows(upserts), Deleted: sortedSyncKeys(deleted), MutationIDs: sortedSyncKeys(mutationIDs),
 			Digest: currentDigest,
@@ -1268,20 +1270,28 @@ func (c *wsConn) attachSync(ctx context.Context, subscription *syncSubscription)
 			c.server.subscriptions.listeners.release(subscription.project, subscription.tenant)
 			return errors.New("sync listener did not become ready; freshness cannot be proven")
 		}
+		published := false
 		next, attached := c.server.subscriptions.listeners.whileConnected(
 			subscription.project,
 			subscription.tenant,
 			func() {
 				// The subscription is not published yet, so these writes are
 				// private to this goroutine and need no subscription lock.
-				subscription.listenerAcquired = true
 				c.mu.Lock()
-				c.syncs[subscription.id] = subscription
+				if subscription.authEpoch == c.authEpoch {
+					subscription.listenerAcquired = true
+					c.syncs[subscription.id] = subscription
+					published = true
+				}
 				c.mu.Unlock()
 			},
 		)
 		if attached {
-			return nil
+			if published {
+				return nil
+			}
+			c.server.subscriptions.listeners.release(subscription.project, subscription.tenant)
+			return errors.New("authentication changed while opening sync")
 		}
 		if next == nil {
 			c.server.subscriptions.listeners.release(subscription.project, subscription.tenant)
@@ -1468,7 +1478,7 @@ func (s *Server) markTenantSyncsOutOfDate(project, tenant, reason string) {
 		}
 		connection.mu.Unlock()
 		for _, subscription := range subscriptions {
-			connection.write(serverMessage{
+			connection.writeSyncDelivery(subscription, serverMessage{
 				Type: "sync.syncing", ID: subscription.id, Path: subscription.path, Reason: reason,
 			})
 		}
@@ -1512,7 +1522,7 @@ func (s *Server) scheduleSyncDelivery(subscription *syncSubscription) {
 	go func() {
 		for {
 			if err := s.deliverSync(subscription); err != nil && subscriptionCurrent(subscription) {
-				subscription.conn.write(serverMessage{
+				subscription.conn.writeSyncDelivery(subscription, serverMessage{
 					Type: "sync.error", ID: subscription.id, Path: subscription.path, Error: err.Error(),
 				})
 			}

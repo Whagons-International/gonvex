@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -12,8 +13,18 @@ import (
 )
 
 func TestPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T) {
+	testPreparedQueryDeliveryCannotCrossPrincipalSwitch(t, false)
+}
+
+func TestPreparedQueryFanoutCannotCrossPrincipalSwitch(t *testing.T) {
+	testPreparedQueryDeliveryCannotCrossPrincipalSwitch(t, true)
+}
+
+func testPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T, fanout bool) {
+	t.Helper()
 	connection, peer := newSyncReadyTestConnection(t, false)
 	connection.server = New(config.Config{})
+	t.Cleanup(connection.server.Close)
 	connection.handle(context.Background(), clientMessage{
 		Type: "auth", ID: "initial-auth", Project: "project-a", Tenant: "tenant-a",
 		Token: devJWT(`{"sub":"user-a","email":"a@example.test"}`),
@@ -22,15 +33,24 @@ func TestPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	listener := querySubscription{
-		conn: connection, id: "private-query", project: "project-a", tenant: "tenant-a",
-		path: "queries.private", caller: connection.caller(), ctx: ctx, cancel: cancel,
-		token: newSubscriptionToken(), authEpoch: connection.currentAuthEpoch(),
+	connection.queryFanout = fanout
+	listenerCount := 1
+	if fanout {
+		listenerCount = 2
 	}
+	listeners := make([]querySubscription, 0, listenerCount)
 	connection.mu.Lock()
-	connection.subs[listener.id] = listener
+	for index := range listenerCount {
+		listener := querySubscription{
+			conn: connection, id: fmt.Sprintf("private-query-%d", index), project: "project-a", tenant: "tenant-a",
+			path: "queries.private", caller: callerContext{user: connection.user, permissions: connection.perms},
+			ctx: ctx, cancel: cancel, token: newSubscriptionToken(), authEpoch: connection.authEpoch,
+		}
+		connection.subs[listener.id] = listener
+		listeners = append(listeners, listener)
+	}
 	connection.mu.Unlock()
-	group := &sharedSubscription{manager: connection.server.subscriptions, path: listener.path}
+	group := &sharedSubscription{manager: connection.server.subscriptions, path: "queries.private"}
 
 	prepared := make(chan struct{})
 	release := make(chan struct{})
@@ -44,8 +64,8 @@ func TestPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T) {
 	delivered := make(chan struct{})
 	go func() {
 		defer close(delivered)
-		group.broadcastTo([]querySubscription{listener}, serverMessage{
-			Type: "query.result", Path: listener.path, Result: json.RawMessage(`[{"owner":"user-a"}]`),
+		group.broadcastTo(listeners, serverMessage{
+			Type: "query.result", Path: group.path, Result: json.RawMessage(`[{"owner":"user-a"}]`),
 		}, 0, time.Now())
 	}()
 	<-prepared
@@ -66,6 +86,61 @@ func TestPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T) {
 		}
 		if frame.Type == "query.result" || frame.Type == "query.fanout" {
 			t.Fatalf("prior-principal query crossed the auth transition: %#v", frame)
+		}
+	}
+}
+
+func TestPreparedSyncDeltaCannotCrossPrincipalSwitch(t *testing.T) {
+	connection, peer := newSyncReadyTestConnection(t, false)
+	connection.server = New(config.Config{})
+	t.Cleanup(connection.server.Close)
+	connection.handle(context.Background(), clientMessage{
+		Type: "auth", ID: "initial-auth", Project: "project-a", Tenant: "tenant-a",
+		Token: devJWT(`{"sub":"user-a","email":"a@example.test"}`),
+	})
+	readSyncTestFrames(t, peer, 1)
+
+	subscription := &syncSubscription{
+		conn: connection, id: "private-sync", path: "sync.private", authEpoch: connection.currentAuthEpoch(),
+	}
+	connection.mu.Lock()
+	connection.syncs[subscription.id] = subscription
+	connection.mu.Unlock()
+	prepared := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	connection.beforeAuthWrite = func() {
+		once.Do(func() {
+			close(prepared)
+			<-release
+		})
+	}
+	delivered := make(chan struct{})
+	go func() {
+		defer close(delivered)
+		connection.writeSyncDelivery(subscription, serverMessage{
+			Type: "sync.delta", ID: subscription.id, Path: subscription.path,
+			Upserts: []json.RawMessage{json.RawMessage(`{"owner":"user-a"}`)},
+		})
+	}()
+	<-prepared
+
+	connection.handle(context.Background(), clientMessage{
+		Type: "auth", ID: "switch-user", Project: "project-a", Tenant: "tenant-a",
+		Token: devJWT(`{"sub":"user-b","email":"b@example.test"}`),
+	})
+	close(release)
+	<-delivered
+	connection.beforeAuthWrite = nil
+	connection.write(serverMessage{Type: "test.marker"})
+
+	for {
+		frame := readSyncTestFrames(t, peer, 1)[0]
+		if frame.Type == "test.marker" {
+			break
+		}
+		if frame.Type == "sync.delta" {
+			t.Fatalf("prior-principal sync delta crossed the auth transition: %#v", frame)
 		}
 	}
 }
@@ -127,9 +202,11 @@ func TestNativeSessionRevalidationPreservesIdenticalPrincipalState(t *testing.T)
 
 func nativeRevalidationConnection(t *testing.T, refreshedUser appAuthUser, refreshedPermissions map[string]any) (*wsConn, *subscriptionToken, *syncSubscription) {
 	t.Helper()
-	runtime := New(config.Config{})
-	runtime.config.LandlordURL = "postgres://test.invalid/runtime"
+	runtime := New(config.Config{LandlordURL: "postgres://test.invalid/runtime"})
+	t.Cleanup(runtime.Close)
+	runtime.appAuthConfigMu.Lock()
 	runtime.appAuthRequirements["project-a"] = appAuthRequirementCacheEntry{Enabled: true, ExpiresAt: time.Now().Add(time.Hour)}
+	runtime.appAuthConfigMu.Unlock()
 	runtime.appSessionValidation = func(context.Context, string, string, string) (validatedAppSession, string, error) {
 		return validatedAppSession{ProjectID: "project-a", User: refreshedUser, Permissions: refreshedPermissions}, "tenant-a", nil
 	}
