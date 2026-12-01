@@ -444,7 +444,11 @@ impl Runtime {
                 let email = normalize_email(required_string(object, "email")?)?;
                 let row = sqlx::query(
                     r#"SELECT account.id,password.password_hash,account.email,
-                              account.name,account.avatar_url
+                              account.name,account.avatar_url,
+                              COALESCE((SELECT verified_email FROM account_identities identity
+                                        WHERE identity.project_id=account.auth_realm_id
+                                          AND identity.account_id=account.id AND identity.provider='password'
+                                        ORDER BY identity.updated_at DESC LIMIT 1),FALSE) AS email_verified
                        FROM accounts account
                        JOIN gonvex_account_passwords password
                          ON password.project_id=account.auth_realm_id
@@ -472,7 +476,7 @@ impl Runtime {
                 let account = AuthAccount {
                     id: row.get("id"),
                     email: row.get("email"),
-                    email_verified: true,
+                    email_verified: row.get("email_verified"),
                     name: row.get("name"),
                     picture: row.get("avatar_url"),
                     provider: "password".to_owned(),
@@ -591,6 +595,12 @@ impl Runtime {
             ));
         }
         let caller = tenant(connection)?;
+        let recovery_required = || {
+            ControlError::InvalidArguments(
+                "this person's login cannot be set by an administrator; ask them to use self-service password reset"
+                    .to_owned(),
+            )
+        };
 
         let mut mode_tx = control.begin_control_transaction(true).await?;
         let mode: String = sqlx::query_scalar(
@@ -611,25 +621,64 @@ impl Runtime {
             .resolve_tenant(&connection.project_id, &caller.route.tenant_id)
             .await?;
         let mut tenant_tx = control.begin_tenant_transaction(&route, true).await?;
-        let target =
-            sqlx::query("SELECT account_id,role FROM members WHERE id=$1 AND status='active'")
-                .bind(member_id)
-                .fetch_optional(&mut **tenant_tx.transaction())
-                .await?
-                .ok_or_else(|| {
-                    ControlError::InvalidArguments("active tenant member was not found".to_owned())
-                })?;
-        let target_account: String = target.get("account_id");
-        let target_role: String = target.get("role");
+        let authority = sqlx::query(
+            r#"SELECT caller.role AS caller_role,target.account_id AS target_account_id,
+                      target.role AS target_role
+               FROM members caller JOIN members target ON target.id=$2 AND target.status='active'
+               WHERE caller.account_id=$1 AND caller.status='active'"#,
+        )
+        .bind(&caller.identity.account.id)
+        .bind(member_id)
+        .fetch_optional(&mut **tenant_tx.transaction())
+        .await?
+        .ok_or_else(|| recovery_required())?;
+        let caller_role: String = authority.get("caller_role");
+        let target_account: String = authority.get("target_account_id");
+        let target_role: String = authority.get("target_role");
         tenant_tx.commit().await?;
         let (Some(caller_rank), Some(target_rank)) = (
-            membership_role_rank(&caller.member.role),
+            membership_role_rank(&caller_role),
             membership_role_rank(&target_role),
         ) else {
-            return Err(ControlError::TenantAdminRequired);
+            return Err(recovery_required());
         };
-        if target_account == caller.member.account_id || target_rank >= caller_rank {
-            return Err(ControlError::TenantAdminRequired);
+        if target_account == caller.identity.account.id
+            || !matches!(caller_role.as_str(), "owner" | "admin")
+            || target_role == "owner"
+            || target_rank >= caller_rank
+        {
+            return Err(recovery_required());
+        }
+
+        let mut directory = control.begin_control_transaction(true).await?;
+        let foreign_tenants = sqlx::query_scalar::<_, String>(
+            r#"SELECT tenant_id FROM gonvex_runtime_tenants
+               WHERE project_id=$1 AND tenant_id<>$2 AND deleted_at IS NULL
+                 AND status NOT IN ('deleted','disabled') ORDER BY tenant_id"#,
+        )
+        .bind(&connection.project_id)
+        .bind(&caller.route.tenant_id)
+        .fetch_all(&mut **directory.transaction())
+        .await?;
+        directory.commit().await?;
+        for tenant_id in foreign_tenants {
+            let foreign_route = control
+                .resolve_tenant(&connection.project_id, &tenant_id)
+                .await
+                .map_err(|_| recovery_required())?;
+            let mut foreign_tx = control
+                .begin_tenant_transaction(&foreign_route, true)
+                .await
+                .map_err(|_| recovery_required())?;
+            let related: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM members WHERE account_id=$1)")
+                    .bind(&target_account)
+                    .fetch_one(&mut **foreign_tx.transaction())
+                    .await?;
+            foreign_tx.commit().await?;
+            if related {
+                return Err(recovery_required());
+            }
         }
 
         let subject = control_subject(connection, Authorization::TenantAdmin);
@@ -647,51 +696,74 @@ impl Runtime {
             transaction.commit().await?;
             return Ok(result);
         }
-        let inventory = sqlx::query(
-            r#"SELECT COUNT(*) AS active_memberships,
-                      COALESCE(SUM(CASE WHEN tenant_id=$2 AND member_id=$3 THEN 1 ELSE 0 END),0) AS target_memberships,
-                      EXISTS(SELECT 1 FROM account_identities
-                             WHERE account_id=$1 AND provider<>'password') AS external_identity
-               FROM account_tenant_index WHERE account_id=$1 AND status='active'"#,
+        let eligibility = sqlx::query(
+            r#"SELECT account.email,
+                      EXISTS(SELECT 1 FROM gonvex_account_passwords password
+                             WHERE password.project_id=$2 AND password.account_id=account.id) AS password_exists,
+                      EXISTS(SELECT 1 FROM account_identities identity
+                             WHERE identity.project_id=$2 AND identity.account_id=account.id) AS identity_exists,
+                      EXISTS(SELECT 1 FROM gonvex_member_login_provisioning provisioning
+                             WHERE provisioning.project_id=$2 AND provisioning.account_id=account.id) AS admin_provisioned,
+                      (EXISTS(SELECT 1 FROM gonvex_runtime_projects project
+                              WHERE project.id=$2 AND lower(project.owner_email)=lower(account.email) AND project.owner_email<>'')
+                       OR EXISTS(SELECT 1 FROM gonvex_project_members developer
+                                 WHERE developer.project_id=$2 AND lower(developer.email)=lower(account.email))) AS project_developer,
+                      EXISTS(SELECT 1 FROM gonvex_auth_membership_invitations invitation
+                             WHERE invitation.project_id=$2 AND invitation.tenant_id<>$3
+                               AND lower(invitation.email)=lower(account.email)
+                               AND invitation.accepted_at IS NULL AND invitation.revoked_at IS NULL) AS foreign_invitation
+               FROM accounts account
+               WHERE account.id=$1 AND account.auth_realm_id=$2 AND account.disabled_at IS NULL"#,
         )
         .bind(&target_account)
+        .bind(&connection.project_id)
         .bind(&caller.route.tenant_id)
-        .bind(member_id)
-        .fetch_one(&mut **transaction.transaction())
+        .fetch_optional(&mut **transaction.transaction())
         .await?;
-        if inventory.get::<i64, _>("active_memberships") != 1
-            || inventory.get::<i64, _>("target_memberships") != 1
+        let Some(eligibility) = eligibility else {
+            return Err(recovery_required());
+        };
+        if eligibility.get::<bool, _>("password_exists")
+            || eligibility.get::<bool, _>("identity_exists")
+            || eligibility.get::<bool, _>("admin_provisioned")
+            || eligibility.get::<bool, _>("project_developer")
+            || eligibility.get::<bool, _>("foreign_invitation")
         {
-            return Err(ControlError::InvalidArguments(
-                "target account must have one active tenant membership in the caller's tenant"
-                    .to_owned(),
-            ));
+            return Err(recovery_required());
         }
-        if inventory.get::<bool, _>("external_identity") {
-            return Err(ControlError::InvalidArguments(
-                "target account uses an external identity provider".to_owned(),
-            ));
+        let email: String = eligibility.get("email");
+        if email.is_empty() {
+            return Err(recovery_required());
         }
         sqlx::query(
-            r#"INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash,updated_at)
-               VALUES($1,$2,$3,CAST(unixepoch('subsec')*1000 AS INTEGER)) ON CONFLICT(project_id,account_id) DO UPDATE SET
-                 password_hash=EXCLUDED.password_hash,updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)"#,
+            "INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash) VALUES($1,$2,$3)",
         )
         .bind(&connection.project_id)
         .bind(&target_account)
         .bind(hash_password(new_password))
         .execute(&mut **transaction.transaction())
         .await?;
-        for table in ["gonvex_auth_sessions", "gonvex_auth_refresh_tokens"] {
-            let statement = format!(
-                "UPDATE {table} SET revoked_at=COALESCE(revoked_at,CAST(unixepoch('subsec')*1000 AS INTEGER)) WHERE project_id=$1 AND account_id=$2"
-            );
-            sqlx::query(&statement)
-                .bind(&connection.project_id)
-                .bind(&target_account)
-                .execute(&mut **transaction.transaction())
-                .await?;
-        }
+        sqlx::query(
+            r#"INSERT INTO account_identities
+               (project_id,account_id,provider,issuer,subject,email,verified_email,updated_at)
+               VALUES($1,$2,'password',$1,$3,$3,FALSE,CAST(unixepoch('subsec')*1000 AS INTEGER))"#,
+        )
+        .bind(&connection.project_id)
+        .bind(&target_account)
+        .bind(&email)
+        .execute(&mut **transaction.transaction())
+        .await?;
+        sqlx::query(
+            r#"INSERT INTO gonvex_member_login_provisioning
+               (project_id,tenant_id,email,account_id,created_by) VALUES($1,$2,$3,$4,$5)"#,
+        )
+        .bind(&connection.project_id)
+        .bind(&caller.route.tenant_id)
+        .bind(&email)
+        .bind(&target_account)
+        .bind(&caller.identity.account.id)
+        .execute(&mut **transaction.transaction())
+        .await?;
         let result = serde_json::json!({"updated":true});
         complete_control_idempotency(
             &mut transaction,
@@ -733,7 +805,24 @@ impl Runtime {
             return Err(ControlError::InvalidArguments("role is invalid".to_owned()));
         }
         let caller = tenant(connection)?;
-        if caller.member.role == "admin" && matches!(role, "owner" | "admin") {
+        let caller_route = control
+            .resolve_tenant(&connection.project_id, &caller.route.tenant_id)
+            .await?;
+        let mut caller_tx = control
+            .begin_tenant_transaction(&caller_route, true)
+            .await?;
+        let current_caller_role = sqlx::query_scalar::<_, String>(
+            "SELECT role FROM members WHERE account_id=$1 AND status='active'",
+        )
+        .bind(&caller.identity.account.id)
+        .fetch_optional(&mut **caller_tx.transaction())
+        .await?
+        .ok_or(ControlError::TenantAdminRequired)?;
+        caller_tx.commit().await?;
+        if !matches!(current_caller_role.as_str(), "owner" | "admin") {
+            return Err(ControlError::TenantAdminRequired);
+        }
+        if current_caller_role == "admin" && matches!(role, "owner" | "admin") {
             return Err(ControlError::TenantAdminRequired);
         }
 
@@ -750,30 +839,22 @@ impl Runtime {
             ));
         }
         require_control_writer(&control_tx, "member login provisioning")?;
-        let existing = sqlx::query(
-            r#"SELECT account.id,
-                      EXISTS(SELECT 1 FROM gonvex_member_login_provisioning provisioning
-                             WHERE provisioning.project_id=$1 AND provisioning.tenant_id=$3
-                               AND provisioning.email=$2 AND provisioning.account_id=account.id)
-                             AS resumable
-               FROM accounts account
+        let existing = sqlx::query_scalar::<_, String>(
+            r#"SELECT account.id FROM accounts account
                WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2)
                ORDER BY account.id LIMIT 1"#,
         )
         .bind(&connection.project_id)
         .bind(&email)
-        .bind(&caller.route.tenant_id)
         .fetch_optional(&mut **control_tx.transaction())
         .await?;
-        let account_id = if let Some(row) = existing {
-            if !row.get::<bool, _>("resumable") {
-                return Err(ControlError::InvalidArguments(
-                    "this account already exists; invite it instead of provisioning its login"
-                        .to_owned(),
-                ));
-            }
-            row.get::<String, _>("id")
-        } else {
+        if existing.is_some() {
+            return Err(ControlError::InvalidArguments(
+                "this account already exists; invite it instead of provisioning its login"
+                    .to_owned(),
+            ));
+        }
+        let account_id = {
             let account_id = random_id("acct");
             sqlx::query(
                 "INSERT INTO accounts(id,auth_realm_id,email,name,updated_at) VALUES($1,$2,$3,$4,CAST(unixepoch('subsec')*1000 AS INTEGER))",
@@ -787,7 +868,7 @@ impl Runtime {
             sqlx::query(
                 r#"INSERT INTO account_identities
                    (project_id,account_id,provider,issuer,subject,email,verified_email,updated_at)
-                   VALUES($1,$2,'password',$1,$3,$3,TRUE,CAST(unixepoch('subsec')*1000 AS INTEGER))"#,
+                   VALUES($1,$2,'password',$1,$3,$3,FALSE,CAST(unixepoch('subsec')*1000 AS INTEGER))"#,
             )
             .bind(&connection.project_id)
             .bind(&account_id)
@@ -818,9 +899,7 @@ impl Runtime {
         };
         control_tx.commit().await?;
 
-        let route = control
-            .resolve_tenant(&connection.project_id, &caller.route.tenant_id)
-            .await?;
+        let route = caller_route;
         let mut tenant_tx = control.begin_tenant_transaction(&route, false).await?;
         tenant_tx
             .set_command_id(&format!("member-provision:{account_id}"))
@@ -3779,10 +3858,38 @@ pub(crate) async fn resolve_external_account(
     }
     let mut resolution = "new";
     let account_id = if identity.email_verified && !identity.email.is_empty() {
+        let explicit_link_required: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(
+                 SELECT 1 FROM accounts account
+                 WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2)
+                   AND (EXISTS(SELECT 1 FROM gonvex_member_login_provisioning provisioning
+                               WHERE provisioning.project_id=$1 AND provisioning.account_id=account.id)
+                        OR EXISTS(SELECT 1 FROM account_identities existing_identity
+                                  WHERE existing_identity.project_id=$1
+                                    AND existing_identity.account_id=account.id
+                                    AND existing_identity.verified_email=FALSE))
+               )"#,
+        )
+        .bind(project)
+        .bind(&identity.email)
+        .fetch_one(&mut **transaction.transaction())
+        .await?;
+        if explicit_link_required {
+            return Err(ControlError::InvalidArguments(
+                "this email belongs to an unverified account; explicit identity linking is required"
+                    .to_owned(),
+            ));
+        }
         let matches = sqlx::query_scalar::<_, String>(
-            r#"SELECT DISTINCT account_id FROM account_identities
-               WHERE project_id=$1 AND verified_email=TRUE AND lower(email)=lower($2)
-               ORDER BY account_id LIMIT 2"#,
+            r#"SELECT DISTINCT identity.account_id FROM account_identities identity
+               WHERE identity.project_id=$1 AND identity.verified_email=TRUE
+                 AND lower(identity.email)=lower($2)
+                 AND NOT EXISTS(
+                   SELECT 1 FROM gonvex_member_login_provisioning provisioning
+                   WHERE provisioning.project_id=$1
+                     AND provisioning.account_id=identity.account_id
+                 )
+               ORDER BY identity.account_id LIMIT 2"#,
         )
         .bind(project)
         .bind(&identity.email)
@@ -5083,5 +5190,47 @@ mod tests {
         );
         assert_eq!(reported_auth_provider("firebase", ""), "firebase");
         assert_eq!(reported_auth_provider("password", ""), "password");
+    }
+
+    #[tokio::test]
+    async fn whsec_2026_101_admin_provisioned_account_requires_explicit_external_identity_link() {
+        let data = tempfile::tempdir().unwrap();
+        let database_url = gonvex_store::database_url(&data.path().join("control.db"));
+        let pools = gonvex_store::PoolRegistry::new(gonvex_store::PoolLimits::default());
+        let control =
+            gonvex_store::ControlPlane::connect(&database_url, pools.clone(), BTreeMap::new())
+                .await
+                .unwrap();
+        let fixture = pools.pool(&database_url).await.unwrap();
+        for statement in [
+            "INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','hybrid')",
+            "INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('provisioned','project','victim@example.test','Provisioned')",
+            "INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('provisioned','project','password','gonvex-native','victim@example.test','victim@example.test',TRUE)",
+            "INSERT INTO gonvex_member_login_provisioning(project_id,tenant_id,email,account_id,created_by) VALUES('project','tenant-a','victim@example.test','provisioned','admin')",
+            "INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES('project','external-oidc',TRUE,'personal')",
+        ] {
+            sqlx::query(statement).execute(&fixture).await.unwrap();
+        }
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let error = resolve_external_account(
+            &mut transaction,
+            "project",
+            &VerifiedExternalIdentity {
+                provider: "external-oidc".into(),
+                issuer: "https://idp.example.test".into(),
+                subject: "victim-subject".into(),
+                email: "victim@example.test".into(),
+                email_verified: true,
+                name: "Victim".into(),
+                picture: String::new(),
+                sign_in_provider: "external-oidc".into(),
+                auth_time: Utc::now().timestamp(),
+            },
+        )
+        .await
+        .unwrap_err();
+        transaction.commit().await.unwrap();
+        assert!(error.to_string().contains("explicit identity linking"));
+        pools.close().await;
     }
 }
