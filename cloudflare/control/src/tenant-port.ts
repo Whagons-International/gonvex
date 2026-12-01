@@ -53,6 +53,12 @@ export interface MembershipWriteResult {
   updated: boolean;
 }
 
+export interface PasswordResetAuthority {
+  callerRole: string;
+  targetAccountId: string;
+  targetRole: string;
+}
+
 /** control.invitations.accept, the tenant transaction (control.rs:1684-1901). */
 export interface InvitationAcceptance {
   commandId: string; // `invitation:<id>`
@@ -100,8 +106,10 @@ export interface TenantPort {
   memberById(memberId: string): Promise<Member | null>;
   /** control.auth.memberProviders: `SELECT id,account_id FROM members WHERE id IN (...)`. */
   memberAccounts(memberIds: string[]): Promise<Array<{ id: string; accountId: string }>>;
-  /** control.accounts.resetMemberPassword: the active Member's account and role. */
-  activeMember(memberId: string): Promise<{ accountId: string; role: string } | null>;
+  /** control.accounts.resetMemberPassword: both current roles from one authoritative snapshot. */
+  passwordResetAuthority(callerAccountId: string, memberId: string): Promise<PasswordResetAuthority | null>;
+  /** Any current or restorable historical relationship for an Account. */
+  memberByAccount(accountId: string): Promise<Member | null>;
   /** control.support.listTenants: `SELECT COUNT(*) FROM members WHERE status='active'`. */
   activeMemberCount(): Promise<number>;
   /** One membership write, one tenant transaction. */

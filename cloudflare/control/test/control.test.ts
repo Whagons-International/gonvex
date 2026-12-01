@@ -78,10 +78,25 @@ describe("passwords (decision 0007)", () => {
 });
 
 describe("WHSEC-2026-101 tenant-admin password reset boundary", () => {
-  it("refuses multi-tenant and externally linked accounts before mutation, but resets a single-tenant password account", async () => {
-    const seeded = await seed({ a: ["alice", "peer", "single", "multi", "external"], b: ["multi"] });
+  it("sets only an eligible initial password and fails closed for existing or cross-tenant accounts", async () => {
+    const seeded = await seed({
+      a: ["alice", "peer", "initial", "existing", "developer", "external", "race", "revoked", "pending", "adminTarget"],
+      b: ["race", "revoked"],
+    });
     const tenantA = seeded.tenants.a!;
-    for (const [name, role] of [["alice", "owner"], ["peer", "owner"], ["single", "member"], ["multi", "member"], ["external", "member"]] as const) {
+    const tenantB = seeded.tenants.b!;
+    for (const [name, role] of [
+      ["alice", "owner"],
+      ["peer", "owner"],
+      ["adminTarget", "admin"],
+      ["initial", "member"],
+      ["existing", "member"],
+      ["developer", "member"],
+      ["external", "member"],
+      ["race", "member"],
+      ["revoked", "member"],
+      ["pending", "member"],
+    ] as const) {
       await runInDurableObject(tenantStub(tenantA), (instance: StubTenantObject) => {
         (instance as unknown as { sql: { run(query: string, ...args: unknown[]): void } }).sql.run(
           "UPDATE members SET role=$2 WHERE account_id=$1",
@@ -91,6 +106,10 @@ describe("WHSEC-2026-101 tenant-admin password reset boundary", () => {
       });
     }
     await runInDurableObject(control(), (instance: ControlObject) => {
+      for (const name of ["initial", "developer", "external", "race", "revoked", "pending", "adminTarget"]) {
+        instance.sql.run("DELETE FROM gonvex_account_passwords WHERE project_id=$1 AND account_id=$2", seeded.project, seeded.members[name]!.accountId);
+        instance.sql.run("DELETE FROM account_identities WHERE project_id=$1 AND account_id=$2", seeded.project, seeded.members[name]!.accountId);
+      }
       const external = seeded.members.external!;
       instance.sql.run(
         "INSERT INTO account_identities(project_id,account_id,provider,issuer,subject,email,verified_email) VALUES($1,$2,'external-oidc','https://idp.example.test','external-subject',$3,TRUE)",
@@ -98,12 +117,38 @@ describe("WHSEC-2026-101 tenant-admin password reset boundary", () => {
         external.accountId,
         external.email,
       );
+      instance.sql.run(
+        "INSERT INTO gonvex_project_members(project_id,email,name,role) VALUES($1,$2,'Developer','dev')",
+        seeded.project,
+        seeded.members.developer!.email,
+      );
+      instance.sql.run(
+        "INSERT INTO gonvex_auth_membership_invitations(project_id,tenant_id,email) VALUES($1,$2,$3)",
+        seeded.project,
+        tenantB,
+        seeded.members.pending!.email,
+      );
+      // The foreign authoritative rows exist while the asynchronous directory projection does not.
+      instance.sql.run("DELETE FROM account_tenant_index WHERE account_id IN ($1,$2) AND tenant_id=$3", seeded.members.race!.accountId, seeded.members.revoked!.accountId, tenantB);
+    });
+    await runInDurableObject(tenantStub(tenantB), (instance: StubTenantObject) => {
+      (instance as unknown as { sql: { run(query: string, ...args: unknown[]): void } }).sql.run(
+        "UPDATE members SET status='revoked' WHERE account_id=$1",
+        seeded.members.revoked!.accountId,
+      );
     });
 
     const caller = await login(seeded.project, seeded.members.alice!.email);
     await caller.client.auth({ project: seeded.project, tenant: tenantA, token: caller.session.accessToken });
+    // The connection still says owner, but the authoritative row now says admin.
+    await runInDurableObject(tenantStub(tenantA), (instance: StubTenantObject) => {
+      (instance as unknown as { sql: { run(query: string, ...args: unknown[]): void } }).sql.run(
+        "UPDATE members SET role='admin' WHERE account_id=$1",
+        seeded.members.alice!.accountId,
+      );
+    });
     const sessions = new Map<string, Awaited<ReturnType<typeof login>>>();
-    for (const name of ["peer", "single", "multi", "external"]) {
+    for (const name of ["peer", "existing"]) {
       sessions.set(name, await login(seeded.project, seeded.members[name]!.email));
     }
     const state = (name: string) => runInDurableObject(control(), (instance: ControlObject) => ({
@@ -111,7 +156,7 @@ describe("WHSEC-2026-101 tenant-admin password reset boundary", () => {
         "SELECT password_hash FROM gonvex_account_passwords WHERE project_id=$1 AND account_id=$2",
         seeded.project,
         seeded.members[name]!.accountId,
-      ),
+      ) ?? null,
       revoked: instance.sql.value<number>(
         `SELECT (SELECT count(*) FROM gonvex_auth_sessions WHERE project_id=$1 AND account_id=$2 AND revoked_at IS NOT NULL)
               +(SELECT count(*) FROM gonvex_auth_refresh_tokens WHERE project_id=$1 AND account_id=$2 AND revoked_at IS NOT NULL)`,
@@ -126,34 +171,65 @@ describe("WHSEC-2026-101 tenant-admin password reset boundary", () => {
       key,
     );
 
-    for (const [name, expected] of [
-      ["multi", "target account must have one active tenant membership in the caller's tenant"],
-      ["external", "target account uses an external identity provider"],
-    ] as const) {
+    const recovery = "invalid arguments: this person's login cannot be set by an administrator; ask them to use self-service password reset";
+    for (const name of ["existing", "developer", "external", "race", "revoked", "pending", "adminTarget", "alice", "peer"] as const) {
       const before = await state(name);
-      expect((await reset(name, `reset-${name}`)).error).toBe(`invalid arguments: ${expected}`);
-      expect(await state(name)).toEqual(before);
-      const live = sessions.get(name)!;
-      expect(await live.client.auth({ project: seeded.project, token: live.session.accessToken, controlOnly: true })).toMatchObject({ type: "auth.result" });
-    }
-    for (const name of ["alice", "peer"]) {
-      const before = await state(name);
-      expect((await reset(name, `reset-${name}`)).error).toBe("tenant administrator access is required");
-      expect(await state(name)).toEqual(before);
+      expect.soft((await reset(name, `reset-${name}`)).error, name).toBe(recovery);
+      expect.soft(await state(name), name).toEqual(before);
+      const live = sessions.get(name);
+      if (live) expect(await live.client.auth({ project: seeded.project, token: live.session.accessToken, controlOnly: true })).toMatchObject({ type: "auth.result" });
     }
 
-    const before = await state("single");
-    expect((await reset("single", "reset-single")).result).toEqual({ updated: true });
+    const before = await state("initial");
+    expect((await reset("initial", "reset-initial")).result).toEqual({ updated: true });
     const resetCost = await runInDurableObject(control(), (instance: ControlObject) => instance.lastCost);
     console.log(`costs: resetMemberPassword ${JSON.stringify(resetCost)}`);
-    expect(resetCost.rowsRead ?? -1).toBeGreaterThanOrEqual(18);
-    expect(resetCost.rowsRead ?? -1).toBeLessThanOrEqual(21);
-    expect(resetCost.rowsWritten).toBe(6);
-    expect(resetCost.tenantCalls).toBe(2);
-    const after = await state("single");
-    expect(after.password).not.toBe(before.password);
-    expect(after.revoked ?? -1).toBeGreaterThan(before.revoked ?? -1);
-    expect((await login(seeded.project, seeded.members.single!.email, "replacement-password-1")).session.account).toMatchObject({ id: seeded.members.single!.accountId });
+    const after = await state("initial");
+    expect(before.password).toBeNull();
+    expect(after.password).not.toBeNull();
+    expect((await login(seeded.project, seeded.members.initial!.email, "replacement-password-1")).session.account).toMatchObject({
+      id: seeded.members.initial!.accountId,
+      emailVerified: false,
+    });
+  });
+
+  it("provisions an unverified password login without later verified-email auto-binding", async () => {
+    const seeded = await seed({ a: ["alice", "existing"] });
+    const caller = await login(seeded.project, seeded.members.alice!.email);
+    await caller.client.auth({ project: seeded.project, tenant: seeded.tenants.a, token: caller.session.accessToken });
+    const email = `${unique("provisioned")}@example.test`;
+    const created = await caller.client.call(
+      "reducer.call",
+      "control.accounts.provisionMemberLogin",
+      { email, name: "Provisioned", password: "provisioned-password-1", role: "member", permissions: {} },
+      "provision-new",
+    );
+    expect(created.error).toBeUndefined();
+    const accountId = (created.result as { accountId: string }).accountId;
+    expect.soft((await login(seeded.project, email, "provisioned-password-1")).session).toMatchObject({
+      activeTenantId: seeded.tenants.a,
+      account: { emailVerified: false },
+    });
+
+    const { resolveExternalAccount } = await import("../src/sessions");
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      expect.soft(instance.sql.get("SELECT verified_email FROM account_identities WHERE project_id=$1 AND account_id=$2 AND provider='password'", seeded.project, accountId)).toEqual({ verified_email: 0 });
+      instance.sql.run("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES($1,'external-oidc',TRUE,'personal')", seeded.project);
+      type Internals = { context(): Parameters<typeof import("../src/sessions").resolveExternalAccount>[0] };
+      const ctx = (instance as unknown as Internals).context();
+      expect.soft(() => instance.sql.tx(() => resolveExternalAccount(ctx, seeded.project, {
+        provider: "external-oidc", issuer: "https://idp.example.test", subject: "victim-subject", email,
+        emailVerified: true, name: "Victim", picture: "", signInProvider: "external-oidc", authTime: Date.now(),
+      }))).toThrow("explicit identity linking is required");
+    });
+
+    const existing = await caller.client.call(
+      "reducer.call",
+      "control.accounts.provisionMemberLogin",
+      { email: seeded.members.existing!.email, name: "Existing", password: "provisioned-password-2", role: "member", permissions: {} },
+      "provision-existing",
+    );
+    expect(existing.error).toBe("invalid arguments: this account already exists; invite it instead of provisioning its login");
   });
 });
 

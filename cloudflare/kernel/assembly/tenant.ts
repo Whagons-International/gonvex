@@ -572,7 +572,8 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   activeMemberAccounts(ids: string[]) { return this.memberships.activeMemberAccounts(ids); }
   memberById(id: string) { return this.memberships.memberById(id); }
   memberAccounts(ids: string[]) { return this.memberships.memberAccounts(ids); }
-  activeMember(id: string) { return this.memberships.activeMember(id); }
+  passwordResetAuthority(callerAccountId: string, id: string) { return this.memberships.passwordResetAuthority(callerAccountId, id); }
+  memberByAccount(accountId: string) { return this.memberships.memberByAccount(accountId); }
   activeMemberCount() { return this.memberships.activeMemberCount(); }
   writeMembership(write: Parameters<TenantMemberships["writeMembership"]>[0]) { return this.memberships.writeMembership(write); }
 
