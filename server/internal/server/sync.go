@@ -409,7 +409,7 @@ func (c *wsConn) openSyncWithClockForAuth(
 	}
 
 	phase = "snapshot"
-	release, admitted := c.server.acquireQueryAdmission(ctx, admissionBootstrap, c.project, c.tenant)
+	release, admitted := c.server.acquireQueryAdmission(ctx, admissionBootstrap, authSnapshot.project, authSnapshot.tenant)
 	if !admitted {
 		protocolErr = ctx.Err()
 		c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: protocolErr.Error()})
