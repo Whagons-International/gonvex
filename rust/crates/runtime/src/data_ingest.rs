@@ -186,6 +186,36 @@ fn sql_literal(value: &str) -> String {
 mod tests {
     use super::*;
 
+    fn malformed_cfb_with_short_directory() -> Vec<u8> {
+        const FREE_SECTOR: u32 = 0xffff_ffff;
+        const END_OF_CHAIN: u32 = 0xffff_fffe;
+        const FAT_SECTOR: u32 = 0xffff_fffd;
+
+        let mut bytes = vec![0; 512 + 512 + 64];
+        bytes[..8].copy_from_slice(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+        bytes[24..26].copy_from_slice(&0x003e_u16.to_le_bytes());
+        bytes[26..28].copy_from_slice(&3_u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&0xfffe_u16.to_le_bytes());
+        bytes[30..32].copy_from_slice(&9_u16.to_le_bytes());
+        bytes[32..34].copy_from_slice(&6_u16.to_le_bytes());
+        bytes[44..48].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[56..60].copy_from_slice(&4096_u32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        bytes[68..72].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        for entry in bytes[76..512].chunks_exact_mut(4) {
+            entry.copy_from_slice(&FREE_SECTOR.to_le_bytes());
+        }
+        bytes[76..80].copy_from_slice(&0_u32.to_le_bytes());
+
+        for entry in bytes[512..1024].chunks_exact_mut(4) {
+            entry.copy_from_slice(&FREE_SECTOR.to_le_bytes());
+        }
+        bytes[512..516].copy_from_slice(&FAT_SECTOR.to_le_bytes());
+        bytes[516..520].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        bytes
+    }
+
     #[test]
     fn csv_is_ingested_into_a_bounded_duckdb_artifact() {
         let root = std::env::temp_dir().join(format!("gonvex-ingest-{}", uuid::Uuid::new_v4()));
@@ -196,6 +226,37 @@ mod tests {
         assert_eq!(tables[0].row_count, 2);
         assert_eq!(tables[0].columns, vec!["name", "count"]);
         assert!(target.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_cfb_is_rejected_and_a_followup_import_still_works() {
+        let root = std::env::temp_dir().join(format!("gonvex-ingest-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        let malformed_target = root.join("malformed.duckdb");
+        let malformed = std::panic::catch_unwind(|| {
+            ingest(
+                &malformed_cfb_with_short_directory(),
+                "malformed.xls",
+                &malformed_target,
+            )
+        })
+        .expect("malformed CFB should return an error instead of panicking");
+        assert!(malformed.is_err());
+
+        let valid_target = root.join("valid.duckdb");
+        let tables = ingest(
+            include_bytes!("../../../../cloudflare/sandbox/test/fixtures/workbook.xls"),
+            "valid.xls",
+            &valid_target,
+        )
+        .unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].table_name, "sales_2024_1");
+        assert_eq!(tables[0].row_count, 4);
+        assert!(valid_target.exists());
+
         fs::remove_dir_all(root).unwrap();
     }
 }
