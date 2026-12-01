@@ -19,7 +19,7 @@ import {
   revokeFamily,
   sessionResult,
   sessionResultFromDirectory,
-  MICROSOFT_EXPLICIT_LINK_MESSAGE,
+  EXPLICIT_LINK_MESSAGE,
 } from "./sessions";
 import { NOW_MS, blob, str } from "./sql";
 import { constantTimeEqual, nativeSecureToken, sha256, sha256Hex } from "./util";
@@ -383,7 +383,7 @@ async function finishCallback(ctx: Ctx, provider: string, values: Record<string,
   try {
     account = ctx.sql.tx(() => resolveExternalAccount(ctx, project, identity));
   } catch (cause) {
-    if (cause instanceof Error && cause.message.endsWith(MICROSOFT_EXPLICIT_LINK_MESSAGE)) {
+    if (cause instanceof Error && cause.message.endsWith(EXPLICIT_LINK_MESSAGE)) {
       return redirectError(redirectUri, appState, "account_link_required");
     }
     return redirectError(redirectUri, appState, "account_creation_failed");

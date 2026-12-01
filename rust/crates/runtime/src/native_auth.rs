@@ -28,7 +28,7 @@ use url::Url;
 use crate::control::{
     decrypt_control_secret, issue_session, load_auth_account, refresh_session,
     resolve_external_account, session_result, session_result_from_directory, AuthAccount,
-    ControlError, RefreshSessionResult, SessionGrant, MICROSOFT_EXPLICIT_LINK_MESSAGE,
+    ControlError, RefreshSessionResult, SessionGrant, EXPLICIT_LINK_MESSAGE,
 };
 use crate::external_auth::{verify_external_token, ExternalAuthConfiguration};
 use crate::Runtime;
@@ -389,9 +389,7 @@ async fn finish_callback(
     };
     let account = match resolve_external_account(&mut transaction, &project, &identity).await {
         Ok(account) => account,
-        Err(ControlError::InvalidArguments(message))
-            if message == MICROSOFT_EXPLICIT_LINK_MESSAGE =>
-        {
+        Err(ControlError::InvalidArguments(message)) if message == EXPLICIT_LINK_MESSAGE => {
             return redirect_error(&redirect_uri, &app_state, "account_link_required")
         }
         Err(_) => return redirect_error(&redirect_uri, &app_state, "account_creation_failed"),

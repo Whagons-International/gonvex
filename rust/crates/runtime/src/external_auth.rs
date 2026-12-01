@@ -190,6 +190,18 @@ async fn identity_from_claims(
                 .is_some_and(|value| value.eq_ignore_ascii_case("true"))
         })
     });
+    if configuration.provider == "google" {
+        let domain = email.rsplit_once('@').map_or("", |(_, domain)| domain);
+        let hosted_domain = claims
+            .get("hd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        email_verified = claims.get("email_verified").and_then(Value::as_bool) == Some(true)
+            && (domain == "gmail.com"
+                || domain == "googlemail.com"
+                || (!hosted_domain.is_empty() && hosted_domain.eq_ignore_ascii_case(domain)));
+    }
     if configuration.provider == "microsoft" {
         let identifier = |name: &str| {
             claims
@@ -625,6 +637,58 @@ mod tests {
             .await
             .unwrap();
         assert!(verified.email_verified);
+    }
+
+    #[tokio::test]
+    async fn google_email_linking_requires_gmail_or_matching_hosted_domain() {
+        let configuration = ExternalAuthConfiguration {
+            provider: "google".into(),
+            issuer: "https://accounts.google.com".into(),
+            audience: "app".into(),
+            jwks_url: "https://unused.example.test/keys".into(),
+            firebase_tenant_id: String::new(),
+            signup_mode: "personal".into(),
+            firebase_project_id: String::new(),
+            firebase_admin_credentials: None,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": configuration.issuer,
+            "aud": "app",
+            "sub": "google-subject",
+            "iat": now,
+            "exp": now + 600,
+            "email": "Victim@Example.TEST",
+            "email_verified": true
+        });
+
+        let third_party = identity_from_claims(&configuration, claims.clone())
+            .await
+            .unwrap();
+        assert_eq!(third_party.email, "victim@example.test");
+        assert!(!third_party.email_verified);
+
+        let mut workspace_claims = claims.clone();
+        workspace_claims["hd"] = "EXAMPLE.test".into();
+        let workspace = identity_from_claims(&configuration, workspace_claims)
+            .await
+            .unwrap();
+        assert!(workspace.email_verified);
+
+        let mut gmail_claims = claims.clone();
+        gmail_claims["email"] = "victim@gmail.com".into();
+        let gmail = identity_from_claims(&configuration, gmail_claims)
+            .await
+            .unwrap();
+        assert!(gmail.email_verified);
+
+        let mut string_flag_claims = claims;
+        string_flag_claims["email"] = "victim@gmail.com".into();
+        string_flag_claims["email_verified"] = "true".into();
+        let string_flag = identity_from_claims(&configuration, string_flag_claims)
+            .await
+            .unwrap();
+        assert!(!string_flag.email_verified);
     }
 
     #[cfg(all(feature = "test-firebase-auth-emulator", debug_assertions))]

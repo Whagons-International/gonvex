@@ -6,7 +6,7 @@ import type { Ctx } from "./context";
 import { FANOUT, mapLimit } from "./context";
 import { admitMember } from "./directory";
 import type { Member } from "./types";
-import { invalid } from "./errors";
+import { invalid, isKind } from "./errors";
 import { NOW_MS, json, num, optNum, str, type Row } from "./sql";
 import { randomId, secureToken, sha256Hex } from "./util";
 
@@ -45,7 +45,7 @@ export interface VerifiedExternalIdentity {
   authTime: number;
 }
 
-export const MICROSOFT_EXPLICIT_LINK_MESSAGE = "Microsoft email belongs to an existing account; explicit account linking is required";
+export const EXPLICIT_LINK_MESSAGE = "Sign in with your existing method, then link this provider";
 
 /** `issue_session` (control.rs:3860). Must run inside a writer transaction. */
 export function issueSession(ctx: Ctx, projectId: string, accountId: string, familyId: string, refreshExpiresAt: number): SessionGrant {
@@ -460,13 +460,25 @@ export function resolveExternalAccount(ctx: Ctx, projectId: string, identity: Ve
     );
     return loadAuthAccount(ctx, projectId, existing);
   }
-  if (identity.provider === "microsoft" && identity.email && !identity.emailVerified) {
+  const nonAuthoritativeProviderEmail =
+    (identity.provider === "microsoft" || identity.provider === "google")
+    && !!identity.email
+    && !identity.emailVerified;
+  let signupChecked = false;
+  if (nonAuthoritativeProviderEmail) {
+    try {
+      requireExternalSignup(ctx, projectId, identity);
+      signupChecked = true;
+    } catch (cause) {
+      if (isKind(cause, "invalid")) throw invalid(EXPLICIT_LINK_MESSAGE);
+      throw cause;
+    }
     const emailOwner = ctx.sql.value<string>(
       "SELECT id FROM accounts WHERE auth_realm_id=$1 AND lower(email)=lower($2) LIMIT 1",
       projectId,
       identity.email,
     );
-    if (emailOwner !== undefined) throw invalid(MICROSOFT_EXPLICIT_LINK_MESSAGE);
+    if (emailOwner !== undefined) throw invalid(EXPLICIT_LINK_MESSAGE);
   }
   let resolution = "new";
   let accountId: string;
@@ -488,7 +500,7 @@ export function resolveExternalAccount(ctx: Ctx, projectId: string, identity: Ve
       accountId = insertAccount(ctx, projectId, identity);
     }
   } else {
-    requireExternalSignup(ctx, projectId, identity);
+    if (!signupChecked) requireExternalSignup(ctx, projectId, identity);
     accountId = insertAccount(ctx, projectId, identity);
   }
   if (!identity.email && resolution === "new") throw invalid("external identity email is required for first login");

@@ -33,8 +33,8 @@ use crate::host_calls::{DatabaseCapability, DatabaseHostCalls};
 use crate::Runtime;
 
 const CONTROL_SECRET_AAD: &[u8] = b"gonvex-auth-provider";
-pub(crate) const MICROSOFT_EXPLICIT_LINK_MESSAGE: &str =
-    "Microsoft email belongs to an existing account; explicit account linking is required";
+pub(crate) const EXPLICIT_LINK_MESSAGE: &str =
+    "Sign in with your existing method, then link this provider";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlKind {
@@ -3744,10 +3744,21 @@ pub(crate) async fn resolve_external_account(
         .await?;
         return load_auth_account(transaction, project, &account_id).await;
     }
-    if identity.provider == "microsoft"
-        && !identity.email_verified
-        && !identity.email.is_empty()
-        && sqlx::query_scalar::<_, String>(
+    let non_authoritative_provider_email =
+        matches!(identity.provider.as_str(), "microsoft" | "google")
+            && !identity.email_verified
+            && !identity.email.is_empty();
+    let signup_checked = if non_authoritative_provider_email {
+        match require_external_signup(transaction, project, identity).await {
+            Ok(()) => {}
+            Err(ControlError::InvalidArguments(_)) => {
+                return Err(ControlError::InvalidArguments(
+                    EXPLICIT_LINK_MESSAGE.to_owned(),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        if sqlx::query_scalar::<_, String>(
             "SELECT id FROM accounts WHERE auth_realm_id=$1 AND lower(email)=lower($2) LIMIT 1",
         )
         .bind(project)
@@ -3755,11 +3766,15 @@ pub(crate) async fn resolve_external_account(
         .fetch_optional(&mut **transaction.transaction())
         .await?
         .is_some()
-    {
-        return Err(ControlError::InvalidArguments(
-            MICROSOFT_EXPLICIT_LINK_MESSAGE.to_owned(),
-        ));
-    }
+        {
+            return Err(ControlError::InvalidArguments(
+                EXPLICIT_LINK_MESSAGE.to_owned(),
+            ));
+        }
+        true
+    } else {
+        false
+    };
     let mut resolution = "new";
     let account_id = if identity.email_verified && !identity.email.is_empty() {
         let matches = sqlx::query_scalar::<_, String>(
@@ -3800,7 +3815,9 @@ pub(crate) async fn resolve_external_account(
             account_id
         }
     } else {
-        require_external_signup(transaction, project, identity).await?;
+        if !signup_checked {
+            require_external_signup(transaction, project, identity).await?;
+        }
         let account_id = random_id("acct");
         sqlx::query(
             "INSERT INTO accounts(id,auth_realm_id,email,name,avatar_url,updated_at) VALUES($1,$2,$3,$4,$5,CAST(unixepoch('subsec')*1000 AS INTEGER))",
@@ -4978,7 +4995,7 @@ mod tests {
         match error {
             ControlError::InvalidArguments(message) => assert_eq!(
                 message,
-                "Microsoft email belongs to an existing account; explicit account linking is required"
+                "Sign in with your existing method, then link this provider"
             ),
             other => panic!("unexpected error: {other}"),
         }
@@ -5003,6 +5020,95 @@ mod tests {
         transaction.commit().await.unwrap();
         assert_eq!(first.id, second.id);
         pools.close().await;
+    }
+
+    #[tokio::test]
+    async fn google_non_authoritative_existing_email_requires_explicit_link() {
+        let (data, control, pools) = microsoft_resolution_fixture().await;
+        let pool = pools.pool(control.database_url()).await.unwrap();
+        sqlx::query(
+            "UPDATE gonvex_auth_providers SET provider='google' WHERE project_id='project'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('victim','project','victim@example.test','Victim')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account_identities(project_id,account_id,provider,issuer,subject,email,verified_email) VALUES('project','victim','password','project','victim@example.test','victim@example.test',TRUE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut identity = microsoft_identity("victim@example.test", false, "new-google-subject");
+        identity.provider = "google".into();
+        identity.issuer = "https://accounts.google.com".into();
+        identity.sign_in_provider = "google".into();
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let error = resolve_external_account(&mut transaction, "project", &identity)
+            .await
+            .unwrap_err();
+        match error {
+            ControlError::InvalidArguments(message) => assert_eq!(
+                message,
+                "Sign in with your existing method, then link this provider"
+            ),
+            other => panic!("unexpected error: {other}"),
+        }
+        drop(transaction);
+
+        identity.email_verified = true;
+        identity.subject = "authoritative-google-subject".into();
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let linked = resolve_external_account(&mut transaction, "project", &identity)
+            .await
+            .unwrap();
+        assert_eq!(linked.id, "victim");
+        transaction.commit().await.unwrap();
+        pools.close().await;
+        drop(data);
+    }
+
+    #[tokio::test]
+    async fn non_authoritative_invite_only_errors_do_not_reveal_account_occupancy() {
+        for provider in ["microsoft", "google"] {
+            let (_data, control, pools) = microsoft_resolution_fixture().await;
+            let pool = pools.pool(control.database_url()).await.unwrap();
+            sqlx::query("UPDATE gonvex_auth_providers SET provider=$1,signup_mode='inviteOnly' WHERE project_id='project'")
+                .bind(provider)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('victim','project','victim@example.test','Victim')")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            for (email, subject) in [
+                ("victim@example.test", "occupied-subject"),
+                ("unused@example.test", "unused-subject"),
+            ] {
+                let mut identity = microsoft_identity(email, false, subject);
+                identity.provider = provider.into();
+                identity.sign_in_provider = provider.into();
+                if provider == "google" {
+                    identity.issuer = "https://accounts.google.com".into();
+                }
+                let mut transaction = control.begin_control_transaction(false).await.unwrap();
+                let error = resolve_external_account(&mut transaction, "project", &identity)
+                    .await
+                    .unwrap_err();
+                match error {
+                    ControlError::InvalidArguments(message) => assert_eq!(
+                        message,
+                        "Sign in with your existing method, then link this provider"
+                    ),
+                    other => panic!("unexpected error: {other}"),
+                }
+            }
+            pools.close().await;
+        }
     }
 
     #[test]

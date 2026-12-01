@@ -227,6 +227,16 @@ async function identityFromClaims(
   let legacySubject: string | undefined;
   const verified = claims.email_verified;
   let emailVerified = verified === true || (typeof verified === "string" && verified.toLowerCase() === "true");
+  if (configuration.provider === "google") {
+    const separator = email.lastIndexOf("@");
+    const domain = separator >= 0 ? email.slice(separator + 1) : "";
+    const hostedDomain = typeof claims.hd === "string" ? claims.hd.trim().toLowerCase() : "";
+    emailVerified = claims.email_verified === true && (
+      domain === "gmail.com"
+      || domain === "googlemail.com"
+      || (!!hostedDomain && hostedDomain === domain)
+    );
+  }
   if (configuration.provider === "microsoft") {
     const identifier = (name: "tid" | "oid"): string => {
       const value = typeof claims[name] === "string" ? claims[name].trim().toLowerCase() : "";
