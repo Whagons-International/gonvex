@@ -2166,7 +2166,7 @@ func (group *sharedSubscription) broadcastTo(listeners []querySubscription, mess
 		sentAt := time.Now().UTC()
 		trace := makeTrace(delivery.message, sentAt)
 		delivery.message.Trace = trace
-		delivery.listener.conn.write(delivery.message)
+		delivery.listener.conn.writeQueryDelivery(delivery.listener, delivery.message)
 		queueDeliveryAccounting(delivery, sentAt, trace)
 	}
 	type fanoutBatch struct {

@@ -2,10 +2,157 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/gonvex/gonvex/pkg/gonvex"
 	"github.com/gonvex/gonvex/server/internal/config"
 )
+
+func TestPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T) {
+	connection, peer := newSyncReadyTestConnection(t, false)
+	connection.server = New(config.Config{})
+	connection.handle(context.Background(), clientMessage{
+		Type: "auth", ID: "initial-auth", Project: "project-a", Tenant: "tenant-a",
+		Token: devJWT(`{"sub":"user-a","email":"a@example.test"}`),
+	})
+	readSyncTestFrames(t, peer, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	listener := querySubscription{
+		conn: connection, id: "private-query", project: "project-a", tenant: "tenant-a",
+		path: "queries.private", caller: connection.caller(), ctx: ctx, cancel: cancel,
+		token: newSubscriptionToken(), authEpoch: connection.currentAuthEpoch(),
+	}
+	connection.mu.Lock()
+	connection.subs[listener.id] = listener
+	connection.mu.Unlock()
+	group := &sharedSubscription{manager: connection.server.subscriptions, path: listener.path}
+
+	prepared := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	connection.beforeAuthWrite = func() {
+		once.Do(func() {
+			close(prepared)
+			<-release
+		})
+	}
+	delivered := make(chan struct{})
+	go func() {
+		defer close(delivered)
+		group.broadcastTo([]querySubscription{listener}, serverMessage{
+			Type: "query.result", Path: listener.path, Result: json.RawMessage(`[{"owner":"user-a"}]`),
+		}, 0, time.Now())
+	}()
+	<-prepared
+
+	connection.handle(context.Background(), clientMessage{
+		Type: "auth", ID: "switch-user", Project: "project-a", Tenant: "tenant-a",
+		Token: devJWT(`{"sub":"user-b","email":"b@example.test"}`),
+	})
+	close(release)
+	<-delivered
+	connection.beforeAuthWrite = nil
+	connection.write(serverMessage{Type: "test.marker"})
+
+	for {
+		frame := readSyncTestFrames(t, peer, 1)[0]
+		if frame.Type == "test.marker" {
+			break
+		}
+		if frame.Type == "query.result" || frame.Type == "query.fanout" {
+			t.Fatalf("prior-principal query crossed the auth transition: %#v", frame)
+		}
+	}
+}
+
+func TestNativeSessionRevalidationResetsChangedPrincipalState(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		user        appAuthUser
+		permissions map[string]any
+	}{
+		{name: "email", user: appAuthUser{ID: "user-a", Email: "new@example.test"}, permissions: map[string]any{"role": "member"}},
+		{name: "permissions", user: appAuthUser{ID: "user-a", Email: "old@example.test"}, permissions: map[string]any{"role": "admin"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			connection, priorToken, priorSync := nativeRevalidationConnection(t, test.user, test.permissions)
+			priorEpoch := connection.currentAuthEpoch()
+
+			if err := connection.revalidateAppAuth(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			connection.mu.Lock()
+			rebound := connection.subs["private-query"]
+			remainingSyncs := len(connection.syncs)
+			connection.mu.Unlock()
+			if remainingSyncs != 0 || !priorSync.closed {
+				t.Fatal("native principal change retained prior sync state")
+			}
+			if priorToken.active.Load() || rebound.token == priorToken || rebound.caller.user.Email != test.user.Email {
+				t.Fatal("native principal change retained the prior query caller or token")
+			}
+			if connection.currentAuthEpoch() == priorEpoch {
+				t.Fatal("native principal change did not rotate the connection auth epoch")
+			}
+			connection.cancelSubscriptions()
+		})
+	}
+}
+
+func TestNativeSessionRevalidationPreservesIdenticalPrincipalState(t *testing.T) {
+	user := appAuthUser{ID: "user-a", Email: "old@example.test"}
+	permissions := map[string]any{"role": "member"}
+	connection, priorToken, priorSync := nativeRevalidationConnection(t, user, permissions)
+	priorEpoch := connection.currentAuthEpoch()
+
+	if err := connection.revalidateAppAuth(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	connection.mu.Lock()
+	currentToken := connection.subs["private-query"].token
+	currentSync := connection.syncs[priorSync.id]
+	connection.mu.Unlock()
+	if currentToken != priorToken || currentSync != priorSync || priorSync.closed || connection.currentAuthEpoch() != priorEpoch {
+		t.Fatal("identical native principal refresh did not preserve live state")
+	}
+	connection.cancelSubscriptions()
+}
+
+func nativeRevalidationConnection(t *testing.T, refreshedUser appAuthUser, refreshedPermissions map[string]any) (*wsConn, *subscriptionToken, *syncSubscription) {
+	t.Helper()
+	runtime := New(config.Config{})
+	runtime.config.LandlordURL = "postgres://test.invalid/runtime"
+	runtime.appAuthRequirements["project-a"] = appAuthRequirementCacheEntry{Enabled: true, ExpiresAt: time.Now().Add(time.Hour)}
+	runtime.appSessionValidation = func(context.Context, string, string, string) (validatedAppSession, string, error) {
+		return validatedAppSession{ProjectID: "project-a", User: refreshedUser, Permissions: refreshedPermissions}, "tenant-a", nil
+	}
+	oldUser := &gonvex.User{ID: "user-a", Email: "old@example.test"}
+	oldPermissions := map[string]any{"role": "member"}
+	connection := &wsConn{
+		server: runtime, project: "project-a", tenant: "tenant-a", user: oldUser, perms: oldPermissions,
+		auth: true, authToken: "gvx_session_test", authCheckedAt: time.Now().Add(-time.Hour), authEpoch: 7,
+		syncScope: syncVisibilityScope("project-a", "tenant-a", callerContext{user: oldUser, permissions: oldPermissions}),
+		subs:      map[string]querySubscription{}, syncs: map[string]*syncSubscription{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	priorToken := newSubscriptionToken("old-revision")
+	connection.subs["private-query"] = querySubscription{
+		conn: connection, id: "private-query", project: "project-a", tenant: "tenant-a", path: "queries.private",
+		caller: callerContext{user: oldUser, permissions: oldPermissions}, ctx: ctx, cancel: cancel,
+		token: priorToken, authEpoch: connection.authEpoch,
+	}
+	priorSync := &syncSubscription{conn: connection, id: "private-sync", path: "sync.private", authEpoch: connection.authEpoch}
+	connection.syncs[priorSync.id] = priorSync
+	return connection, priorToken, priorSync
+}
 
 func TestAccountSwitchResetsPrincipalStateWithEitherQueryCacheSetting(t *testing.T) {
 	for _, queryCacheEnabled := range []bool{false, true} {

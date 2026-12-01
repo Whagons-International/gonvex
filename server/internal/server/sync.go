@@ -70,6 +70,7 @@ type syncSubscription struct {
 	// when the durable change log has nothing new: a visibility dependency on a
 	// landlord table changes outside the tenant database's log.
 	reconcileRequested bool
+	authEpoch          uint64
 }
 
 type syncLogChange struct {

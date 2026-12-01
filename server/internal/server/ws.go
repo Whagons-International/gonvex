@@ -300,6 +300,7 @@ type querySubscription struct {
 	cacheScope    string
 	cacheRevision string
 	visibilityKey string
+	authEpoch     uint64
 }
 
 type tableChange struct {
@@ -386,6 +387,8 @@ type wsConn struct {
 	lastPath          string
 	device            clientDeviceInfo
 	mu                sync.Mutex
+	authEpoch         uint64
+	beforeAuthWrite   func()
 	subs              map[string]querySubscription
 	syncs             map[string]*syncSubscription
 	syncReadyMany     bool
@@ -947,7 +950,11 @@ func (c *wsConn) revalidateAppAuth(ctx context.Context) error {
 	if !nativeToken || time.Since(checkedAt) < firebaseMembershipRevalidationInterval {
 		return nil
 	}
-	session, _, err := c.server.validateAppSession(ctx, project, token, tenant)
+	validateSession := c.server.validateAppSession
+	if c.server.appSessionValidation != nil {
+		validateSession = c.server.appSessionValidation
+	}
+	session, _, err := validateSession(ctx, project, token, tenant)
 	if err != nil {
 		return err
 	}
@@ -1054,6 +1061,33 @@ func (c *wsConn) currentSyncScope() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.syncScope
+}
+
+func (c *wsConn) currentAuthEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.authEpoch
+}
+
+// writeQueryDelivery is the final physical-write boundary for a query result.
+// The hook lets tests deterministically pause after preparation and before the
+// connection write; production connections leave it nil.
+func (c *wsConn) writeQueryDelivery(_ querySubscription, message serverMessage) bool {
+	if c.beforeAuthWrite != nil {
+		c.beforeAuthWrite()
+	}
+	c.write(message)
+	return true
+}
+
+// writeSyncDelivery is the equivalent boundary for sync deltas and resume
+// replays. Authentication epoch enforcement is applied here by the fix.
+func (c *wsConn) writeSyncDelivery(_ *syncSubscription, message serverMessage) bool {
+	if c.beforeAuthWrite != nil {
+		c.beforeAuthWrite()
+	}
+	c.write(message)
+	return true
 }
 
 func (c *wsConn) cancelSubscriptions() {
