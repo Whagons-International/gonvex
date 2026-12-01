@@ -55,12 +55,12 @@ func testPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T, fanout bo
 	prepared := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	connection.beforeAuthWrite = func() {
+	connection.setBeforeAuthWrite(func() {
 		once.Do(func() {
 			close(prepared)
 			<-release
 		})
-	}
+	})
 	delivered := make(chan struct{})
 	go func() {
 		defer close(delivered)
@@ -76,7 +76,7 @@ func testPreparedQueryDeliveryCannotCrossPrincipalSwitch(t *testing.T, fanout bo
 	})
 	close(release)
 	<-delivered
-	connection.beforeAuthWrite = nil
+	connection.setBeforeAuthWrite(nil)
 	connection.write(serverMessage{Type: "test.marker"})
 
 	for {
@@ -109,12 +109,12 @@ func TestPreparedSyncDeltaCannotCrossPrincipalSwitch(t *testing.T) {
 	prepared := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	connection.beforeAuthWrite = func() {
+	connection.setBeforeAuthWrite(func() {
 		once.Do(func() {
 			close(prepared)
 			<-release
 		})
-	}
+	})
 	delivered := make(chan struct{})
 	go func() {
 		defer close(delivered)
@@ -131,7 +131,7 @@ func TestPreparedSyncDeltaCannotCrossPrincipalSwitch(t *testing.T) {
 	})
 	close(release)
 	<-delivered
-	connection.beforeAuthWrite = nil
+	connection.setBeforeAuthWrite(nil)
 	connection.write(serverMessage{Type: "test.marker"})
 
 	for {

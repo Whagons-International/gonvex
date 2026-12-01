@@ -71,6 +71,7 @@ type syncSubscription struct {
 	// landlord table changes outside the tenant database's log.
 	reconcileRequested bool
 	authEpoch          uint64
+	authScope          string
 }
 
 type syncLogChange struct {
@@ -272,15 +273,22 @@ func (s *Server) installTenantSyncLog(ctx context.Context, project, databaseURL 
 
 func (c *wsConn) openSync(ctx context.Context, message clientMessage) {
 	started := time.Now()
-	databaseURL := c.server.databaseURLForTenant(c.project, c.tenant)
-	c.server.scheduleSyncLogPrune(c.project, c.tenant, databaseURL)
+	authSnapshot, ok := c.currentSyncAuthSnapshot()
+	if !ok {
+		err := errors.New("authentication changed while opening sync")
+		c.server.metrics.recordOperationalLog(c.syncProtocolLog(message, "open", 0, time.Since(started), err), time.Now().UTC())
+		c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: err.Error()})
+		return
+	}
+	databaseURL := c.server.databaseURLForTenant(authSnapshot.project, authSnapshot.tenant)
+	c.server.scheduleSyncLogPrune(authSnapshot.project, authSnapshot.tenant, databaseURL)
 	clock, err := currentSyncClock(ctx, databaseURL)
 	if err != nil {
 		c.server.metrics.recordOperationalLog(c.syncProtocolLog(message, "open", 0, time.Since(started), err), time.Now().UTC())
 		c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: err.Error()})
 		return
 	}
-	c.openSyncWithClock(ctx, message, databaseURL, clock)
+	c.openSyncWithClockForAuth(ctx, message, databaseURL, clock, authSnapshot)
 }
 
 func (c *wsConn) openSyncMany(ctx context.Context, opens []syncOpenRequest) {
@@ -291,8 +299,16 @@ func (c *wsConn) openSyncMany(ctx context.Context, opens []syncOpenRequest) {
 		c.write(serverMessage{Type: "sync.error", Error: "sync batch cannot contain more than 256 opens"})
 		return
 	}
-	databaseURL := c.server.databaseURLForTenant(c.project, c.tenant)
-	c.server.scheduleSyncLogPrune(c.project, c.tenant, databaseURL)
+	authSnapshot, ok := c.currentSyncAuthSnapshot()
+	if !ok {
+		err := errors.New("authentication changed while opening sync")
+		for _, open := range opens {
+			c.write(serverMessage{Type: "sync.error", ID: open.ID, Path: open.Path, Error: err.Error()})
+		}
+		return
+	}
+	databaseURL := c.server.databaseURLForTenant(authSnapshot.project, authSnapshot.tenant)
+	c.server.scheduleSyncLogPrune(authSnapshot.project, authSnapshot.tenant, databaseURL)
 	start, err := currentSyncClock(ctx, databaseURL)
 	if err != nil {
 		for _, open := range opens {
@@ -309,10 +325,10 @@ func (c *wsConn) openSyncMany(ctx context.Context, opens []syncOpenRequest) {
 	}
 
 	for _, open := range opens {
-		c.openSyncWithClock(ctx, clientMessage{
+		c.openSyncWithClockForAuth(ctx, clientMessage{
 			ID: open.ID, Path: open.Path, Args: open.Args, Cursor: open.Cursor, Keys: open.Keys, Hashes: open.Hashes,
 			Digest: open.Digest, FullIntegrity: open.FullIntegrity,
-		}, databaseURL, start)
+		}, databaseURL, start, authSnapshot)
 	}
 }
 
@@ -321,6 +337,21 @@ func (c *wsConn) openSyncWithClock(
 	message clientMessage,
 	databaseURL string,
 	clock syncClock,
+) {
+	authSnapshot, ok := c.currentSyncAuthSnapshot()
+	if !ok {
+		c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: "authentication changed while opening sync"})
+		return
+	}
+	c.openSyncWithClockForAuth(ctx, message, databaseURL, clock, authSnapshot)
+}
+
+func (c *wsConn) openSyncWithClockForAuth(
+	ctx context.Context,
+	message clientMessage,
+	databaseURL string,
+	clock syncClock,
+	authSnapshot syncAuthSnapshot,
 ) {
 	started := time.Now()
 	phase := "open"
@@ -340,7 +371,7 @@ func (c *wsConn) openSyncWithClock(
 		c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: protocolErr.Error()})
 		return
 	}
-	current := c.server.runtime.ManifestForProject(c.project)
+	current := c.server.runtime.ManifestForProject(authSnapshot.project)
 	entry, ok := current.Functions[message.Path]
 	if !ok || entry.Kind != manifest.FunctionKindSync || entry.Sync == nil {
 		protocolErr = errors.New("sync function is not registered")
@@ -348,14 +379,14 @@ func (c *wsConn) openSyncWithClock(
 		return
 	}
 	definition := effectiveSyncDefinition(entry)
-	base := syncCursorForClock(clock, definition, c.currentSyncScope())
+	base := syncCursorForClock(clock, definition, authSnapshot.syncScope)
 
 	subscription := &syncSubscription{
-		conn: c, id: message.ID, path: message.Path, project: c.project, tenant: c.tenant,
+		conn: c, id: message.ID, path: message.Path, project: authSnapshot.project, tenant: authSnapshot.tenant,
 		args: append(json.RawMessage(nil), message.Args...), definition: definition, cursor: base,
 		visibleKeys: syncKeySet(message.Keys), visibleHashes: cloneStringMap(message.Hashes),
 		clientDigest: strings.TrimSpace(message.Digest), fullIntegrity: message.FullIntegrity,
-		authEpoch: c.currentAuthEpoch(),
+		authEpoch: authSnapshot.authEpoch, authScope: authSnapshot.syncScope,
 	}
 	c.closeSync(message.ID)
 
@@ -384,7 +415,9 @@ func (c *wsConn) openSyncWithClock(
 		c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: protocolErr.Error()})
 		return
 	}
-	result, err := c.server.executeTenantQueryForCallerUncached(ctx, c.project, c.tenant, c.caller(), message.Path, message.Args)
+	result, err := c.server.executeTenantQueryForCallerUncached(
+		ctx, authSnapshot.project, authSnapshot.tenant, authSnapshot.caller, message.Path, message.Args,
+	)
 	release()
 	if err != nil {
 		protocolErr = err
@@ -392,7 +425,7 @@ func (c *wsConn) openSyncWithClock(
 		return
 	}
 	var analysis *syncSnapshotAnalysis
-	if c.server.syncResultIsShared(c.project, message.Path) {
+	if c.server.syncResultIsShared(authSnapshot.project, message.Path) {
 		analysis, err = analyzeSyncSnapshot(result, definition)
 	} else {
 		analysis, err = analyzeSyncSnapshotUncached(result, definition)
@@ -1278,7 +1311,8 @@ func (c *wsConn) attachSync(ctx context.Context, subscription *syncSubscription)
 				// The subscription is not published yet, so these writes are
 				// private to this goroutine and need no subscription lock.
 				c.mu.Lock()
-				if subscription.authEpoch == c.authEpoch {
+				if !c.authTransition && subscription.authEpoch == c.authEpoch &&
+					subscription.authScope == c.syncScope && subscription.project == c.project && subscription.tenant == c.tenant {
 					subscription.listenerAcquired = true
 					c.syncs[subscription.id] = subscription
 					published = true

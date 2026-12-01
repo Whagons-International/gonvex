@@ -394,6 +394,7 @@ type wsConn struct {
 	authMu            sync.Mutex
 	mu                sync.Mutex
 	authEpoch         uint64
+	authTransition    bool
 	beforeAuthWrite   func()
 	subs              map[string]querySubscription
 	syncs             map[string]*syncSubscription
@@ -938,6 +939,7 @@ func (c *wsConn) applySocketAuthentication(
 	oldSyncScope := syncVisibilityScope(c.project, c.tenant, callerContext{user: c.user, permissions: c.perms})
 	principalChanged := oldSyncScope != newSyncScope
 	if principalChanged {
+		c.authTransition = true
 		c.authEpoch++
 		c.discardAuthBoundWritesLocked()
 	}
@@ -952,6 +954,11 @@ func (c *wsConn) applySocketAuthentication(
 
 	c.mu.Lock()
 	if expectedToken != "" && (!c.auth || c.authToken != expectedToken) {
+		if principalChanged {
+			c.authEpoch++
+			c.authTransition = false
+			c.discardAuthBoundWritesLocked()
+		}
 		c.mu.Unlock()
 		return directive, false
 	}
@@ -974,6 +981,13 @@ func (c *wsConn) applySocketAuthentication(
 	c.firebaseAuth = authentication.Firebase
 	c.cacheScope = cacheScope
 	c.syncScope = newSyncScope
+	if principalChanged {
+		// Invalidate any work that observed the transition epoch while the old
+		// principal was draining. New subscriptions are stamped below with the
+		// final epoch published alongside the replacement principal.
+		c.authEpoch++
+		c.discardAuthBoundWritesLocked()
+	}
 	if rebindOnSamePrincipal {
 		c.syncReadyMany = capabilities != nil && capabilities.SyncReadyMany == 1
 		c.syncWatermark = capabilities != nil && capabilities.SyncWatermark == 1
@@ -1008,6 +1022,7 @@ func (c *wsConn) applySocketAuthentication(
 			newSubs = append(newSubs, sub)
 		}
 	}
+	c.authTransition = false
 	c.mu.Unlock()
 	for _, sub := range oldSubs {
 		c.server.subscriptions.detach(sub)
@@ -1028,6 +1043,7 @@ func (c *wsConn) clearAuthentication() {
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
 	c.mu.Lock()
+	c.authTransition = true
 	c.authEpoch++
 	c.discardAuthBoundWritesLocked()
 	c.mu.Unlock()
@@ -1045,6 +1061,10 @@ func (c *wsConn) clearAuthentication() {
 	c.firebaseAuth = nil
 	c.cacheScope = ""
 	c.syncScope = ""
+	// Advance once more at publication so work that observed the drain epoch
+	// cannot become current for the anonymous principal.
+	c.authEpoch++
+	c.discardAuthBoundWritesLocked()
 	for id, sub := range c.subs {
 		oldSubs = append(oldSubs, sub)
 		if sub.cancel != nil {
@@ -1057,6 +1077,7 @@ func (c *wsConn) clearAuthentication() {
 		sub.authEpoch = c.authEpoch
 		c.subs[id] = sub
 	}
+	c.authTransition = false
 	c.mu.Unlock()
 	for _, sub := range oldSubs {
 		c.server.subscriptions.detach(sub)
@@ -1134,6 +1155,45 @@ func (c *wsConn) currentAuthEpoch() uint64 {
 	return c.authEpoch
 }
 
+type syncAuthSnapshot struct {
+	project   string
+	tenant    string
+	caller    callerContext
+	syncScope string
+	authEpoch uint64
+}
+
+// currentSyncAuthSnapshot captures every principal-bound input to a sync open
+// under one lock. Opens are rejected while a replacement principal is being
+// published so they cannot combine an old caller with a new auth epoch.
+func (c *wsConn) currentSyncAuthSnapshot() (syncAuthSnapshot, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.authTransition {
+		return syncAuthSnapshot{}, false
+	}
+	return syncAuthSnapshot{
+		project: c.project, tenant: c.tenant,
+		caller:    callerContext{user: c.user, permissions: c.perms},
+		syncScope: c.syncScope, authEpoch: c.authEpoch,
+	}, true
+}
+
+func (c *wsConn) runBeforeAuthWrite() {
+	c.mu.Lock()
+	hook := c.beforeAuthWrite
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+func (c *wsConn) setBeforeAuthWrite(hook func()) {
+	c.mu.Lock()
+	c.beforeAuthWrite = hook
+	c.mu.Unlock()
+}
+
 func (c *wsConn) discardAuthBoundWritesLocked() {
 	c.pendingQueries = nil
 	c.queryBatchStarted = time.Time{}
@@ -1149,9 +1209,7 @@ func (c *wsConn) discardAuthBoundWritesLocked() {
 // Token and auth-epoch validation happen while holding the same mutex as the
 // websocket write, so a principal transition cannot land between them.
 func (c *wsConn) writeQueryDelivery(listener querySubscription, message serverMessage) bool {
-	if c.beforeAuthWrite != nil {
-		c.beforeAuthWrite()
-	}
+	c.runBeforeAuthWrite()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.queryDeliveryCurrentLocked(listener) {
@@ -1164,12 +1222,10 @@ func (c *wsConn) writeQueryDelivery(listener querySubscription, message serverMe
 }
 
 func (c *wsConn) writeQueryFanout(deliveries []queryDelivery) []queryDelivery {
-	if c.beforeAuthWrite != nil {
-		c.beforeAuthWrite()
-	}
+	c.runBeforeAuthWrite()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	current := make([]queryDelivery, 0, len(deliveries))
+	current := deliveries[:0]
 	for _, delivery := range deliveries {
 		if c.queryDeliveryCurrentLocked(delivery.listener) {
 			current = append(current, delivery)
@@ -1195,7 +1251,7 @@ func (c *wsConn) writeQueryFanout(deliveries []queryDelivery) []queryDelivery {
 }
 
 func (c *wsConn) queryDeliveryCurrentLocked(listener querySubscription) bool {
-	if listener.conn != c || listener.token == nil || listener.authEpoch != c.authEpoch || !listener.token.active.Load() {
+	if c.authTransition || listener.conn != c || listener.token == nil || listener.authEpoch != c.authEpoch || !listener.token.active.Load() {
 		return false
 	}
 	return listener.ctx == nil || listener.ctx.Err() == nil
@@ -1204,12 +1260,10 @@ func (c *wsConn) queryDeliveryCurrentLocked(listener querySubscription) bool {
 // writeSyncDelivery is the equivalent boundary for sync deltas and resume
 // replays. Authentication epoch enforcement is applied here by the fix.
 func (c *wsConn) writeSyncDelivery(subscription *syncSubscription, message serverMessage) bool {
-	if c.beforeAuthWrite != nil {
-		c.beforeAuthWrite()
-	}
+	c.runBeforeAuthWrite()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if subscription == nil || subscription.conn != c || subscription.authEpoch != c.authEpoch || c.syncs[subscription.id] != subscription {
+	if c.authTransition || subscription == nil || subscription.conn != c || subscription.authEpoch != c.authEpoch || c.syncs[subscription.id] != subscription {
 		return false
 	}
 	c.flushPendingReadiesLocked()
@@ -1336,7 +1390,7 @@ func (c *wsConn) writeSyncReady(message serverMessage) {
 func (c *wsConn) writeSyncReadyForSubscription(subscription *syncSubscription, message serverMessage) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if subscription == nil || subscription.conn != c || subscription.authEpoch != c.authEpoch || c.syncs[subscription.id] != subscription {
+	if c.authTransition || subscription == nil || subscription.conn != c || subscription.authEpoch != c.authEpoch || c.syncs[subscription.id] != subscription {
 		return false
 	}
 	c.writeSyncReadyLocked(message)
