@@ -300,6 +300,12 @@ type querySubscription struct {
 	cacheScope    string
 	cacheRevision string
 	visibilityKey string
+	authEpoch     uint64
+}
+
+type queryDelivery struct {
+	listener querySubscription
+	message  serverMessage
 }
 
 type tableChange struct {
@@ -385,7 +391,11 @@ type wsConn struct {
 	lastActivity      string
 	lastPath          string
 	device            clientDeviceInfo
+	authMu            sync.Mutex
 	mu                sync.Mutex
+	authEpoch         uint64
+	authTransition    bool
+	beforeAuthWrite   func()
 	subs              map[string]querySubscription
 	syncs             map[string]*syncSubscription
 	syncReadyMany     bool
@@ -545,80 +555,17 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 			c.write(serverMessage{Type: "auth.error", ID: message.ID, Error: err.Error()})
 			return
 		}
-		user := authentication.User
-		permissions := authentication.Permissions
-		project := authentication.ProjectID
-		tenant := authentication.TenantID
-		caller := callerContext{user: user, permissions: permissions}
-		directive := c.server.queryCacheDirective(project, tenant, caller)
-		cacheScope := ""
-		connSyncScope := ""
-		if directive != nil {
-			cacheScope = directive.Scope
-			connSyncScope = directive.SyncScope
+		directive, applied := c.applySocketAuthentication(ctx, authentication, message.Token, message.Capabilities, "", true)
+		if !applied {
+			return
 		}
-		c.mu.Lock()
-		oldProject := c.project
-		oldTenant := c.tenant
-		oldSyncScope := c.syncScope
-		oldSubs := make([]querySubscription, 0, len(c.subs))
-		c.user = user
-		c.perms = permissions
-		c.project = project
-		c.tenant = tenant
-		c.auth = true
-		c.authToken = message.Token
-		c.authCheckedAt = time.Now()
-		c.firebaseAuth = authentication.Firebase
-		c.cacheScope = cacheScope
-		c.syncScope = connSyncScope
-		c.syncReadyMany = message.Capabilities != nil && message.Capabilities.SyncReadyMany == 1
-		c.syncWatermark = message.Capabilities != nil && message.Capabilities.SyncWatermark == 1
-		c.queryPagePatch = message.Capabilities != nil && message.Capabilities.QueryPagePatch == 1
-		c.queryObjectPatch = message.Capabilities != nil && message.Capabilities.QueryObjectPatch == 1
-		c.queryOrderDelta = message.Capabilities != nil && message.Capabilities.QueryOrderDelta == 1
-		c.queryFanout = message.Capabilities != nil && message.Capabilities.QueryFanout == 1
-		// Immediate writes have lower time-to-last-user at large fanout. Keep the
-		// advertised capability wire-compatible, but do not introduce a batching
-		// delay until a coordinator can beat direct delivery under load.
-		c.queryResultBatch = false
-		subs := make([]querySubscription, 0, len(c.subs))
-		for id, sub := range c.subs {
-			oldSubs = append(oldSubs, sub)
-			if sub.cancel != nil {
-				sub.cancel()
-			}
-			subCtx, cancel := context.WithCancel(ctx)
-			sub.ctx = subCtx
-			sub.cancel = cancel
-			sub.project = project
-			sub.tenant = tenant
-			sub.caller = caller
-			sub.token.active.Store(false)
-			sub.token = newSubscriptionToken("")
-			sub.cacheScope = cacheScope
-			c.subs[id] = sub
-			subs = append(subs, sub)
+		authResult := map[string]any{
+			"userId": authentication.User.ID, "projectId": authentication.ProjectID, "tenantId": authentication.TenantID,
 		}
-		c.mu.Unlock()
-		for _, sub := range oldSubs {
-			c.server.subscriptions.detach(sub)
-		}
-		authResult := map[string]any{"userId": user.ID, "projectId": project, "tenantId": tenant}
 		if directive != nil {
 			authResult["queryCache"] = directive
 		}
 		c.write(serverMessage{Type: "auth.result", ID: message.ID, Result: authResult})
-		for _, sub := range subs {
-			c.server.subscriptions.attach(sub)
-		}
-		// Sync subscriptions are keyed by visibility (project/tenant/user/
-		// permissions), not by the code-bundle cache scope. A re-auth after a
-		// deploy keeps the same visibility and must not force every collection
-		// back through a full snapshot.
-		if oldProject != project || oldTenant != tenant || (oldSyncScope != "" && oldSyncScope != connSyncScope) {
-			c.resetSyncSubscriptions("visibility-changed")
-		}
 	case "query.subscribe":
 		if !c.requireAuth(ctx, "query.error", message.ID) {
 			return
@@ -945,18 +892,145 @@ func (c *wsConn) revalidateAppAuth(ctx context.Context) error {
 	if !nativeToken || time.Since(checkedAt) < firebaseMembershipRevalidationInterval {
 		return nil
 	}
-	session, _, err := c.server.validateAppSession(ctx, project, token, tenant)
+	validateSession := c.server.validateAppSession
+	if c.server.appSessionValidation != nil {
+		validateSession = c.server.appSessionValidation
+	}
+	session, tenantID, err := validateSession(ctx, project, token, tenant)
 	if err != nil {
 		return err
 	}
+	_, _ = c.applySocketAuthentication(ctx, socketAuthentication{
+		User: &gonvex.User{ID: session.User.ID, Email: session.User.Email}, Permissions: session.Permissions,
+		ProjectID: session.ProjectID, TenantID: tenantID,
+	}, token, nil, token, false)
+	return nil
+}
+
+// applySocketAuthentication is the single principal publication boundary for
+// explicit auth and native-session revalidation. A visibility change first
+// rotates the auth epoch under the same mutex used by physical socket writes,
+// then drains prior sync work before publishing the replacement caller.
+func (c *wsConn) applySocketAuthentication(
+	ctx context.Context,
+	authentication socketAuthentication,
+	token string,
+	capabilities *clientCapabilities,
+	expectedToken string,
+	rebindOnSamePrincipal bool,
+) (*queryCacheDirective, bool) {
+	caller := callerContext{user: authentication.User, permissions: authentication.Permissions}
+	directive := c.server.queryCacheDirective(authentication.ProjectID, authentication.TenantID, caller)
+	cacheScope := ""
+	if directive != nil {
+		cacheScope = directive.Scope
+	}
+	// Sync visibility is a server-side authentication boundary, not a browser
+	// cache feature. Keep it populated even when query caching is disabled.
+	newSyncScope := syncVisibilityScope(authentication.ProjectID, authentication.TenantID, caller)
+
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
 	c.mu.Lock()
-	if c.authToken == token {
-		c.user = &gonvex.User{ID: session.User.ID, Email: session.User.Email}
-		c.perms = session.Permissions
-		c.authCheckedAt = time.Now()
+	if expectedToken != "" && (!c.auth || c.authToken != expectedToken) {
+		c.mu.Unlock()
+		return directive, false
+	}
+	oldSyncScope := syncVisibilityScope(c.project, c.tenant, callerContext{user: c.user, permissions: c.perms})
+	principalChanged := oldSyncScope != newSyncScope
+	if principalChanged {
+		c.authTransition = true
+		c.authEpoch++
+		c.discardAuthBoundWritesLocked()
 	}
 	c.mu.Unlock()
-	return nil
+
+	// resetSyncSubscriptions removes the map under c.mu and then takes each
+	// subscription mutex. Publishing the new caller only after that drain keeps
+	// an old reconcile from executing with the replacement identity.
+	if principalChanged {
+		c.resetSyncSubscriptions("visibility-changed")
+	}
+
+	c.mu.Lock()
+	if expectedToken != "" && (!c.auth || c.authToken != expectedToken) {
+		if principalChanged {
+			c.authEpoch++
+			c.authTransition = false
+			c.discardAuthBoundWritesLocked()
+		}
+		c.mu.Unlock()
+		return directive, false
+	}
+	if !principalChanged && !rebindOnSamePrincipal {
+		// A native-session refresh with identical visibility is intentionally a
+		// warm no-op: retain listener tokens, sync cursors, and cache scopes.
+		c.user = authentication.User
+		c.perms = authentication.Permissions
+		c.authCheckedAt = time.Now()
+		c.mu.Unlock()
+		return directive, true
+	}
+	c.user = authentication.User
+	c.perms = authentication.Permissions
+	c.project = authentication.ProjectID
+	c.tenant = authentication.TenantID
+	c.auth = true
+	c.authToken = token
+	c.authCheckedAt = time.Now()
+	c.firebaseAuth = authentication.Firebase
+	c.cacheScope = cacheScope
+	c.syncScope = newSyncScope
+	if principalChanged {
+		// Invalidate any work that observed the transition epoch while the old
+		// principal was draining. New subscriptions are stamped below with the
+		// final epoch published alongside the replacement principal.
+		c.authEpoch++
+		c.discardAuthBoundWritesLocked()
+	}
+	if rebindOnSamePrincipal {
+		c.syncReadyMany = capabilities != nil && capabilities.SyncReadyMany == 1
+		c.syncWatermark = capabilities != nil && capabilities.SyncWatermark == 1
+		c.queryPagePatch = capabilities != nil && capabilities.QueryPagePatch == 1
+		c.queryObjectPatch = capabilities != nil && capabilities.QueryObjectPatch == 1
+		c.queryOrderDelta = capabilities != nil && capabilities.QueryOrderDelta == 1
+		c.queryFanout = capabilities != nil && capabilities.QueryFanout == 1
+		// Immediate writes have lower time-to-last-user at large fanout. Keep the
+		// advertised capability wire-compatible, but do not introduce a batching
+		// delay until a coordinator can beat direct delivery under load.
+		c.queryResultBatch = false
+	}
+	oldSubs := make([]querySubscription, 0, len(c.subs))
+	newSubs := make([]querySubscription, 0, len(c.subs))
+	if principalChanged || rebindOnSamePrincipal {
+		for id, sub := range c.subs {
+			oldSubs = append(oldSubs, sub)
+			if sub.cancel != nil {
+				sub.cancel()
+			}
+			subCtx, cancel := context.WithCancel(ctx)
+			sub.ctx = subCtx
+			sub.cancel = cancel
+			sub.project = authentication.ProjectID
+			sub.tenant = authentication.TenantID
+			sub.caller = caller
+			sub.token.active.Store(false)
+			sub.token = newSubscriptionToken("")
+			sub.cacheScope = cacheScope
+			sub.authEpoch = c.authEpoch
+			c.subs[id] = sub
+			newSubs = append(newSubs, sub)
+		}
+	}
+	c.authTransition = false
+	c.mu.Unlock()
+	for _, sub := range oldSubs {
+		c.server.subscriptions.detach(sub)
+	}
+	for _, sub := range newSubs {
+		c.server.subscriptions.attach(sub)
+	}
+	return directive, true
 }
 
 func (c *wsConn) caller() callerContext {
@@ -966,6 +1040,17 @@ func (c *wsConn) caller() callerContext {
 }
 
 func (c *wsConn) clearAuthentication() {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	c.mu.Lock()
+	c.authTransition = true
+	c.authEpoch++
+	c.discardAuthBoundWritesLocked()
+	c.mu.Unlock()
+	// Drain old sync execution before clearing the caller. Otherwise an
+	// in-flight authoritative replay could observe the anonymous caller midway
+	// through its old-principal computation.
+	c.resetSyncSubscriptions("visibility-changed")
 	c.mu.Lock()
 	oldSubs := make([]querySubscription, 0, len(c.subs))
 	c.user = nil
@@ -976,6 +1061,10 @@ func (c *wsConn) clearAuthentication() {
 	c.firebaseAuth = nil
 	c.cacheScope = ""
 	c.syncScope = ""
+	// Advance once more at publication so work that observed the drain epoch
+	// cannot become current for the anonymous principal.
+	c.authEpoch++
+	c.discardAuthBoundWritesLocked()
 	for id, sub := range c.subs {
 		oldSubs = append(oldSubs, sub)
 		if sub.cancel != nil {
@@ -985,13 +1074,14 @@ func (c *wsConn) clearAuthentication() {
 		sub.cacheScope = ""
 		sub.token.active.Store(false)
 		sub.token = newSubscriptionToken("")
+		sub.authEpoch = c.authEpoch
 		c.subs[id] = sub
 	}
+	c.authTransition = false
 	c.mu.Unlock()
 	for _, sub := range oldSubs {
 		c.server.subscriptions.detach(sub)
 	}
-	c.resetSyncSubscriptions("visibility-changed")
 }
 
 func (c *wsConn) subscribeQuery(ctx context.Context, request querySubscribeRequest) {
@@ -1000,8 +1090,13 @@ func (c *wsConn) subscribeQuery(ctx context.Context, request querySubscribeReque
 		return
 	}
 	subCtx, cancel := context.WithCancel(ctx)
-	sub := querySubscription{conn: c, id: request.ID, project: c.project, tenant: c.tenant, path: request.Path, args: request.Args, caller: c.caller(), ctx: subCtx, cancel: cancel, token: newSubscriptionToken(request.CacheRevision), cacheScope: c.currentCacheScope(), cacheRevision: request.CacheRevision}
 	c.mu.Lock()
+	sub := querySubscription{
+		conn: c, id: request.ID, project: c.project, tenant: c.tenant, path: request.Path, args: request.Args,
+		caller: callerContext{user: c.user, permissions: c.perms}, ctx: subCtx, cancel: cancel,
+		token: newSubscriptionToken(request.CacheRevision), cacheScope: c.cacheScope,
+		cacheRevision: request.CacheRevision, authEpoch: c.authEpoch,
+	}
 	previous, hadPrevious := c.subs[request.ID]
 	c.subs[request.ID] = sub
 	if hadPrevious {
@@ -1052,6 +1147,129 @@ func (c *wsConn) currentSyncScope() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.syncScope
+}
+
+func (c *wsConn) currentAuthEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.authEpoch
+}
+
+type syncAuthSnapshot struct {
+	project   string
+	tenant    string
+	caller    callerContext
+	syncScope string
+	authEpoch uint64
+}
+
+// currentSyncAuthSnapshot captures every principal-bound input to a sync open
+// under one lock. Opens are rejected while a replacement principal is being
+// published so they cannot combine an old caller with a new auth epoch.
+func (c *wsConn) currentSyncAuthSnapshot() (syncAuthSnapshot, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.authTransition {
+		return syncAuthSnapshot{}, false
+	}
+	return syncAuthSnapshot{
+		project: c.project, tenant: c.tenant,
+		caller:    callerContext{user: c.user, permissions: c.perms},
+		syncScope: c.syncScope, authEpoch: c.authEpoch,
+	}, true
+}
+
+func (c *wsConn) runBeforeAuthWrite() {
+	c.mu.Lock()
+	hook := c.beforeAuthWrite
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
+func (c *wsConn) setBeforeAuthWrite(hook func()) {
+	c.mu.Lock()
+	c.beforeAuthWrite = hook
+	c.mu.Unlock()
+}
+
+func (c *wsConn) discardAuthBoundWritesLocked() {
+	c.pendingQueries = nil
+	c.queryBatchStarted = time.Time{}
+	c.pendingReady = nil
+	c.pendingWatermarks = nil
+	if c.readyTimer != nil {
+		c.readyTimer.Stop()
+		c.readyTimer = nil
+	}
+}
+
+// writeQueryDelivery is the final physical-write boundary for a query result.
+// Token and auth-epoch validation happen while holding the same mutex as the
+// websocket write, so a principal transition cannot land between them.
+func (c *wsConn) writeQueryDelivery(listener querySubscription, message serverMessage) bool {
+	c.runBeforeAuthWrite()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.queryDeliveryCurrentLocked(listener) {
+		return false
+	}
+	c.flushPendingReadiesLocked()
+	c.flushPendingQueriesLocked()
+	c.writeLocked(message)
+	return true
+}
+
+func (c *wsConn) writeQueryFanout(deliveries []queryDelivery) []queryDelivery {
+	c.runBeforeAuthWrite()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current := deliveries[:0]
+	for _, delivery := range deliveries {
+		if c.queryDeliveryCurrentLocked(delivery.listener) {
+			current = append(current, delivery)
+		}
+	}
+	if len(current) == 0 {
+		return nil
+	}
+	c.flushPendingReadiesLocked()
+	c.flushPendingQueriesLocked()
+	if len(current) == 1 {
+		c.writeLocked(current[0].message)
+		return current
+	}
+	message := current[0].message
+	message.Type, message.QueryType, message.ID = "query.fanout", message.Type, ""
+	message.IDs = make([]string, 0, len(current))
+	for _, delivery := range current {
+		message.IDs = append(message.IDs, delivery.listener.id)
+	}
+	c.writeLocked(message)
+	return current
+}
+
+func (c *wsConn) queryDeliveryCurrentLocked(listener querySubscription) bool {
+	if c.authTransition || listener.conn != c || listener.token == nil || listener.authEpoch != c.authEpoch || !listener.token.active.Load() {
+		return false
+	}
+	return listener.ctx == nil || listener.ctx.Err() == nil
+}
+
+// writeSyncDelivery is the equivalent boundary for sync deltas and resume
+// replays. Authentication epoch enforcement is applied here by the fix.
+func (c *wsConn) writeSyncDelivery(subscription *syncSubscription, message serverMessage) bool {
+	c.runBeforeAuthWrite()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.authTransition || subscription == nil || subscription.conn != c || subscription.authEpoch != c.authEpoch || c.syncs[subscription.id] != subscription {
+		return false
+	}
+	c.flushPendingReadiesLocked()
+	c.flushPendingQueriesLocked()
+	c.writeLocked(message)
+	return true
 }
 
 func (c *wsConn) cancelSubscriptions() {
@@ -1166,6 +1384,20 @@ func (s *Server) flushQueryBatches() {
 func (c *wsConn) writeSyncReady(message serverMessage) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.writeSyncReadyLocked(message)
+}
+
+func (c *wsConn) writeSyncReadyForSubscription(subscription *syncSubscription, message serverMessage) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.authTransition || subscription == nil || subscription.conn != c || subscription.authEpoch != c.authEpoch || c.syncs[subscription.id] != subscription {
+		return false
+	}
+	c.writeSyncReadyLocked(message)
+	return true
+}
+
+func (c *wsConn) writeSyncReadyLocked(message serverMessage) {
 	if !c.syncReadyMany {
 		c.writeLocked(message)
 	} else if c.conn != nil {
@@ -2080,7 +2312,7 @@ func (s *Server) executeSubscription(ctx context.Context, sub querySubscription,
 		return
 	}
 	if err != nil {
-		sub.conn.write(serverMessage{Type: "query.error", ID: sub.id, Error: err.Error()})
+		sub.conn.writeQueryDelivery(sub, serverMessage{Type: "query.error", ID: sub.id, Error: err.Error()})
 		s.recordTransactionTelemetry(transactionTelemetryEntry{
 			Time:        time.Now().UTC().Format(time.RFC3339Nano),
 			Project:     sub.project,
@@ -2115,22 +2347,24 @@ func (s *Server) executeSubscription(ctx context.Context, sub querySubscription,
 	}
 	payload, marshalErr := json.Marshal(explicitNull(result))
 	if marshalErr != nil {
-		sub.conn.write(serverMessage{Type: "query.error", ID: sub.id, Path: sub.path, Error: marshalErr.Error()})
+		sub.conn.writeQueryDelivery(sub, serverMessage{Type: "query.error", ID: sub.id, Path: sub.path, Error: marshalErr.Error()})
 		return
 	}
 	hash, queryPerf := queryResultSemantics(payload)
 	trace.QueryPerf = queryPerf
 	cacheRevision := s.nextQueryCacheRevision(hash)
 	if queryCacheRevisionMatchesHash(currentListenerCacheRevision(sub), hash) {
-		sub.conn.write(serverMessage{
+		sub.conn.writeQueryDelivery(sub, serverMessage{
 			Type: "query.progress", ID: sub.id, Path: sub.path, Reason: reason, Trace: trace,
 			ThroughRevision: &subscriptionRevision{Epoch: s.subscriptions.epoch, Sequence: s.subscriptions.sequence.Add(1)},
 		})
 	} else {
-		sub.conn.write(serverMessage{Type: "query.result", ID: sub.id, Path: sub.path, Result: json.RawMessage(payload), Reason: reason, Trace: trace, CacheScope: sub.cacheScope, CacheRevision: cacheRevision})
+		delivered := sub.conn.writeQueryDelivery(sub, serverMessage{Type: "query.result", ID: sub.id, Path: sub.path, Result: json.RawMessage(payload), Reason: reason, Trace: trace, CacheScope: sub.cacheScope, CacheRevision: cacheRevision})
 		// Later unchanged-payload checks must compare against what was
 		// actually delivered, not the subscribe-time revision.
-		storeListenerCacheRevision(sub, cacheRevision)
+		if delivered {
+			storeListenerCacheRevision(sub, cacheRevision)
+		}
 	}
 	s.recordTransactionTelemetry(transactionEntryFromTrace(sub.project, sub.tenant, sub.id, "query", sub.path, "server", reason, "ok", "", trace))
 }

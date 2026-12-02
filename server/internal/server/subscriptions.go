@@ -2073,21 +2073,17 @@ func (group *sharedSubscription) completeError(message string) {
 func (group *sharedSubscription) broadcastTo(listeners []querySubscription, message serverMessage, changedAtMS float64, startedAt time.Time) {
 	deliveryStarted := time.Now()
 	listeners = group.authorizedListenersForDelivery(listeners)
-	type preparedDelivery struct {
-		listener querySubscription
-		message  serverMessage
-	}
 	type fanoutKey struct {
 		conn        *wsConn
 		messageType string
 		cacheScope  string
 	}
 	type deliveryAccounting struct {
-		delivery preparedDelivery
+		delivery queryDelivery
 		sentAt   time.Time
 		trace    *messageTrace
 	}
-	prepared := make([]preparedDelivery, 0, len(listeners))
+	prepared := make([]queryDelivery, 0, len(listeners))
 	accounting := make([]deliveryAccounting, 0, len(listeners))
 	for _, listener := range listeners {
 		if listener.conn == nil {
@@ -2135,10 +2131,10 @@ func (group *sharedSubscription) broadcastTo(listeners []querySubscription, mess
 		if copy.Type == "query.result" || copy.Type == "query.patch" || copy.Type == "query.pagePatch" || copy.Type == "query.objectPatch" {
 			copy.CacheScope = listener.cacheScope
 		}
-		prepared = append(prepared, preparedDelivery{listener: listener, message: copy})
+		prepared = append(prepared, queryDelivery{listener: listener, message: copy})
 	}
 	preparedAt := time.Now()
-	queueDeliveryAccounting := func(delivery preparedDelivery, sentAt time.Time, trace *messageTrace) {
+	queueDeliveryAccounting := func(delivery queryDelivery, sentAt time.Time, trace *messageTrace) {
 		listener, copy := delivery.listener, delivery.message
 		if (copy.Type == "query.result" || copy.Type == "query.patch" || copy.Type == "query.pagePatch" || copy.Type == "query.objectPatch") && copy.CacheRevision != "" {
 			storeListenerCacheRevision(listener, copy.CacheRevision)
@@ -2156,7 +2152,7 @@ func (group *sharedSubscription) broadcastTo(listeners []querySubscription, mess
 		}
 	}
 
-	batches := map[fanoutKey][]preparedDelivery{}
+	batches := map[fanoutKey][]queryDelivery{}
 	for _, delivery := range prepared {
 		if delivery.listener.conn.queryFanout {
 			key := fanoutKey{conn: delivery.listener.conn, messageType: delivery.message.Type, cacheScope: delivery.message.CacheScope}
@@ -2166,12 +2162,13 @@ func (group *sharedSubscription) broadcastTo(listeners []querySubscription, mess
 		sentAt := time.Now().UTC()
 		trace := makeTrace(delivery.message, sentAt)
 		delivery.message.Trace = trace
-		delivery.listener.conn.write(delivery.message)
-		queueDeliveryAccounting(delivery, sentAt, trace)
+		if delivery.listener.conn.writeQueryDelivery(delivery.listener, delivery.message) {
+			queueDeliveryAccounting(delivery, sentAt, trace)
+		}
 	}
 	type fanoutBatch struct {
 		key   fanoutKey
-		batch []preparedDelivery
+		batch []queryDelivery
 	}
 	orderedBatches := make([]fanoutBatch, 0, len(batches))
 	for key, batch := range batches {
@@ -2192,21 +2189,12 @@ func (group *sharedSubscription) broadcastTo(listeners []querySubscription, mess
 				key, batch := item.key, item.batch
 				sentAt := time.Now().UTC()
 				trace := makeTrace(batch[0].message, sentAt)
-				if len(batch) == 1 {
-					batch[0].message.Trace = trace
-					key.conn.write(batch[0].message)
-				} else {
-					fanout := batch[0].message
-					fanout.Type, fanout.QueryType, fanout.ID = "query.fanout", fanout.Type, ""
-					fanout.IDs = make([]string, 0, len(batch))
-					for _, delivery := range batch {
-						fanout.IDs = append(fanout.IDs, delivery.listener.id)
-					}
-					fanout.Trace = trace
-					key.conn.write(fanout)
+				for index := range batch {
+					batch[index].message.Trace = trace
 				}
-				local := make([]deliveryAccounting, 0, len(batch))
-				for _, delivery := range batch {
+				delivered := key.conn.writeQueryFanout(batch)
+				local := make([]deliveryAccounting, 0, len(delivered))
+				for _, delivery := range delivered {
 					if (delivery.message.Type == "query.result" || delivery.message.Type == "query.patch" || delivery.message.Type == "query.pagePatch" || delivery.message.Type == "query.objectPatch") && delivery.message.CacheRevision != "" {
 						storeListenerCacheRevision(delivery.listener, delivery.message.CacheRevision)
 					}
@@ -2267,7 +2255,7 @@ func (group *sharedSubscription) broadcastError(message string) {
 	listeners = group.authorizedListenersForDelivery(listeners)
 	for _, listener := range listeners {
 		if listenerCurrent(listener) {
-			listener.conn.write(serverMessage{Type: "query.error", ID: listener.id, Path: listener.path, Error: message})
+			listener.conn.writeQueryDelivery(listener, serverMessage{Type: "query.error", ID: listener.id, Path: listener.path, Error: message})
 		}
 	}
 }
@@ -2276,7 +2264,7 @@ func (group *sharedSubscription) sendErrorTo(listener querySubscription, message
 	if len(group.authorizedListenersForDelivery([]querySubscription{listener})) == 0 || !listenerCurrent(listener) {
 		return
 	}
-	listener.conn.write(serverMessage{Type: "query.error", ID: listener.id, Path: listener.path, Error: message})
+	listener.conn.writeQueryDelivery(listener, serverMessage{Type: "query.error", ID: listener.id, Path: listener.path, Error: message})
 }
 
 func (group *sharedSubscription) sendFullTo(listener querySubscription, payload json.RawMessage, revision uint64, reason string, changedAtMS float64) {
@@ -2290,19 +2278,21 @@ func (group *sharedSubscription) sendFullTo(listener querySubscription, payload 
 		trace = &messageTrace{QueryPerf: queryPerf}
 	}
 	if queryCacheRevisionMatchesHash(currentListenerCacheRevision(listener), hash) {
-		listener.conn.write(serverMessage{
+		listener.conn.writeQueryDelivery(listener, serverMessage{
 			Type: "query.progress", ID: listener.id, Path: listener.path, Reason: reason,
 			ThroughRevision: revisionValue, Trace: trace,
 		})
 		return
 	}
 	cacheRevision := group.manager.server.nextQueryCacheRevision(hash)
-	listener.conn.write(serverMessage{
+	delivered := listener.conn.writeQueryDelivery(listener, serverMessage{
 		Type: "query.result", ID: listener.id, Path: listener.path, Result: payload, Reason: reason,
 		CacheScope: listener.cacheScope, CacheRevision: cacheRevision,
 		SubscriptionRevision: revisionValue, Trace: trace,
 	})
-	storeListenerCacheRevision(listener, cacheRevision)
+	if delivered {
+		storeListenerCacheRevision(listener, cacheRevision)
+	}
 }
 
 // currentListenerCacheRevision reads the listener's LIVE cache revision from
