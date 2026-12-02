@@ -443,10 +443,28 @@ export function resolveExternalAccount(ctx: Ctx, projectId: string, identity: Ve
   let resolution = "new";
   let accountId: string;
   if (identity.emailVerified && identity.email) {
+    const explicitLinkRequired = ctx.sql.value(
+      `SELECT EXISTS(
+         SELECT 1 FROM accounts account
+         WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2)
+           AND (EXISTS(SELECT 1 FROM gonvex_member_login_provisioning provisioning
+                       WHERE provisioning.project_id=$1 AND provisioning.account_id=account.id)
+                OR EXISTS(SELECT 1 FROM account_identities existing_identity
+                          WHERE existing_identity.project_id=$1 AND existing_identity.account_id=account.id
+                            AND existing_identity.verified_email=FALSE))
+       )`,
+      projectId,
+      identity.email,
+    );
+    if (num(explicitLinkRequired) !== 0) throw invalid("this email belongs to an unverified account; explicit identity linking is required");
     const matches = ctx.sql.all(
-      `SELECT DISTINCT account_id FROM account_identities
-       WHERE project_id=$1 AND verified_email=TRUE AND lower(email)=lower($2)
-       ORDER BY account_id LIMIT 2`,
+      `SELECT DISTINCT identity.account_id FROM account_identities identity
+       WHERE identity.project_id=$1 AND identity.verified_email=TRUE AND lower(identity.email)=lower($2)
+         AND NOT EXISTS(
+           SELECT 1 FROM gonvex_member_login_provisioning provisioning
+           WHERE provisioning.project_id=$1 AND provisioning.account_id=identity.account_id
+         )
+       ORDER BY identity.account_id LIMIT 2`,
       projectId,
       identity.email,
     );

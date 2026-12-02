@@ -202,9 +202,24 @@ export class StubTenantObject extends DurableObject<StubEnv> implements TenantPo
       .map((row) => ({ id: str(row.id), accountId: str(row.account_id) }));
   }
 
-  async activeMember(memberId: string): Promise<{ accountId: string; role: string } | null> {
-    const row = this.sql.get("SELECT account_id,role FROM members WHERE id=$1 AND status='active'", memberId);
-    return row ? { accountId: str(row.account_id), role: str(row.role) } : null;
+  async passwordResetAuthority(callerAccountId: string, memberId: string) {
+    return this.sql.tx(() => {
+      const row = this.sql.get(
+        `SELECT caller.role AS caller_role,target.account_id AS target_account_id,target.role AS target_role
+         FROM members caller JOIN members target ON target.id=$2 AND target.status='active'
+         WHERE caller.account_id=$1 AND caller.status='active'`,
+        callerAccountId,
+        memberId,
+      );
+      return row ? { callerRole: str(row.caller_role), targetAccountId: str(row.target_account_id), targetRole: str(row.target_role) } : null;
+    });
+  }
+
+  async memberByAccount(accountId: string): Promise<Member | null> {
+    return this.sql.tx(() => {
+      const row = this.sql.get("SELECT id,account_id,status,display_name,avatar_url,role,permissions,membership_revision FROM members WHERE account_id=$1", accountId);
+      return row ? memberFrom(row) : null;
+    });
   }
 
   async activeMemberCount(): Promise<number> {

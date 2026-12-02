@@ -65,7 +65,8 @@ export abstract class PrincipalsTenant extends HarnessTenant {
   async provision(_projectId: string, _tenantId: string): Promise<void> {}
 
   async memberAccounts(): Promise<never> { throw unsupported("memberAccounts"); }
-  async activeMember(): Promise<never> { throw unsupported("activeMember"); }
+  async passwordResetAuthority(): Promise<never> { throw unsupported("passwordResetAuthority"); }
+  async memberByAccount(): Promise<never> { throw unsupported("memberByAccount"); }
   async activeMemberCount(): Promise<number> {
     return Number(this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM members WHERE status='active'").one().n);
   }

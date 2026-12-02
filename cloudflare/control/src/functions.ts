@@ -65,7 +65,7 @@ import {
   type PrefetchedAdmissions,
 } from "./sessions";
 import { NOW_MS, blob, bool, json, num, optNum, str, type Row } from "./sql";
-import type { ControlConnection, ControlKind, SessionIdentity, TenantSession } from "./types";
+import type { ControlConnection, ControlKind, SessionIdentity, TenantRoute, TenantSession } from "./types";
 import { isAnonymous } from "./types";
 import { byteLength, randomId, rfc3339, secureToken, sha256Hex, slug, uuidSimple } from "./util";
 
@@ -1344,7 +1344,11 @@ async function executeAuthAction(ctx: Ctx, connection: ControlConnection, path: 
       if (!nativePasswords(authMode(ctx, project))) throw invalid("password authentication is disabled; use the project's external identity provider");
       const email = normalizeEmail(requiredString(object, "email"));
       const row = ctx.sql.get(
-        `SELECT account.id,password.password_hash,account.email,account.name,account.avatar_url
+        `SELECT account.id,password.password_hash,account.email,account.name,account.avatar_url,
+                COALESCE((SELECT verified_email FROM account_identities identity
+                          WHERE identity.project_id=account.auth_realm_id
+                            AND identity.account_id=account.id AND identity.provider='password'
+                          ORDER BY identity.updated_at DESC LIMIT 1),FALSE) AS email_verified
          FROM accounts account
          JOIN gonvex_account_passwords password ON password.project_id=account.auth_realm_id AND password.account_id=account.id
          WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2) AND account.disabled_at IS NULL`,
@@ -1353,7 +1357,7 @@ async function executeAuthAction(ctx: Ctx, connection: ControlConnection, path: 
       );
       if (!row) throw invalid("invalid email or password");
       if (!verifyPassword(requiredString(object, "password"), str(row.password_hash))) throw invalid("invalid email or password");
-      authAccount = { id: str(row.id), email: str(row.email), emailVerified: true, name: str(row.name), picture: str(row.avatar_url), provider: "password" };
+      authAccount = { id: str(row.id), email: str(row.email), emailVerified: bool(row.email_verified), name: str(row.name), picture: str(row.avatar_url), provider: "password" };
       grant = issueSession(ctx, project, authAccount.id, newFamily(), Date.now() + REFRESH_TOKEN_MS);
     } else if (path === "control.auth.exchangeExternalToken") {
       const object = exactObject(args, ["provider", "token", "tenantId", "previousRefreshToken"]);
@@ -1410,7 +1414,7 @@ async function executeAuthAction(ctx: Ctx, connection: ControlConnection, path: 
 // --------------------------------------------------------------------- sagas
 
 /** control.accounts.resetMemberPassword (control.rs:568). */
-async function resetMemberPassword(ctx: Ctx, connection: ControlConnection, args: unknown, key: string): Promise<unknown> {
+async function resetMemberPassword(ctx: Ctx, connection: ControlConnection, args: unknown, _key: string): Promise<unknown> {
   const object = exactObject(args, ["memberId", "newPassword"]);
   const memberId = requiredString(object, "memberId");
   const newPassword = requiredString(object, "newPassword");
@@ -1418,29 +1422,45 @@ async function resetMemberPassword(ctx: Ctx, connection: ControlConnection, args
   const caller = tenant(connection);
   if (!nativePasswords(authMode(ctx, connection.projectId))) throw invalid("password management is owned by the configured external identity provider");
   const route = resolveTenant(ctx, connection.projectId, caller.route.tenantId);
-  const target = await tenantCall(ctx, route, (port) => port.activeMember(memberId));
-  if (!target) throw invalid("active tenant member was not found");
-  if (caller.member.role === "admin" && (target.role === "owner" || target.role === "admin")) throw tenantAdminRequired();
-  const subject = controlSubject(connection, "tenantAdmin");
-  const hash = hashPassword(newPassword);
-  return ctx.sql.tx(() => {
-    dropExpiredClaim(ctx, connection.projectId, subject, key);
-    const claim = claimIdempotency(ctx, connection.projectId, subject, key, "reducer", "control.accounts.resetMemberPassword");
-    if (claim) return claim.replay;
-    ctx.sql.run(
-      `INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash,updated_at) VALUES($1,$2,$3,${NOW_MS})
-       ON CONFLICT(project_id,account_id) DO UPDATE SET password_hash=EXCLUDED.password_hash,updated_at=${NOW_MS}`,
-      connection.projectId,
-      target.accountId,
-      hash,
-    );
-    for (const table of ["gonvex_auth_sessions", "gonvex_auth_refresh_tokens"]) {
-      ctx.sql.run(`UPDATE ${table} SET revoked_at=COALESCE(revoked_at,${NOW_MS}) WHERE project_id=$1 AND account_id=$2`, connection.projectId, target.accountId);
+  const recovery = () => invalid("this person's login cannot be set by an administrator");
+  const authority = await tenantCall(ctx, route, (port) => port.passwordResetAuthority(caller.identity.account.id, memberId));
+  if (!authority) throw recovery();
+  const roleRank = (role: string) => ["viewer", "member", "admin", "owner"].indexOf(role);
+  const callerRank = roleRank(authority.callerRole);
+  const targetRank = roleRank(authority.targetRole);
+  if (
+    authority.targetAccountId === caller.identity.account.id ||
+    (authority.callerRole !== "owner" && authority.callerRole !== "admin") ||
+    callerRank < 0 ||
+    targetRank < 0 ||
+    authority.targetRole === "owner" ||
+    targetRank >= callerRank
+  ) throw recovery();
+  const foreignTenants = ctx.sql.all(
+    `SELECT tenant_id,database_url FROM gonvex_runtime_tenants
+     WHERE project_id=$1 AND tenant_id<>$2 ORDER BY tenant_id`,
+    connection.projectId,
+    caller.route.tenantId,
+  );
+  for (const tenantRow of foreignTenants) {
+    try {
+      const databaseUrl = str(tenantRow.database_url);
+      if (!databaseUrl.trim()) throw recovery();
+      const foreignRoute: TenantRoute = {
+        projectId: connection.projectId,
+        tenantId: str(tenantRow.tenant_id),
+        databaseUrl,
+      };
+      if (await tenantCall(ctx, foreignRoute, (port) => port.memberByAccount(authority.targetAccountId))) throw recovery();
+    } catch {
+      throw recovery();
     }
-    const result = { updated: true };
-    completeIdempotency(ctx, connection.projectId, subject, key, result);
-    return result;
-  });
+  }
+
+  // This endpoint always targets an existing membership and Account. An
+  // administrator may set a password only while provisionMemberLogin creates
+  // that Account and its credential in one control transaction.
+  throw recovery();
 }
 
 const upsertIndexSql = `INSERT INTO account_tenant_index
@@ -1462,33 +1482,31 @@ async function provisionMemberLogin(ctx: Ctx, connection: ControlConnection, arg
   if (byteLength(password) < 12) throw invalid("password must contain at least 12 characters");
   if (!["owner", "admin", "member"].includes(role)) throw invalid("role is invalid");
   const caller = tenant(connection);
-  if (caller.member.role === "admin" && (role === "owner" || role === "admin")) throw tenantAdminRequired();
   const project = connection.projectId;
   const tenantId = caller.route.tenantId;
+  const currentCaller = await tenantCall(ctx, resolveTenant(ctx, project, tenantId), (port) => port.memberByAccount(caller.identity.account.id));
+  if (!currentCaller || currentCaller.status !== "active" || !["owner", "admin"].includes(currentCaller.role)) throw tenantAdminRequired();
+  if (currentCaller.role === "admin" && (role === "owner" || role === "admin")) throw tenantAdminRequired();
   const accountId = ctx.sql.tx(() => {
     if (!nativePasswords(authMode(ctx, project))) {
       throw invalid("login provisioning is owned by the configured external identity provider; invite the account instead");
     }
-    const existing = ctx.sql.get(
-      `SELECT account.id,
-              EXISTS(SELECT 1 FROM gonvex_member_login_provisioning provisioning
-                     WHERE provisioning.project_id=$1 AND provisioning.tenant_id=$3
-                       AND provisioning.email=$2 AND provisioning.account_id=account.id) AS resumable
-       FROM accounts account WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2)
-       ORDER BY account.id LIMIT 1`,
+    const ineligible = ctx.sql.value<number>(
+      `SELECT EXISTS(SELECT 1 FROM accounts account
+                     WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2))
+              OR EXISTS(SELECT 1 FROM gonvex_runtime_projects project
+                        WHERE project.id=$1 AND project.owner_email<>'' AND lower(project.owner_email)=lower($2))
+              OR EXISTS(SELECT 1 FROM gonvex_project_members developer
+                        WHERE developer.project_id=$1 AND lower(developer.email)=lower($2))`,
       project,
       email,
-      tenantId,
     );
-    if (existing) {
-      if (!bool(existing.resumable)) throw invalid("this account already exists; invite it instead of provisioning its login");
-      return str(existing.id);
-    }
+    if (bool(ineligible)) throw invalid("this account already exists; invite it instead of provisioning its login");
     const id = randomId("acct");
     ctx.sql.run(`INSERT INTO accounts(id,auth_realm_id,email,name,updated_at) VALUES($1,$2,$3,$4,${NOW_MS})`, id, project, email, name);
     ctx.sql.run(
       `INSERT INTO account_identities(project_id,account_id,provider,issuer,subject,email,verified_email,updated_at)
-       VALUES($1,$2,'password',$1,$3,$3,TRUE,${NOW_MS})`,
+       VALUES($1,$2,'password',$1,$3,$3,FALSE,${NOW_MS})`,
       project,
       id,
       email,
