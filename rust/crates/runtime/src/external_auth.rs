@@ -41,6 +41,8 @@ pub struct VerifiedExternalIdentity {
     pub provider: String,
     pub issuer: String,
     pub subject: String,
+    pub legacy_issuer: Option<String>,
+    pub legacy_subject: Option<String>,
     pub email: String,
     pub email_verified: bool,
     pub name: String,
@@ -134,7 +136,7 @@ async fn identity_from_claims(
     configuration: &ExternalAuthConfiguration,
     claims: Value,
 ) -> Result<VerifiedExternalIdentity, ExternalAuthError> {
-    let subject = claims
+    let token_subject = claims
         .get("sub")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -171,23 +173,60 @@ async fn identity_from_claims(
             .and_then(Value::as_i64)
             .unwrap_or(issued_at)
     };
+    let email = claims
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let mut issuer = configuration.issuer.clone();
+    let mut subject = token_subject.to_owned();
+    let mut legacy_issuer = None;
+    let mut legacy_subject = None;
+    let mut email_verified = claims.get("email_verified").is_some_and(|value| {
+        value.as_bool().unwrap_or_else(|| {
+            value
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        })
+    });
+    if configuration.provider == "google" {
+        let domain = email.rsplit_once('@').map_or("", |(_, domain)| domain);
+        let hosted_domain = claims
+            .get("hd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        email_verified = claims.get("email_verified").and_then(Value::as_bool) == Some(true)
+            && (domain == "gmail.com"
+                || domain == "googlemail.com"
+                || (!hosted_domain.is_empty() && hosted_domain.eq_ignore_ascii_case(domain)));
+    }
+    if configuration.provider == "microsoft" {
+        let identifier = |name: &str| {
+            claims
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| uuid::Uuid::parse_str(value).is_ok())
+                .map(str::to_lowercase)
+                .ok_or(ExternalAuthError::InvalidToken)
+        };
+        issuer = identifier("tid")?;
+        subject = identifier("oid")?;
+        legacy_issuer = Some(configuration.issuer.clone());
+        legacy_subject = Some(token_subject.to_owned());
+        email_verified =
+            !email.is_empty() && claims.get("xms_edov").and_then(Value::as_bool) == Some(true);
+    }
     let identity = VerifiedExternalIdentity {
         provider: configuration.provider.clone(),
-        issuer: configuration.issuer.clone(),
-        subject: subject.to_owned(),
-        email: claims
-            .get("email")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_lowercase(),
-        email_verified: claims.get("email_verified").is_some_and(|value| {
-            value.as_bool().unwrap_or_else(|| {
-                value
-                    .as_str()
-                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-            })
-        }),
+        issuer,
+        subject,
+        legacy_issuer,
+        legacy_subject,
+        email,
+        email_verified,
         name: claims
             .get("name")
             .and_then(Value::as_str)
@@ -533,6 +572,123 @@ mod tests {
             verify_external_token(&emulator_configuration(), &token).await,
             Err(ExternalAuthError::InvalidToken)
         ));
+    }
+
+    #[tokio::test]
+    async fn microsoft_identity_uses_tid_oid_and_strict_xms_edov() {
+        let tenant = "11111111-1111-4111-8111-111111111111";
+        let object = "22222222-2222-4222-8222-222222222222";
+        let issuer = format!("https://login.microsoftonline.com/{tenant}/v2.0");
+        let configuration = ExternalAuthConfiguration {
+            provider: "microsoft".into(),
+            issuer: issuer.clone(),
+            audience: "app".into(),
+            jwks_url: "https://unused.example.test/keys".into(),
+            firebase_tenant_id: String::new(),
+            signup_mode: "personal".into(),
+            firebase_project_id: String::new(),
+            firebase_admin_credentials: None,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": issuer,
+            "aud": "app",
+            "sub": "application-specific-subject",
+            "tid": tenant,
+            "oid": object,
+            "iat": now,
+            "exp": now + 600,
+            "email": "Victim@Example.TEST",
+            "email_verified": true
+        });
+
+        let unverified = identity_from_claims(&configuration, claims.clone())
+            .await
+            .unwrap();
+        assert_eq!(unverified.issuer, tenant);
+        assert_eq!(unverified.subject, object);
+        assert_eq!(unverified.email, "victim@example.test");
+        assert!(!unverified.email_verified);
+
+        let mut string_flag_claims = claims.clone();
+        string_flag_claims["xms_edov"] = "true".into();
+        let string_flag = identity_from_claims(&configuration, string_flag_claims)
+            .await
+            .unwrap();
+        assert!(!string_flag.email_verified);
+
+        let mut preferred_username_only_claims = claims.clone();
+        preferred_username_only_claims
+            .as_object_mut()
+            .unwrap()
+            .remove("email");
+        preferred_username_only_claims["preferred_username"] = "victim@example.test".into();
+        preferred_username_only_claims["xms_edov"] = true.into();
+        let preferred_username_only =
+            identity_from_claims(&configuration, preferred_username_only_claims)
+                .await
+                .unwrap();
+        assert_eq!(preferred_username_only.email, "");
+        assert!(!preferred_username_only.email_verified);
+
+        let mut verified_claims = claims;
+        verified_claims["xms_edov"] = true.into();
+        let verified = identity_from_claims(&configuration, verified_claims)
+            .await
+            .unwrap();
+        assert!(verified.email_verified);
+    }
+
+    #[tokio::test]
+    async fn google_email_linking_requires_gmail_or_matching_hosted_domain() {
+        let configuration = ExternalAuthConfiguration {
+            provider: "google".into(),
+            issuer: "https://accounts.google.com".into(),
+            audience: "app".into(),
+            jwks_url: "https://unused.example.test/keys".into(),
+            firebase_tenant_id: String::new(),
+            signup_mode: "personal".into(),
+            firebase_project_id: String::new(),
+            firebase_admin_credentials: None,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": configuration.issuer,
+            "aud": "app",
+            "sub": "google-subject",
+            "iat": now,
+            "exp": now + 600,
+            "email": "Victim@Example.TEST",
+            "email_verified": true
+        });
+
+        let third_party = identity_from_claims(&configuration, claims.clone())
+            .await
+            .unwrap();
+        assert_eq!(third_party.email, "victim@example.test");
+        assert!(!third_party.email_verified);
+
+        let mut workspace_claims = claims.clone();
+        workspace_claims["hd"] = "EXAMPLE.test".into();
+        let workspace = identity_from_claims(&configuration, workspace_claims)
+            .await
+            .unwrap();
+        assert!(workspace.email_verified);
+
+        let mut gmail_claims = claims.clone();
+        gmail_claims["email"] = "victim@gmail.com".into();
+        let gmail = identity_from_claims(&configuration, gmail_claims)
+            .await
+            .unwrap();
+        assert!(gmail.email_verified);
+
+        let mut string_flag_claims = claims;
+        string_flag_claims["email"] = "victim@gmail.com".into();
+        string_flag_claims["email_verified"] = "true".into();
+        let string_flag = identity_from_claims(&configuration, string_flag_claims)
+            .await
+            .unwrap();
+        assert!(!string_flag.email_verified);
     }
 
     #[cfg(all(feature = "test-firebase-auth-emulator", debug_assertions))]
