@@ -981,7 +981,7 @@ pub(crate) async fn run_error_retention(
     .await?;
     report.auto_resolved_groups = batched(
         control,
-        r#"UPDATE gonvex_error_groups SET status='resolved',regression=0,resolved_release=''
+        r#"UPDATE gonvex_error_groups SET status='resolved',regression=0,resolved_release='',stale_releases='[]'
            WHERE rowid IN (SELECT rowid FROM gonvex_error_groups
                            WHERE status='unresolved' AND last_seen<$1 LIMIT $2)"#,
         now_ms - policy.auto_resolve_days * DAY_MS,
@@ -1128,9 +1128,12 @@ pub(crate) async fn prune_errors_before_release(
 /// The triage update behind `PATCH /dev/errors/groups/:fingerprint`.
 ///
 /// Resolving stores the release the fix shipped in: `resolved_in_release`
-/// when given, otherwise the newest release recorded on the group. Later
-/// occurrences from older releases are counted without reopening the group
-/// (`telemetry::apply_event`). Reopening or ignoring clears it.
+/// when given, otherwise the newest release recorded on the group. It also
+/// stores, as `stale_releases`, every release whose first event in the
+/// project came before that release. Later occurrences whose release exactly
+/// matches one of them are counted without reopening the group
+/// (`telemetry::apply_event`). Versions alone cannot order builds: staging
+/// ships many commits as the same version. Reopening or ignoring clears both.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn update_error_group(
     transaction: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
@@ -1164,12 +1167,18 @@ pub(crate) async fn update_error_group(
     } else {
         String::new()
     };
+    let stale = if resolved_release.is_empty() {
+        Vec::new()
+    } else {
+        stale_releases_before(transaction, project, &resolved_release).await?
+    };
     Ok(sqlx::query(
         r#"UPDATE gonvex_error_groups SET
              status=CASE WHEN $3='' THEN status ELSE $3 END,
              priority=CASE WHEN $4='' THEN priority ELSE $4 END,
              assignee=COALESCE($5,assignee),
              resolved_release=CASE WHEN $3='' THEN resolved_release WHEN $3='resolved' THEN $6 ELSE '' END,
+             stale_releases=CASE WHEN $3='' THEN stale_releases WHEN $3='resolved' THEN $7 ELSE '[]' END,
              regression=CASE WHEN $3='resolved' THEN 0 ELSE regression END
            WHERE project_id=$1 AND fingerprint=$2 RETURNING *"#,
     )
@@ -1179,8 +1188,37 @@ pub(crate) async fn update_error_group(
     .bind(priority)
     .bind(assignee.map(|value| value.trim().to_owned()))
     .bind(resolved_release)
+    .bind(Json(stale))
     .fetch_optional(&mut **transaction)
     .await?)
+}
+
+/// Releases whose first stored event in `project` came before the first
+/// event of `fixed`. A fixed release with no events yet is newer than every
+/// release seen so far.
+async fn stale_releases_before(
+    transaction: &mut sqlx::Transaction<'static, sqlx::Sqlite>,
+    project: &str,
+    fixed: &str,
+) -> Result<Vec<String>, DatabaseError> {
+    let first_seen = sqlx::query_as::<_, (String, i64)>(
+        "SELECT release, min(occurred_at) FROM gonvex_error_events
+         WHERE project_id=$1 AND release<>'' GROUP BY release",
+    )
+    .bind(project)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let cutoff = first_seen
+        .iter()
+        .find(|(release, _)| release == fixed)
+        .map(|(_, first)| *first);
+    let mut stale: Vec<String> = first_seen
+        .into_iter()
+        .filter(|(release, first)| release != fixed && cutoff.is_none_or(|cutoff| *first < cutoff))
+        .map(|(release, _)| release)
+        .collect();
+    stale.sort();
+    Ok(stale)
 }
 
 #[cfg(test)]

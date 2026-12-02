@@ -368,17 +368,17 @@ impl Occurrences {
         bump(&mut self.devices, string_field(event, "deviceId"));
     }
 
-    /// True when every occurrence carries a release older than `resolved`:
-    /// stale clients that predate the fix, which must not reopen the group.
-    fn all_older_than(&self, resolved: &str) -> bool {
+    /// True when every occurrence carries a release that exactly matches one
+    /// of `stale`: clients still running a build older than the fix, which
+    /// must not reopen the group. Unversioned occurrences never match.
+    fn all_from(&self, stale: &[String]) -> bool {
         let versioned: u64 = self.releases.values().sum();
-        !resolved.is_empty()
-            && self.count > 0
+        self.count > 0
             && versioned == self.count
             && self
                 .releases
                 .keys()
-                .all(|release| crate::runtime_errors::release_is_older(release, resolved))
+                .all(|release| stale.iter().any(|old| old == release))
     }
 }
 
@@ -444,7 +444,8 @@ pub(crate) async fn apply_event(
     // The group read-modify-write below runs on the database's single writer
     // connection, so no other transaction can interleave with it.
     let existing = sqlx::query(
-        r#"SELECT tenants,releases,environments,accounts,devices,status,regression,resolved_release
+        r#"SELECT tenants,releases,environments,accounts,devices,status,regression,resolved_release,
+                  stale_releases
            FROM gonvex_error_groups WHERE project_id=$1 AND fingerprint=$2"#,
     )
     .bind(project)
@@ -478,21 +479,26 @@ pub(crate) async fn apply_event(
         .as_ref()
         .map(|row| row.get::<String, _>("resolved_release"))
         .unwrap_or_default();
+    let stale = existing
+        .as_ref()
+        .map(|row| row.get::<Json<Vec<String>>, _>("stale_releases").0)
+        .unwrap_or_default();
     // A new occurrence reopens a resolved group as a regression, unless every
-    // occurrence comes from a release older than the one the fix shipped in:
-    // a stale client still running the broken build is counted but cannot
-    // resurrect a fixed error. Ignored groups stay ignored.
-    let (status, regression, resolved_release) =
-        if status == "resolved" && !occurrences.all_older_than(&resolved_release) {
-            ("unresolved".to_owned(), true, String::new())
+    // occurrence comes from an exact build first seen before the one the fix
+    // shipped in: a stale client still running the broken build is counted
+    // but cannot resurrect a fixed error. Ignored groups stay ignored.
+    let (status, regression, resolved_release, stale) =
+        if status == "resolved" && !occurrences.all_from(&stale) {
+            ("unresolved".to_owned(), true, String::new(), Vec::new())
         } else {
-            (status, regression, resolved_release)
+            (status, regression, resolved_release, stale)
         };
     sqlx::query(
         r#"INSERT INTO gonvex_error_groups
            (project_id,fingerprint,title,culprit,level,first_seen,last_seen,event_count,
-            tenants,releases,environments,accounts,devices,latest_event,status,regression,resolved_release)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+            tenants,releases,environments,accounts,devices,latest_event,status,regression,resolved_release,
+            stale_releases)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
            ON CONFLICT(project_id,fingerprint) DO UPDATE SET
              title=EXCLUDED.title,culprit=EXCLUDED.culprit,level=EXCLUDED.level,
              last_seen=max(gonvex_error_groups.last_seen,EXCLUDED.last_seen),
@@ -501,7 +507,7 @@ pub(crate) async fn apply_event(
              environments=EXCLUDED.environments,accounts=EXCLUDED.accounts,
              devices=EXCLUDED.devices,latest_event=EXCLUDED.latest_event,
              status=EXCLUDED.status,regression=EXCLUDED.regression,
-             resolved_release=EXCLUDED.resolved_release"#,
+             resolved_release=EXCLUDED.resolved_release,stale_releases=EXCLUDED.stale_releases"#,
     )
     .bind(project)
     .bind(fingerprint)
@@ -520,6 +526,7 @@ pub(crate) async fn apply_event(
     .bind(status)
     .bind(regression)
     .bind(resolved_release)
+    .bind(Json(stale))
     .execute(&mut **transaction)
     .await?;
     Ok(true)
