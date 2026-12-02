@@ -19,5 +19,5 @@ Source: 2026-10-18 code-quality comparison F8 (client stale generators: 35/51 fi
 ## Error triage
 
 - Resolve confirmed, deployed fixes and preserve their event history. Do not delete groups to clear the inbox.
-- New accepted occurrences reopen resolved groups as regressions. Ignore only intentional noise.
+- New accepted occurrences reopen resolved groups as regressions. Resolve with `resolvedRelease` set to the exact build that contains the fix, so occurrences from older builds do not reopen the group. Ignore only intentional noise.
 - Whagons application functions belong in the client repository's `gonvex/` directory, not this runtime framework.

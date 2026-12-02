@@ -87,8 +87,18 @@ uses `keepalive` during page exit, and caps its local queue.
 
 Events and aggregates are stored in the project's dedicated Gonvex telemetry
 database. Event IDs are idempotent, and aggregate updates use a transaction lock
-so concurrent runtime replicas cannot lose counts. A resolved group that appears
-in a different release is reopened and marked as a regression.
+so concurrent runtime replicas cannot lose counts. A new occurrence of a
+resolved group reopens it and marks it as a regression.
+
+To keep clients that have not updated from reopening a fixed error, resolve it
+with the exact build that contains the fix:
+`PATCH /dev/errors/groups/:fingerprint` with
+`{"status":"resolved","resolvedRelease":"5.5.6+1a2b3c4"}` (`resolvedInRelease` is accepted too). Gonvex records every
+release whose first event came before that build as `staleReleases`. Later
+events whose release exactly matches one of them are counted without reopening
+the group. Events from the fixed build, a newer build, an unknown build, or
+without a release still reopen it. Resolving without `resolvedRelease`, or any
+other status change, clears the list.
 
 When PostgreSQL is unavailable in a minimal local runtime, Gonvex uses a bounded
 in-memory inbox. Production projects should configure PostgreSQL so groups
