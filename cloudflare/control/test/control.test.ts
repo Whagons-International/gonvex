@@ -9,6 +9,8 @@ import { PASSWORD_ROUNDS, derive, hashPassword, verifyPassword } from "../src/pa
 import { pbkdf2Sha256 } from "../src/pbkdf2";
 import { pbkdf2Sync } from "node:crypto";
 import { decryptControlSecret, encryptControlSecret } from "../src/secrets";
+import { resolveExternalAccount, type VerifiedExternalIdentity } from "../src/sessions";
+import type { Ctx } from "../src/context";
 import type { StubTenantObject } from "../test-support/stub-tenant";
 import { Client, PASSWORD, dev, login, seed, unique, worker } from "./helpers";
 
@@ -344,6 +346,107 @@ describe("external tokens (C.3.4)", () => {
     expect(fetches).toBe(2); // unknown kid forced one refetch
   });
 
+  it("keys Microsoft identities by tid and oid and requires xms_edov for verified email", async () => {
+    clearJwksCache();
+    const { pair, jwk } = await keyPair("microsoft-key");
+    const tenant = "11111111-1111-4111-8111-111111111111";
+    const object = "22222222-2222-4222-8222-222222222222";
+    const issuer = `https://login.microsoftonline.com/${tenant}/v2.0`;
+    const microsoft = { ...oidc, provider: "microsoft", issuer };
+    const fetcher = (async () => Response.json({ keys: [jwk] })) as typeof fetch;
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: issuer,
+      aud: "app",
+      sub: "application-specific-subject",
+      tid: tenant,
+      oid: object,
+      iat: now,
+      exp: now + 600,
+      email: "Victim@Example.TEST",
+      email_verified: true,
+    };
+
+    const unverified = await verifyExternalToken(config, fetcher, microsoft, await sign(pair.privateKey, "microsoft-key", claims));
+    expect(unverified).toMatchObject({ issuer: tenant, subject: object, email: "victim@example.test", emailVerified: false });
+
+    clearJwksCache();
+    const stringFlag = await verifyExternalToken(
+      config,
+      fetcher,
+      microsoft,
+      await sign(pair.privateKey, "microsoft-key", { ...claims, xms_edov: "true" }),
+    );
+    expect(stringFlag.emailVerified).toBe(false);
+
+    clearJwksCache();
+    const preferredUsernameOnly = await verifyExternalToken(
+      config,
+      fetcher,
+      microsoft,
+      await sign(pair.privateKey, "microsoft-key", {
+        ...claims,
+        email: undefined,
+        preferred_username: "victim@example.test",
+        xms_edov: true,
+      }),
+    );
+    expect(preferredUsernameOnly).toMatchObject({ email: "", emailVerified: false });
+
+    clearJwksCache();
+    const verified = await verifyExternalToken(
+      config,
+      fetcher,
+      microsoft,
+      await sign(pair.privateKey, "microsoft-key", { ...claims, xms_edov: true }),
+    );
+    expect(verified).toMatchObject({ issuer: tenant, subject: object, emailVerified: true });
+  });
+
+  it("authorizes Google email linking only for Gmail or a matching hosted domain", async () => {
+    clearJwksCache();
+    const { pair, jwk } = await keyPair("google-key");
+    const google = { ...oidc, provider: "google", issuer: "https://accounts.google.com" };
+    const fetcher = (async () => Response.json({ keys: [jwk] })) as typeof fetch;
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: google.issuer,
+      aud: "app",
+      sub: "google-subject",
+      iat: now,
+      exp: now + 600,
+      email: "Victim@Example.TEST",
+      email_verified: true,
+    };
+
+    const thirdParty = await verifyExternalToken(config, fetcher, google, await sign(pair.privateKey, "google-key", claims));
+    expect(thirdParty).toMatchObject({ email: "victim@example.test", emailVerified: false });
+
+    const workspace = await verifyExternalToken(
+      config,
+      fetcher,
+      google,
+      await sign(pair.privateKey, "google-key", { ...claims, hd: "EXAMPLE.test" }),
+    );
+    expect(workspace.emailVerified).toBe(true);
+
+    const gmail = await verifyExternalToken(
+      config,
+      fetcher,
+      google,
+      await sign(pair.privateKey, "google-key", { ...claims, email: "victim@googlemail.com" }),
+    );
+    expect(gmail.emailVerified).toBe(true);
+
+    const stringFlag = await verifyExternalToken(
+      config,
+      fetcher,
+      google,
+      await sign(pair.privateKey, "google-key", { ...claims, email: "victim@gmail.com", email_verified: "true" }),
+    );
+    expect(stringFlag.emailVerified).toBe(false);
+  });
+
   it("maps each failure to the reference's error", async () => {
     clearJwksCache();
     const { pair, jwk } = await keyPair("k1");
@@ -507,6 +610,135 @@ describe("external tokens (C.3.4)", () => {
     // Other credentials (a rotated key) never reuse that token.
     await verifyExternalToken(lookupConfig, fetcher, { ...firebase, firebaseAdminCredentials: credentials.replace("svc@", "svc2@") }, token);
     expect(issued).toBe(3);
+  });
+});
+
+describe("Microsoft account linking (WHSEC-2026-102)", () => {
+  const microsoftIdentity = (email: string, emailVerified: boolean, subject: string): VerifiedExternalIdentity => ({
+    provider: "microsoft",
+    issuer: "11111111-1111-4111-8111-111111111111",
+    subject,
+    email,
+    emailVerified,
+    name: "Microsoft user",
+    picture: "",
+    signInProvider: "microsoft",
+    authTime: Math.floor(Date.now() / 1000),
+  });
+
+  it("requires explicit linking when a new Microsoft subject presents an existing unverified email", async () => {
+    const created = await dev<{ project: { id: string } }>("POST", "/dev/projects", { name: "microsoft-link-denial", databaseMode: "multiTenant" });
+    const project = created.project.id;
+    const email = `${unique("victim")}@control.test`;
+    await dev("POST", "/dev/internal/e2e/members", { projectId: project, email, password: PASSWORD, accountOnly: true });
+
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      const ctx = (instance as unknown as { context(): Ctx }).context();
+      ctx.sql.run("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES($1,'microsoft',TRUE,'personal')", project);
+      const before = ctx.sql.mark();
+      expect(() => ctx.sql.tx(() => resolveExternalAccount(ctx, project, microsoftIdentity(email, false, "new-object-id"))))
+        .toThrow("Sign in with your existing method, then link this provider");
+      const after = ctx.sql.mark();
+      expect(after.read - before.read).toBeGreaterThan(0);
+      expect(after.written - before.written).toBe(0);
+    });
+  });
+
+  it("allows a new unverified Microsoft email and keeps its linked subject working", async () => {
+    const created = await dev<{ project: { id: string } }>("POST", "/dev/projects", { name: "microsoft-new-account", databaseMode: "multiTenant" });
+    const project = created.project.id;
+    const email = `${unique("new-microsoft")}@control.test`;
+
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      const ctx = (instance as unknown as { context(): Ctx }).context();
+      ctx.sql.run("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES($1,'microsoft',TRUE,'personal')", project);
+      const legacy = microsoftIdentity(email, false, "application-specific-subject");
+      legacy.issuer = "https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/v2.0";
+      const first = ctx.sql.tx(() => resolveExternalAccount(ctx, project, legacy));
+      const canonical = {
+        ...microsoftIdentity(email, false, "stable-object-id"),
+        legacyIssuer: legacy.issuer,
+        legacySubject: legacy.subject,
+      };
+      const beforeMigration = ctx.sql.mark();
+      const second = ctx.sql.tx(() => resolveExternalAccount(ctx, project, canonical));
+      const afterMigration = ctx.sql.mark();
+      const third = ctx.sql.tx(() => resolveExternalAccount(ctx, project, canonical));
+      expect(second.id).toBe(first.id);
+      expect(third.id).toBe(first.id);
+      expect(afterMigration.read - beforeMigration.read).toBeGreaterThan(0);
+      expect(afterMigration.written - beforeMigration.written).toBeGreaterThan(0);
+      expect(ctx.sql.value<number>("SELECT count(*) FROM account_identities WHERE project_id=$1 AND provider='microsoft' AND issuer=$2 AND subject=$3", project, canonical.issuer, canonical.subject)).toBe(1);
+      expect(ctx.sql.value<number>("SELECT count(*) FROM accounts WHERE auth_realm_id=$1 AND lower(email)=lower($2)", project, email)).toBe(1);
+    });
+  });
+});
+
+describe("Google account linking (WHSEC-2026-102)", () => {
+  const googleIdentity = (email: string, emailVerified: boolean, subject: string): VerifiedExternalIdentity => ({
+    provider: "google",
+    issuer: "https://accounts.google.com",
+    subject,
+    email,
+    emailVerified,
+    name: "Google user",
+    picture: "",
+    signInProvider: "google",
+    authTime: Math.floor(Date.now() / 1000),
+  });
+
+  it("requires explicit linking for a non-authoritative Google email already in use", async () => {
+    const created = await dev<{ project: { id: string } }>("POST", "/dev/projects", { name: "google-link-denial", databaseMode: "multiTenant" });
+    const project = created.project.id;
+    const email = `${unique("google-victim")}@control.test`;
+    await dev("POST", "/dev/internal/e2e/members", { projectId: project, email, password: PASSWORD, accountOnly: true });
+
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      const ctx = (instance as unknown as { context(): Ctx }).context();
+      ctx.sql.run("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES($1,'google',TRUE,'personal')", project);
+      expect(() => ctx.sql.tx(() => resolveExternalAccount(ctx, project, googleIdentity(email, false, "new-google-subject"))))
+        .toThrow("Sign in with your existing method, then link this provider");
+      expect(ctx.sql.value<number>("SELECT count(*) FROM account_identities WHERE project_id=$1 AND provider='google'", project)).toBe(0);
+
+      const linked = ctx.sql.tx(() => resolveExternalAccount(ctx, project, googleIdentity(email, true, "authoritative-google-subject")));
+      expect(linked.email).toBe(email);
+      expect(ctx.sql.value<number>("SELECT count(*) FROM accounts WHERE auth_realm_id=$1 AND lower(email)=lower($2)", project, email)).toBe(1);
+    });
+  });
+});
+
+describe("non-authoritative provider error privacy (WHSEC-2026-102)", () => {
+  it.each(["microsoft", "google"])("returns the same invite-only outcome for occupied and unused %s emails", async (provider) => {
+    const created = await dev<{ project: { id: string } }>("POST", "/dev/projects", { name: `${provider}-link-privacy`, databaseMode: "multiTenant" });
+    const project = created.project.id;
+    const occupied = `${unique(`${provider}-occupied`)}@control.test`;
+    await dev("POST", "/dev/internal/e2e/members", { projectId: project, email: occupied, password: PASSWORD, accountOnly: true });
+
+    await runInDurableObject(control(), (instance: ControlObject) => {
+      const ctx = (instance as unknown as { context(): Ctx }).context();
+      ctx.sql.run("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES($1,$2,TRUE,'inviteOnly')", project, provider);
+      const identity = (email: string, subject: string): VerifiedExternalIdentity => ({
+        provider,
+        issuer: provider === "google" ? "https://accounts.google.com" : "11111111-1111-4111-8111-111111111111",
+        subject,
+        email,
+        emailVerified: false,
+        name: `${provider} user`,
+        picture: "",
+        signInProvider: provider,
+        authTime: Math.floor(Date.now() / 1000),
+      });
+      const outcome = (email: string, subject: string) => {
+        try {
+          ctx.sql.tx(() => resolveExternalAccount(ctx, project, identity(email, subject)));
+          return "success";
+        } catch (error) {
+          return (error as Error).message;
+        }
+      };
+      expect(outcome(occupied, "occupied-subject")).toBe("invalid arguments: Sign in with your existing method, then link this provider");
+      expect(outcome(`${unique(`${provider}-unused`)}@control.test`, "unused-subject")).toBe("invalid arguments: Sign in with your existing method, then link this provider");
+    });
   });
 });
 

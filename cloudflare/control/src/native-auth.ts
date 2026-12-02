@@ -19,6 +19,7 @@ import {
   revokeFamily,
   sessionResult,
   sessionResultFromDirectory,
+  EXPLICIT_LINK_MESSAGE,
 } from "./sessions";
 import { NOW_MS, blob, str } from "./sql";
 import { constantTimeEqual, nativeSecureToken, sha256, sha256Hex } from "./util";
@@ -378,11 +379,13 @@ async function finishCallback(ctx: Ctx, provider: string, values: Record<string,
     return redirectError(redirectUri, appState, "invalid_provider_identity");
   }
   if (!tokenNonceMatches(idToken, str(row.nonce))) return redirectError(redirectUri, appState, "invalid_provider_identity");
-  if (provider === "microsoft" && identity.email) identity.emailVerified = true;
   let account: AuthAccount;
   try {
     account = ctx.sql.tx(() => resolveExternalAccount(ctx, project, identity));
-  } catch {
+  } catch (cause) {
+    if (cause instanceof Error && cause.message.endsWith(EXPLICIT_LINK_MESSAGE)) {
+      return redirectError(redirectUri, appState, "account_link_required");
+    }
     return redirectError(redirectUri, appState, "account_creation_failed");
   }
   const authCode = nativeSecureToken("authcode");
