@@ -6369,17 +6369,25 @@ export async function create(ctx, args) { assertWorkspaceVisible(args.workspaceI
             assert_eq!(runtime.flush_runtime_errors_for_test().await, 2);
 
             let pool = runtime.inner.pools.pool(&control_url).await.unwrap();
-            let events = sqlx::query("SELECT fingerprint,payload FROM gonvex_error_events WHERE project_id='captured' ORDER BY occurred_at")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+            let events = sqlx::query(
+                "SELECT fingerprint,payload FROM gonvex_error_events WHERE project_id='captured'",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
             assert_eq!(events.len(), 2, "one event per execution");
-            let payload = |index: usize| {
-                events[index]
-                    .get::<sqlx::types::Json<serde_json::Value>, _>("payload")
-                    .0
+            let payload = |command_id: &str| {
+                events
+                    .iter()
+                    .map(|event| {
+                        event
+                            .get::<sqlx::types::Json<serde_json::Value>, _>("payload")
+                            .0
+                    })
+                    .find(|payload| payload["context"]["commandId"] == command_id)
+                    .unwrap_or_else(|| panic!("missing error event for {command_id}"))
             };
-            let first = payload(0);
+            let first = payload("c-1");
             assert_eq!(first["message"], "Workspace 4821 not found", "{first}");
             let stack = first["stack"].as_str().unwrap();
             assert!(stack.contains("Workspace 4821 not found"), "{stack}");
@@ -6394,13 +6402,12 @@ export async function create(ctx, args) { assertWorkspaceVisible(args.workspaceI
                 .as_str()
                 .unwrap()
                 .starts_with("g1:"));
-            assert_eq!(first["context"]["commandId"], "c-1");
             assert_eq!(
                 first["context"]["args"]["shape"],
                 serde_json::json!({"workspaceId":"number"}),
                 "secret keys are scrubbed from the argument shape"
             );
-            assert_eq!(payload(1)["message"], "Workspace 77 not found");
+            assert_eq!(payload("c-2")["message"], "Workspace 77 not found");
             assert_eq!(
                 events[0].get::<String, _>("fingerprint"),
                 events[1].get::<String, _>("fingerprint"),
