@@ -2918,7 +2918,7 @@ struct ErrorGroupUpdate {
     assignee: Option<String>,
     /// With `status: "resolved"`: the release the fix shipped in. Defaults to
     /// the newest release recorded on the group.
-    #[serde(default, rename = "resolvedInRelease")]
+    #[serde(default, rename = "resolvedInRelease", alias = "resolvedRelease")]
     resolved_in_release: Option<String>,
 }
 async fn update_error_group(
@@ -3101,7 +3101,7 @@ async fn load_error_group(
         .map_err(|_| ())
 }
 fn error_group_json(row: sqlx::sqlite::SqliteRow) -> Value {
-    json!({"fingerprint":row.get::<String,_>("fingerprint"),"project":row.get::<String,_>("project_id"),"title":row.get::<String,_>("title"),"culprit":row.get::<String,_>("culprit"),"level":row.get::<String,_>("level"),"status":row.get::<String,_>("status"),"priority":row.get::<String,_>("priority"),"assignee":row.get::<String,_>("assignee"),"firstSeen":row_time(&row,"first_seen"),"lastSeen":row_time(&row,"last_seen"),"count":row.get::<i64,_>("event_count"),"tenants":row.get::<SqlJson<Value>,_>("tenants").0,"releases":row.get::<SqlJson<Value>,_>("releases").0,"environments":row.get::<SqlJson<Value>,_>("environments").0,"accounts":row.get::<SqlJson<Value>,_>("accounts").0,"devices":row.get::<SqlJson<Value>,_>("devices").0,"latest":row.get::<SqlJson<Value>,_>("latest_event").0,"regression":row.get::<bool,_>("regression"),"resolvedRelease":row.try_get::<String,_>("resolved_release").unwrap_or_default()})
+    json!({"fingerprint":row.get::<String,_>("fingerprint"),"project":row.get::<String,_>("project_id"),"title":row.get::<String,_>("title"),"culprit":row.get::<String,_>("culprit"),"level":row.get::<String,_>("level"),"status":row.get::<String,_>("status"),"priority":row.get::<String,_>("priority"),"assignee":row.get::<String,_>("assignee"),"firstSeen":row_time(&row,"first_seen"),"lastSeen":row_time(&row,"last_seen"),"count":row.get::<i64,_>("event_count"),"tenants":row.get::<SqlJson<Value>,_>("tenants").0,"releases":row.get::<SqlJson<Value>,_>("releases").0,"environments":row.get::<SqlJson<Value>,_>("environments").0,"accounts":row.get::<SqlJson<Value>,_>("accounts").0,"devices":row.get::<SqlJson<Value>,_>("devices").0,"latest":row.get::<SqlJson<Value>,_>("latest_event").0,"regression":row.get::<bool,_>("regression"),"resolvedRelease":row.try_get::<String,_>("resolved_release").unwrap_or_default(),"staleReleases":row.try_get::<SqlJson<Value>,_>("stale_releases").map(|value| value.0).unwrap_or_else(|_| json!([]))})
 }
 fn project_header_or_query(headers: &HeaderMap, query: &str) -> String {
     if query.trim().is_empty() {

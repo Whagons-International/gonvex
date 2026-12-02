@@ -323,87 +323,109 @@ async fn storm_coalescing_keeps_counts_exact() {
     );
 }
 
-#[tokio::test]
-async fn resolved_group_ignores_older_releases_and_reopens_on_newer_ones() {
-    let (_directory, control) = control().await;
-    let failure = entry("tasks.get", "Task 1 not found");
-    let fingerprint = runtime_fingerprint(&failure);
-    persist(&control, vec![failure]).await;
-
-    // Resolve with the default release: the newest one seen on the group.
+async fn resolve(
+    control: &ControlPlane,
+    fingerprint: &str,
+    release: Option<&str>,
+) -> sqlx::sqlite::SqliteRow {
     let mut transaction = control.begin_control_transaction(false).await.unwrap();
     let row = update_error_group(
         transaction.transaction(),
         "project",
-        &fingerprint,
+        fingerprint,
         "resolved",
         "",
         None,
-        None,
+        release,
     )
     .await
     .unwrap()
     .unwrap();
     transaction.commit().await.unwrap();
-    assert_eq!(row.get::<String, _>("resolved_release"), "5.4.90+288d9aa");
+    row
+}
 
-    // Explicit release.
-    let mut transaction = control.begin_control_transaction(false).await.unwrap();
-    update_error_group(
-        transaction.transaction(),
-        "project",
-        &fingerprint,
-        "resolved",
-        "",
-        None,
-        Some("5.4.91"),
+fn failure_from(raw: &str, release: &str, minutes: i64) -> RuntimeErrorEntry {
+    let mut failure = entry("tasks.get", raw);
+    failure.client_release = release.to_owned();
+    failure.occurred_at =
+        Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap() + chrono::Duration::minutes(minutes);
+    failure
+}
+
+#[tokio::test]
+async fn resolved_group_ignores_exact_older_builds_and_reopens_on_any_other() {
+    let (_directory, control) = control().await;
+    // Staging ships many commits as the same version, so only the commit
+    // tells builds apart: aaaaaaa and bbbbbbb report before the fix ships in
+    // ccccccc.
+    persist(
+        &control,
+        vec![failure_from("Task 1 not found", "5.1.60+aaaaaaa", 0)],
     )
-    .await
-    .unwrap();
-    transaction.commit().await.unwrap();
-
-    // A stale client on an older build: counted, group stays resolved.
-    let mut stale = entry("tasks.get", "Task 2 not found");
-    stale.client_release = "5.4.90+288d9aa".to_owned();
-    persist(&control, vec![stale]).await;
-    let row = group(&control, &fingerprint).await;
-    assert_eq!(row.get::<String, _>("status"), "resolved");
-    assert!(!row.get::<bool, _>("regression"));
-    assert_eq!(row.get::<i64, _>("event_count"), 2);
-
-    // The fixed release (or newer) failing again reopens it.
-    let mut current = entry("tasks.get", "Task 3 not found");
-    current.client_release = "5.4.91+abc".to_owned();
-    persist(&control, vec![current]).await;
-    let row = group(&control, &fingerprint).await;
-    assert_eq!(row.get::<String, _>("status"), "unresolved");
-    assert!(row.get::<bool, _>("regression"));
-    assert_eq!(row.get::<String, _>("resolved_release"), "");
-    assert_eq!(row.get::<i64, _>("event_count"), 3);
-
-    // A failure with no release (cron, HTTP) also reopens a resolved group.
-    let mut transaction = control.begin_control_transaction(false).await.unwrap();
-    update_error_group(
-        transaction.transaction(),
-        "project",
-        &fingerprint,
-        "resolved",
-        "",
-        None,
-        Some("5.4.91"),
+    .await;
+    persist(
+        &control,
+        vec![failure_from("Task 2 not found", "5.1.60+bbbbbbb", 10)],
     )
-    .await
-    .unwrap();
-    transaction.commit().await.unwrap();
-    let mut unversioned = entry("tasks.get", "Task 4 not found");
-    unversioned.client_release = String::new();
-    persist(&control, vec![unversioned]).await;
+    .await;
+    let fingerprint = runtime_fingerprint(&failure_from("Task 1 not found", "", 0));
+
+    // Resolving without a release uses the newest one recorded on the group.
+    let row = resolve(&control, &fingerprint, None).await;
+    assert!(!row.get::<String, _>("resolved_release").is_empty());
+
+    let row = resolve(&control, &fingerprint, Some("5.1.60+ccccccc")).await;
+    assert_eq!(row.get::<String, _>("resolved_release"), "5.1.60+ccccccc");
+    assert_eq!(
+        row.get::<Json<Vec<String>>, _>("stale_releases").0,
+        vec!["5.1.60+aaaaaaa".to_owned(), "5.1.60+bbbbbbb".to_owned()]
+    );
+
+    // Stale clients on the exact old builds: counted, group stays resolved.
+    for (index, release) in ["5.1.60+aaaaaaa", "5.1.60+bbbbbbb"].into_iter().enumerate() {
+        persist(
+            &control,
+            vec![failure_from("Task 3 not found", release, 20 + index as i64)],
+        )
+        .await;
+        let row = group(&control, &fingerprint).await;
+        assert_eq!(
+            row.get::<String, _>("status"),
+            "resolved",
+            "{release} reopened the group"
+        );
+        assert!(!row.get::<bool, _>("regression"));
+    }
     assert_eq!(
         group(&control, &fingerprint)
             .await
-            .get::<String, _>("status"),
-        "unresolved"
+            .get::<i64, _>("event_count"),
+        4
     );
+
+    // The fixed build, a newer one, a hash that was never seen, or no
+    // release at all (cron, HTTP) reopens it as a regression.
+    for release in ["5.1.60+ccccccc", "5.1.60+ddddddd", "5.1.59+eeeeeee", ""] {
+        resolve(&control, &fingerprint, Some("5.1.60+ccccccc")).await;
+        persist(
+            &control,
+            vec![failure_from("Task 4 not found", release, 30)],
+        )
+        .await;
+        let row = group(&control, &fingerprint).await;
+        assert_eq!(
+            row.get::<String, _>("status"),
+            "unresolved",
+            "{release:?} must reopen"
+        );
+        assert!(row.get::<bool, _>("regression"));
+        assert_eq!(row.get::<String, _>("resolved_release"), "");
+        assert_eq!(
+            row.get::<Json<Vec<String>>, _>("stale_releases").0,
+            Vec::<String>::new()
+        );
+    }
 }
 
 #[tokio::test]

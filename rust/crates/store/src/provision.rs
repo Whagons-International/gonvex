@@ -201,6 +201,11 @@ const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
         "resolved_release",
         "TEXT NOT NULL DEFAULT ''",
     ),
+    (
+        "gonvex_error_groups",
+        "stale_releases",
+        "JSON NOT NULL DEFAULT '[]'",
+    ),
     ("gonvex_runtime_tenants", "deleted_at", "INTEGER"),
     ("gonvex_runtime_tenants", "deletion_idempotency_key", "TEXT"),
     (
