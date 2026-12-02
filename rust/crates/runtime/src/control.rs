@@ -5141,9 +5141,9 @@ mod tests {
                 email: "victim@example.test".into(),
                 email_verified: true,
                 name: "Victim".into(),
-                picture: String::new(),
                 sign_in_provider: "external-oidc".into(),
                 auth_time: Utc::now().timestamp(),
+                ..Default::default()
             },
         )
         .await

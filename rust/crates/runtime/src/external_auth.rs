@@ -37,6 +37,7 @@ pub struct ExternalAuthConfiguration {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub struct VerifiedExternalIdentity {
     pub provider: String,
     pub issuer: String,
