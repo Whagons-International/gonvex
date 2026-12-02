@@ -1,0 +1,16 @@
+all_scopes: false
+checking_base_sha: 600cdab47281ee06313f127f20234102d251954c
+previous_check_retries:
+  - attempt: 1
+    batch_pr_head_sha: 195fc4bbcccbb6284562abc2818cec8b80805e5f
+    batch_pr_number: 618
+previous_failed_batches: []
+pull_requests:
+  - number: 607
+    scopes: []
+  - number: 612
+    scopes: []
+  - number: 606
+    scopes: []
+queue_base_sha: 600cdab47281ee06313f127f20234102d251954c
+scopes: []
