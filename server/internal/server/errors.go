@@ -717,12 +717,17 @@ func (s *Server) handleUpdateErrorGroup(w http.ResponseWriter, r *http.Request) 
 		Priority        string  `json:"priority"`
 		Assignee        *string `json:"assignee"`
 		ResolvedRelease string  `json:"resolvedRelease"`
+		// The v2 runtime's name for the same field.
+		ResolvedInRelease string `json:"resolvedInRelease"`
 	}
 	if json.NewDecoder(r.Body).Decode(&update) != nil {
 		writeJSON(w, 400, map[string]any{"error": "invalid update"})
 		return
 	}
 	groupUpdate := errorGroupUpdate{Status: update.Status, Priority: update.Priority, AssigneeSet: update.Assignee != nil, ResolvedRelease: strings.TrimSpace(update.ResolvedRelease)}
+	if groupUpdate.ResolvedRelease == "" {
+		groupUpdate.ResolvedRelease = strings.TrimSpace(update.ResolvedInRelease)
+	}
 	if update.Assignee != nil {
 		groupUpdate.Assignee = *update.Assignee
 	}

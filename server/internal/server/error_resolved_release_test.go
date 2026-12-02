@@ -72,7 +72,12 @@ func TestResolvedErrorIgnoresOldBuildsAndReopensOnFixedOrNewerBuilds(t *testing.
 		return group.Status, group.Regression
 	}
 	resolve := func(release string) {
-		body, _ := json.Marshal(map[string]string{"status": "resolved", "resolvedRelease": release})
+		// Both field names are accepted; the v2 runtime calls it resolvedInRelease.
+		field := "resolvedRelease"
+		if release == "5.0.2+ccccccc" {
+			field = "resolvedInRelease"
+		}
+		body, _ := json.Marshal(map[string]string{"status": "resolved", field: release})
 		if recorder := send(http.MethodPatch, "/dev/errors/groups/"+fp, string(body)); recorder.Code != http.StatusOK {
 			t.Fatalf("resolve failed: %d %s", recorder.Code, recorder.Body.String())
 		}
