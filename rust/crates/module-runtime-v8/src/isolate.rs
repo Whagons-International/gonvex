@@ -781,7 +781,11 @@ fn op_gonvex_sha256(#[string] input: String) -> String {
 #[op2]
 #[string]
 fn op_gonvex_parse_url(#[string] input: String) -> String {
-    let request: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    parse_url(&input)
+}
+
+fn parse_url(input: &str) -> String {
+    let request: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
     let raw = request
         .get("input")
         .and_then(serde_json::Value::as_str)
@@ -806,6 +810,32 @@ fn op_gonvex_parse_url(#[string] input: String) -> String {
             "hash": value.fragment().map(|fragment| format!("#{fragment}")).unwrap_or_default(),
         }).to_string(),
         Err(error) => serde_json::json!({"error": error.to_string()}).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    fn parse_url(input: &str) -> serde_json::Value {
+        serde_json::from_str(&super::parse_url(
+            &serde_json::json!({ "input": input }).to_string(),
+        ))
+        .expect("URL op should return JSON")
+    }
+
+    #[test]
+    fn nested_blob_url_has_an_opaque_origin_and_parser_stays_available() {
+        let nested = format!("{}https://example.com/path", "blob:".repeat(32));
+        let parsed = parse_url(&nested);
+        assert_eq!(parsed["protocol"], "blob:");
+        assert_eq!(parsed["origin"], "null");
+
+        let ordinary = parse_url("https://example.com/path?query=yes#fragment");
+        assert_eq!(
+            ordinary["href"],
+            "https://example.com/path?query=yes#fragment"
+        );
+        assert_eq!(ordinary["origin"], "https://example.com");
+        assert_eq!(ordinary["protocol"], "https:");
     }
 }
 
