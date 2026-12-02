@@ -30,6 +30,7 @@ type firebaseMembershipCandidate struct {
 	Email          string
 	TenantID       string
 	Active         bool
+	Deleted        bool
 	DeveloperMode  bool
 	DeveloperGhost bool
 	GlobalRoles    json.RawMessage
@@ -83,16 +84,18 @@ func (s *Server) resolveFirebaseTenantMembership(ctx context.Context, projectID 
 		return nil, fmt.Errorf("project database is unavailable")
 	}
 
-	// Candidates are tried in a fixed precedence: exact Firebase subject, then
-	// physical user id, then (for verified emails only) an email match. The
-	// email phase cannot use an index, so it runs only when no subject or id
-	// row is admissible. That yields the same first admissible row as one
-	// combined ordered query, without scanning users on every admission.
-	membership, found, err := s.firstAdmissibleFirebaseCandidate(ctx, store.DB, tenantID, identity, firebaseSubjectCandidates)
+	// An exact Firebase subject or physical-id binding for this tenant is
+	// authoritative even when disabled, deleted, or an unauthorized ghost.
+	// Verified-email fallback is reserved for UID rotation where no exact
+	// binding exists for the requested tenant.
+	membership, found, err := s.authoritativeFirebaseSubjectCandidate(ctx, store.DB, tenantID, identity)
 	if err != nil {
 		return nil, err
 	}
 	if found {
+		if membership == nil {
+			return nil, fmt.Errorf("active tenant membership is required")
+		}
 		return membership, nil
 	}
 	if identity.EmailVerified && strings.TrimSpace(identity.Email) != "" {
@@ -108,6 +111,43 @@ func (s *Server) resolveFirebaseTenantMembership(ctx context.Context, projectID 
 }
 
 type firebaseCandidateLookup func(context.Context, *sql.DB, string, firebaseTokenIdentity) ([]firebaseMembershipCandidate, error)
+
+func (s *Server) authoritativeFirebaseSubjectCandidate(ctx context.Context, db *sql.DB, tenantID string, identity firebaseTokenIdentity) (*firebaseTenantMembership, bool, error) {
+	candidates, err := firebaseSubjectCandidates(ctx, db, tenantID, identity)
+	if err != nil {
+		return nil, false, fmt.Errorf("tenant membership is unavailable")
+	}
+	var selected *firebaseMembershipCandidate
+	for i := range candidates {
+		candidate := &candidates[i]
+		member, membershipErr := firebaseCandidateBelongsToTenant(ctx, db, tenantID, identity.Subject, *candidate)
+		if membershipErr != nil {
+			return nil, false, fmt.Errorf("tenant membership is unavailable")
+		}
+		if !member {
+			continue
+		}
+		if candidate.Deleted || ((!candidate.Active || candidate.DeveloperGhost) && !firebaseCandidateIsVerifiedDeveloper(ctx, db, identity, *candidate)) {
+			return nil, true, nil
+		}
+		if selected == nil {
+			selected = candidate
+		}
+	}
+	if selected == nil {
+		return nil, false, nil
+	}
+	permissions, err := firebaseCandidatePermissions(*selected)
+	if err != nil {
+		return nil, false, fmt.Errorf("tenant permissions are invalid")
+	}
+	return &firebaseTenantMembership{
+		UserID:      selected.ID,
+		FirebaseUID: selected.FirebaseUID,
+		Email:       strings.ToLower(strings.TrimSpace(selected.Email)),
+		Permissions: permissions,
+	}, true, nil
+}
 
 func (s *Server) firstAdmissibleFirebaseCandidate(ctx context.Context, db *sql.DB, tenantID string, identity firebaseTokenIdentity, lookup firebaseCandidateLookup) (*firebaseTenantMembership, bool, error) {
 	candidates, err := lookup(ctx, db, tenantID, identity)
@@ -164,12 +204,13 @@ func (s *Server) requireKnownTenantRelationship(ctx context.Context, projectID s
 const firebaseMembershipCandidateColumns = `
 	SELECT id, COALESCE("firebaseUid", ''), COALESCE(email, ''), COALESCE("tenantId", ''),
 		COALESCE("isActive", TRUE),
+		"deletedAt" IS NOT NULL,
 		COALESCE((to_jsonb(u)->>'developerMode')::boolean, (to_jsonb(u)->>'developer_mode')::boolean, FALSE),
 		COALESCE((to_jsonb(u)->>'isDeveloperGhost')::boolean, (to_jsonb(u)->>'is_developer_ghost')::boolean, FALSE),
 		COALESCE(to_jsonb(u)->'globalRoles', to_jsonb(u)->'global_roles', '[]'::jsonb),
 		COALESCE(to_jsonb(u)->'permissions', '{}'::jsonb)
 	FROM "users" u
-	WHERE "deletedAt" IS NULL`
+	WHERE TRUE`
 
 // firebaseSubjectCandidates returns rows whose Firebase subject or physical id
 // is the token subject, both index lookups, subject matches first.
@@ -180,7 +221,6 @@ func firebaseSubjectCandidates(ctx context.Context, db *sql.DB, tenantID string,
 			CASE WHEN "firebaseUid" = $1 THEN 0 ELSE 1 END,
 			CASE WHEN "tenantId" = $2 THEN 0 ELSE 1 END,
 			id
-		LIMIT 100
 	`, identity.Subject, tenantID)
 }
 
@@ -188,6 +228,7 @@ func firebaseSubjectCandidates(ctx context.Context, db *sql.DB, tenantID string,
 // verified token email. Rows already covered by the subject phase are excluded.
 func firebaseEmailCandidates(ctx context.Context, db *sql.DB, tenantID string, identity firebaseTokenIdentity) ([]firebaseMembershipCandidate, error) {
 	return queryFirebaseMembershipCandidates(ctx, db, firebaseMembershipCandidateColumns+`
+		  AND "deletedAt" IS NULL
 		  AND lower(email) = lower($3)
 		  AND COALESCE("firebaseUid", '') <> $1
 		  AND id <> $1
@@ -213,6 +254,7 @@ func queryFirebaseMembershipCandidates(ctx context.Context, db *sql.DB, query st
 			&candidate.Email,
 			&candidate.TenantID,
 			&candidate.Active,
+			&candidate.Deleted,
 			&candidate.DeveloperMode,
 			&candidate.DeveloperGhost,
 			&candidate.GlobalRoles,
