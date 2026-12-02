@@ -40,7 +40,7 @@ ryu-js = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "regexp", "json", "chrono", "uuid", "bigdecimal"] }
 bigdecimal = "0.4"
-calamine = "0.36.1"
+calamine = { version = "0.38.0", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = "0.8"
 pbkdf2 = "0.12"
