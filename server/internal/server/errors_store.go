@@ -54,6 +54,8 @@ func ensureErrorSchema(ctx context.Context, db telemetrySchemaDB) error {
 			PRIMARY KEY (project_id, fingerprint)
 		)`,
 		`ALTER TABLE gonvex_error_groups ADD COLUMN IF NOT EXISTS level TEXT NOT NULL DEFAULT 'error'`,
+		`ALTER TABLE gonvex_error_groups ADD COLUMN IF NOT EXISTS resolved_release TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE gonvex_error_groups ADD COLUMN IF NOT EXISTS stale_releases JSONB NOT NULL DEFAULT '[]'::jsonb`,
 		`CREATE INDEX IF NOT EXISTS gonvex_error_groups_inbox ON gonvex_error_groups (project_id, status, last_seen DESC)`,
 		// A separate name: redefining an existing index is a no-op under
 		// IF NOT EXISTS, so the level-aware inbox needs its own.
@@ -130,7 +132,8 @@ func (s *Server) persistError(ctx context.Context, event capturedError) (availab
 }
 
 const errorGroupSelect = `SELECT fingerprint, project_id, title, culprit, level, status, priority, assignee,
-	first_seen, last_seen, event_count, tenants, releases, environments, users, devices, latest_event, regression
+	first_seen, last_seen, event_count, tenants, releases, environments, users, devices, latest_event, regression,
+	resolved_release, stale_releases
 	FROM gonvex_error_groups`
 
 type rowScanner interface{ Scan(...any) error }
@@ -139,10 +142,14 @@ func scanErrorGroup(row rowScanner) (*errorGroup, error) {
 	group := &errorGroup{}
 	var firstSeen, lastSeen time.Time
 	var level string
-	var tenants, releases, environments, users, devices, latest []byte
+	var tenants, releases, environments, users, devices, latest, stale []byte
 	if err := row.Scan(&group.Fingerprint, &group.Project, &group.Title, &group.Culprit, &level, &group.Status, &group.Priority, &group.Assignee,
-		&firstSeen, &lastSeen, &group.Count, &tenants, &releases, &environments, &users, &devices, &latest, &group.Regression); err != nil {
+		&firstSeen, &lastSeen, &group.Count, &tenants, &releases, &environments, &users, &devices, &latest, &group.Regression,
+		&group.ResolvedRelease, &stale); err != nil {
 		return nil, err
+	}
+	if len(stale) > 0 {
+		_ = json.Unmarshal(stale, &group.StaleReleases)
 	}
 	group.Level = normalizeErrorLevel(level)
 	group.FirstSeen = firstSeen.UTC().Format(time.RFC3339Nano)
@@ -316,31 +323,90 @@ func (s *Server) updatePersistentErrorGroup(ctx context.Context, project, fp str
 	if err != nil || db == nil {
 		return nil, db != nil, err
 	}
-	result, err := db.ExecContext(ctx, `UPDATE gonvex_error_groups SET
-		status=COALESCE(NULLIF($3,''),status), priority=COALESCE(NULLIF($4,''),priority), assignee=CASE WHEN $5 THEN $6 ELSE assignee END
-		WHERE project_id=$1 AND fingerprint=$2`, project, fp, update.Status, update.Priority, update.AssigneeSet, update.Assignee)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, true, err
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return nil, true, nil
+	defer tx.Rollback()
+	// Same lock as ingestion, so an event arriving now cannot overwrite the update.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, project+":"+fp); err != nil {
+		return nil, true, err
 	}
-	group, _, err := s.persistentErrorGroup(ctx, project, fp)
-	return group, true, err
+	group, err := scanErrorGroup(tx.QueryRowContext(ctx, errorGroupSelect+` WHERE project_id=$1 AND fingerprint=$2`, project, fp))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, true, nil
+	} else if err != nil {
+		return nil, true, err
+	}
+	if update.Status != "" {
+		stale := []string{}
+		if update.Status == "resolved" && update.ResolvedRelease != "" {
+			if stale, err = persistentStaleReleases(ctx, tx, project, update.ResolvedRelease); err != nil {
+				return nil, true, err
+			}
+		}
+		applyGroupStatus(group, update.Status, update.ResolvedRelease, stale)
+	}
+	if update.Priority != "" {
+		group.Priority = update.Priority
+	}
+	if update.AssigneeSet {
+		group.Assignee = update.Assignee
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE gonvex_error_groups SET status=$3, priority=$4, assignee=$5, resolved_release=$6, stale_releases=$7::jsonb
+		WHERE project_id=$1 AND fingerprint=$2`, project, fp, group.Status, group.Priority, group.Assignee, group.ResolvedRelease, encodeJSON(staleList(group))); err != nil {
+		return nil, true, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, true, err
+	}
+	return group, true, nil
+}
+
+// persistentStaleReleases reads when each release of the project first
+// reported anything, across all groups, and keeps those older than fixed.
+func persistentStaleReleases(ctx context.Context, tx *sql.Tx, project, fixed string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT release, min(occurred_at) FROM gonvex_error_events
+		WHERE project_id=$1 AND release<>'' GROUP BY release`, project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	firstSeen := map[string]time.Time{}
+	for rows.Next() {
+		var release string
+		var first time.Time
+		if err := rows.Scan(&release, &first); err != nil {
+			return nil, err
+		}
+		firstSeen[release] = first
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return staleReleasesBefore(firstSeen, fixed), nil
+}
+
+func staleList(group *errorGroup) []string {
+	if group.StaleReleases == nil {
+		return []string{}
+	}
+	return group.StaleReleases
 }
 
 func upsertErrorGroup(ctx context.Context, tx *sql.Tx, group *errorGroup) error {
 	latest, _ := json.Marshal(group.Latest)
 	_, err := tx.ExecContext(ctx, `INSERT INTO gonvex_error_groups
-		(project_id,fingerprint,title,culprit,status,priority,assignee,first_seen,last_seen,event_count,tenants,releases,environments,users,devices,latest_event,regression,level)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::jsonb,$17,$18)
+		(project_id,fingerprint,title,culprit,status,priority,assignee,first_seen,last_seen,event_count,tenants,releases,environments,users,devices,latest_event,regression,level,resolved_release,stale_releases)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::jsonb,$17,$18,$19,$20::jsonb)
 		ON CONFLICT (project_id,fingerprint) DO UPDATE SET title=EXCLUDED.title,culprit=EXCLUDED.culprit,status=EXCLUDED.status,
 		priority=EXCLUDED.priority,assignee=EXCLUDED.assignee,last_seen=EXCLUDED.last_seen,event_count=EXCLUDED.event_count,
 		tenants=EXCLUDED.tenants,releases=EXCLUDED.releases,environments=EXCLUDED.environments,users=EXCLUDED.users,devices=EXCLUDED.devices,
-		latest_event=EXCLUDED.latest_event,regression=EXCLUDED.regression,level=EXCLUDED.level`, group.Project, group.Fingerprint, group.Title, group.Culprit,
+		latest_event=EXCLUDED.latest_event,regression=EXCLUDED.regression,level=EXCLUDED.level,
+		resolved_release=EXCLUDED.resolved_release,stale_releases=EXCLUDED.stale_releases`, group.Project, group.Fingerprint, group.Title, group.Culprit,
 		group.Status, group.Priority, group.Assignee, group.FirstSeen, group.LastSeen, group.Count, encodeJSON(group.Tenants), encodeJSON(group.Releases),
-		encodeJSON(group.Environments), encodeJSON(group.Users), encodeJSON(group.Devices), latest, group.Regression, groupLevel(group))
+		encodeJSON(group.Environments), encodeJSON(group.Users), encodeJSON(group.Devices), latest, group.Regression, groupLevel(group),
+		group.ResolvedRelease, encodeJSON(staleList(group)))
 	return err
 }
 
@@ -366,6 +432,12 @@ func errorUserID(event capturedError) string {
 }
 
 func validateErrorGroupUpdate(update errorGroupUpdate) error {
+	if update.ResolvedRelease != "" && update.Status != "resolved" {
+		return fmt.Errorf("resolvedRelease requires status resolved")
+	}
+	if len(update.ResolvedRelease) > 200 {
+		return fmt.Errorf("invalid resolvedRelease")
+	}
 	if update.Status != "" && update.Status != "unresolved" && update.Status != "resolved" && update.Status != "ignored" {
 		return fmt.Errorf("invalid error status")
 	}

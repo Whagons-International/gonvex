@@ -6,7 +6,7 @@ New runtime log entries record `release` as `runtime@<runtimeBuildVersion()>` an
 
 Release identity is recorded before log persistence. Replaying historical logs does not assign the current deployment to old failures. Existing events with missing context remain incomplete.
 
-Mark a confirmed fix resolved to remove it from the unresolved inbox while retaining history. A new accepted occurrence reopens the group and marks it as a regression, including occurrences on the same release or without a release. Duplicate event IDs do not reopen groups. Ignored groups remain ignored.
+Mark a confirmed fix resolved to remove it from the unresolved inbox while retaining history. A new accepted occurrence reopens the group and marks it as a regression, including occurrences on the same release or without a release. The exception: when the group was resolved with `resolvedRelease` (the exact build containing the fix), occurrences from builds first seen before that build are counted without reopening it. Duplicate event IDs do not reopen groups. Ignored groups remain ignored.
 
 In the dashboard, select individual unresolved groups or use **Select visible**, then **Resolve selected**. Selection applies only to the currently displayed, filtered groups, not the entire project. Changing filters clears the selection. Successful updates leave the unresolved inbox; failed updates remain selected for retry. The Resolved filter retains access to history and the Reopen action.
 

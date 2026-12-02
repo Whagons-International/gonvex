@@ -55,14 +55,58 @@ type errorGroup struct {
 	Users        map[string]int `json:"users"`
 	Devices      map[string]int `json:"devices"`
 	Regression   bool           `json:"regression"`
-	Latest       capturedError  `json:"latest"`
+	// ResolvedRelease is the exact build (version+commit) that contains the
+	// fix. StaleReleases are the builds first seen before it: an occurrence
+	// from one of them is an old client that has not updated, so it is
+	// counted without reopening the group.
+	ResolvedRelease string        `json:"resolvedRelease,omitempty"`
+	StaleReleases   []string      `json:"staleReleases,omitempty"`
+	Latest          capturedError `json:"latest"`
 }
 
 type errorGroupUpdate struct {
-	Status      string
-	Priority    string
-	Assignee    string
-	AssigneeSet bool
+	Status          string
+	Priority        string
+	Assignee        string
+	AssigneeSet     bool
+	ResolvedRelease string
+}
+
+// staleReleasesBefore lists the releases whose first event came before the
+// first event of fixed. A fix build that has reported nothing yet is newer
+// than every release seen so far. Only exact release strings match later.
+func staleReleasesBefore(firstSeen map[string]time.Time, fixed string) []string {
+	cutoff, seen := firstSeen[fixed]
+	stale := []string{}
+	for release, first := range firstSeen {
+		if release != "" && release != fixed && (!seen || first.Before(cutoff)) {
+			stale = append(stale, release)
+		}
+	}
+	sort.Strings(stale)
+	return stale
+}
+
+func (g *errorGroup) isStaleRelease(release string) bool {
+	if release == "" || g.ResolvedRelease == "" {
+		return false
+	}
+	for _, stale := range g.StaleReleases {
+		if stale == release {
+			return true
+		}
+	}
+	return false
+}
+
+// applyGroupStatus records a status change. Resolving with a release keeps
+// the stale builds; any other status change forgets them.
+func applyGroupStatus(group *errorGroup, status, resolvedRelease string, stale []string) {
+	group.Status = status
+	group.ResolvedRelease, group.StaleReleases = "", nil
+	if status == "resolved" && resolvedRelease != "" {
+		group.ResolvedRelease, group.StaleReleases = resolvedRelease, stale
+	}
 }
 
 type errorTracker struct {
@@ -200,6 +244,8 @@ func errorGroupForEvents(base *errorGroup, events []capturedError) *errorGroup {
 	group.Priority = base.Priority
 	group.Assignee = base.Assignee
 	group.Regression = base.Regression
+	group.ResolvedRelease = base.ResolvedRelease
+	group.StaleReleases = base.StaleReleases
 	// Rebuilt from stored payloads, which carry no level before this feature.
 	// The persisted group knows better than the replayed events do.
 	group.Level = base.Level
@@ -215,10 +261,12 @@ func newErrorGroup(event capturedError, fp string, when time.Time) *errorGroup {
 func applyErrorToGroup(group *errorGroup, event capturedError, when time.Time) {
 	// Ingestion deduplicates event IDs before reaching this function. A new
 	// occurrence must reopen a resolved group, including unversioned server
-	// failures and failed fixes within the same deployment.
-	if group.Status == "resolved" {
+	// failures and failed fixes within the same deployment. The one exception
+	// is an occurrence from an exact build older than the fix.
+	if group.Status == "resolved" && !group.isStaleRelease(event.Release) {
 		group.Status = "unresolved"
 		group.Regression = true
+		group.StaleReleases = nil
 	}
 	group.Count++
 	group.LastSeen = when.Format(time.RFC3339Nano)
@@ -665,15 +713,16 @@ func (s *Server) handleErrorGroup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateErrorGroup(w http.ResponseWriter, r *http.Request) {
 	var update struct {
-		Status   string  `json:"status"`
-		Priority string  `json:"priority"`
-		Assignee *string `json:"assignee"`
+		Status          string  `json:"status"`
+		Priority        string  `json:"priority"`
+		Assignee        *string `json:"assignee"`
+		ResolvedRelease string  `json:"resolvedRelease"`
 	}
 	if json.NewDecoder(r.Body).Decode(&update) != nil {
 		writeJSON(w, 400, map[string]any{"error": "invalid update"})
 		return
 	}
-	groupUpdate := errorGroupUpdate{Status: update.Status, Priority: update.Priority, AssigneeSet: update.Assignee != nil}
+	groupUpdate := errorGroupUpdate{Status: update.Status, Priority: update.Priority, AssigneeSet: update.Assignee != nil, ResolvedRelease: strings.TrimSpace(update.ResolvedRelease)}
 	if update.Assignee != nil {
 		groupUpdate.Assignee = *update.Assignee
 	}
@@ -700,7 +749,14 @@ func (s *Server) handleUpdateErrorGroup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if update.Status != "" {
-		group.Status = update.Status
+		firstSeen := map[string]time.Time{}
+		for _, event := range s.errorTracker.eventLog {
+			when := eventTime(event.Timestamp)
+			if first, ok := firstSeen[event.Release]; event.Project == group.Project && (!ok || when.Before(first)) {
+				firstSeen[event.Release] = when
+			}
+		}
+		applyGroupStatus(group, update.Status, groupUpdate.ResolvedRelease, staleReleasesBefore(firstSeen, groupUpdate.ResolvedRelease))
 	}
 	if update.Priority != "" {
 		group.Priority = update.Priority
