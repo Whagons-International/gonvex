@@ -458,12 +458,15 @@ func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
 			('user-disabled', 'tenant-a', 'disabled-subject', 'disabled@example.test', FALSE, FALSE, FALSE, '[]', '{}'),
 			('user-deleted', 'tenant-a', 'deleted-subject', 'deleted@example.test', TRUE, FALSE, FALSE, '[]', '{}'),
 			('user-alias', 'tenant-a', 'legacy-firebase-alias', 'alias@example.test', TRUE, FALSE, FALSE, '["viewer"]', '{}'),
+			('user-tenant-scoped-exact', 'tenant-a', 'tenant-scoped-subject', 'tenant-scoped@example.test', FALSE, FALSE, FALSE, '[]', '{}'),
+			('user-tenant-scoped-alias', 'tenant-a', 'tenant-scoped-legacy', 'tenant-scoped@example.test', TRUE, FALSE, FALSE, '["viewer"]', '{}'),
 			('user-developer', 'tenant-a', 'developer-subject', 'private-profile@example.test', FALSE, TRUE, TRUE, '["developer"]', '{}');
 		UPDATE "users" SET "deletedAt" = 1 WHERE id = 'user-deleted';
 		INSERT INTO "userTenantMap" (id, "tenantId", "firebaseUid", "userId") VALUES
 			('map-disabled', 'tenant-b', 'disabled-subject', 'user-disabled'),
 			('map-deleted', 'tenant-b', 'deleted-subject', 'user-deleted'),
 			('map-alias', 'tenant-b', 'legacy-firebase-alias', 'user-alias'),
+			('map-tenant-scoped-alias', 'tenant-b', 'tenant-scoped-legacy', 'user-tenant-scoped-alias'),
 			('map-developer', 'tenant-b', 'developer-subject', 'user-developer');
 		INSERT INTO "developerEmails" (email) VALUES ('developer@example.test');
 	`); err != nil {
@@ -555,6 +558,15 @@ func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
 	); err == nil {
 		t.Fatal("unverified email alias was admitted to a tenant membership")
 	}
+	tenantScopedClaims := validFirebaseClaims("firebase-project")
+	tenantScopedClaims["sub"] = "tenant-scoped-subject"
+	tenantScopedClaims["email"] = "tenant-scoped@example.test"
+	tenantScopedAlias, err := runtime.authenticateSocketWithState(
+		context.Background(), runtimeProject, "", signer.token(t, tenantScopedClaims), "tenant-b",
+	)
+	if err != nil || tenantScopedAlias.Firebase == nil || tenantScopedAlias.Firebase.MembershipUserID != "user-tenant-scoped-alias" {
+		t.Fatalf("an exact binding in another tenant blocked verified-email rotation for the requested tenant: %#v err=%v", tenantScopedAlias, err)
+	}
 
 	developerClaims := validFirebaseClaims("firebase-project")
 	developerClaims["sub"] = "developer-subject"
@@ -574,28 +586,45 @@ func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
 		t.Fatal("disabled developer was admitted after removal from the explicit allowlist")
 	}
 
-	// The email phase runs only after no subject or id row is admissible. It
-	// must still find a verified-email sibling (case-insensitively) when the
-	// subject's own row is inadmissible, and never outrank an admissible
-	// subject row.
+	// An exact subject or id binding for the requested tenant is authoritative,
+	// even when it has been disabled, deleted, or left as an unauthorized ghost.
+	// None of those states may fall through to an active same-email sibling.
 	if _, err := db.Exec(`
-		INSERT INTO "users" (id, "tenantId", "firebaseUid", email, "isActive", "developerMode", "isDeveloperGhost", "globalRoles", permissions)
+		INSERT INTO "users" (id, "tenantId", "firebaseUid", email, "isActive", "developerMode", "isDeveloperGhost", "deletedAt", "globalRoles", permissions)
 		VALUES
-			('user-precedence-disabled', 'tenant-a', 'precedence-subject', 'precedence@example.test', FALSE, FALSE, FALSE, '[]', '{}'),
-			('user-precedence-email', 'tenant-a', 'precedence-legacy', 'Precedence@Example.test', TRUE, FALSE, FALSE, '["viewer"]', '{}');
+			('user-precedence-disabled', 'tenant-a', 'precedence-subject', 'precedence@example.test', FALSE, FALSE, FALSE, NULL, '[]', '{}'),
+			('user-precedence-email', 'tenant-a', 'precedence-legacy', 'Precedence@Example.test', TRUE, FALSE, FALSE, NULL, '["viewer"]', '{}'),
+			('user-precedence-deleted', 'tenant-a', 'deleted-precedence-subject', 'deleted-precedence@example.test', TRUE, FALSE, FALSE, 1, '[]', '{}'),
+			('user-precedence-deleted-email', 'tenant-a', 'deleted-precedence-legacy', 'Deleted-Precedence@Example.test', TRUE, FALSE, FALSE, NULL, '["viewer"]', '{}'),
+			('user-precedence-ghost', 'tenant-a', 'ghost-precedence-subject', 'ghost-precedence@example.test', TRUE, FALSE, TRUE, NULL, '[]', '{}'),
+			('user-precedence-ghost-email', 'tenant-a', 'ghost-precedence-legacy', 'Ghost-Precedence@Example.test', TRUE, FALSE, FALSE, NULL, '["viewer"]', '{}'),
+			('id-precedence-subject', 'tenant-a', 'id-precedence-old-uid', 'id-precedence@example.test', FALSE, FALSE, FALSE, NULL, '[]', '{}'),
+			('user-precedence-id-email', 'tenant-a', 'id-precedence-legacy', 'Id-Precedence@Example.test', TRUE, FALSE, FALSE, NULL, '["viewer"]', '{}');
 	`); err != nil {
+		t.Fatal(err)
+	}
+	for _, exactBinding := range []struct {
+		subject string
+		email   string
+	}{
+		{subject: "precedence-subject", email: "precedence@example.test"},
+		{subject: "deleted-precedence-subject", email: "deleted-precedence@example.test"},
+		{subject: "ghost-precedence-subject", email: "ghost-precedence@example.test"},
+		{subject: "id-precedence-subject", email: "id-precedence@example.test"},
+	} {
+		claims := validFirebaseClaims("firebase-project")
+		claims["sub"] = exactBinding.subject
+		claims["email"] = exactBinding.email
+		if _, err := runtime.authenticateSocketWithState(context.Background(), runtimeProject, "", signer.token(t, claims), "tenant-a"); err == nil || !strings.Contains(err.Error(), "active tenant membership is required") {
+			t.Fatalf("inadmissible exact binding %q was not authoritatively denied: %v", exactBinding.subject, err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE "users" SET "isActive" = TRUE WHERE id = 'user-precedence-disabled'`); err != nil {
 		t.Fatal(err)
 	}
 	precedenceClaims := validFirebaseClaims("firebase-project")
 	precedenceClaims["sub"] = "precedence-subject"
 	precedenceClaims["email"] = "precedence@example.test"
-	fallback, err := runtime.authenticateSocketWithState(context.Background(), runtimeProject, "", signer.token(t, precedenceClaims), "tenant-a")
-	if err != nil || fallback.Firebase == nil || fallback.Firebase.MembershipUserID != "user-precedence-email" {
-		t.Fatalf("verified email sibling was not admitted after an inadmissible subject row: %#v err=%v", fallback, err)
-	}
-	if _, err := db.Exec(`UPDATE "users" SET "isActive" = TRUE WHERE id = 'user-precedence-disabled'`); err != nil {
-		t.Fatal(err)
-	}
 	preferred, err := runtime.authenticateSocketWithState(context.Background(), runtimeProject, "", signer.token(t, precedenceClaims), "tenant-a")
 	if err != nil || preferred.Firebase == nil || preferred.Firebase.MembershipUserID != "user-precedence-disabled" {
 		t.Fatalf("an admissible subject row did not outrank its email sibling: %#v err=%v", preferred, err)
