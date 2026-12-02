@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use gonvex_protocol::ServerMessage;
 use gonvex_store::{
-    Member, SessionIdentity, TenantSession, TenantTransaction, TransactionAttribution,
+    Member, SessionIdentity, TenantRoute, TenantSession, TenantTransaction, TransactionAttribution,
 };
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
@@ -584,7 +584,7 @@ impl Runtime {
         control: &gonvex_store::ControlPlane,
         connection: &ControlConnection,
         args: &Value,
-        idempotency_key: &str,
+        _idempotency_key: &str,
     ) -> Result<Value, ControlError> {
         let object = exact_object(args, &["memberId", "newPassword"])?;
         let member_id = required_string(object, "memberId")?;
@@ -597,8 +597,7 @@ impl Runtime {
         let caller = tenant(connection)?;
         let recovery_required = || {
             ControlError::InvalidArguments(
-                "this person's login cannot be set by an administrator; ask them to use self-service password reset"
-                    .to_owned(),
+                "this person's login cannot be set by an administrator".to_owned(),
             )
         };
 
@@ -631,7 +630,7 @@ impl Runtime {
         .bind(member_id)
         .fetch_optional(&mut **tenant_tx.transaction())
         .await?
-        .ok_or_else(|| recovery_required())?;
+        .ok_or_else(recovery_required)?;
         let caller_role: String = authority.get("caller_role");
         let target_account: String = authority.get("target_account_id");
         let target_role: String = authority.get("target_role");
@@ -651,21 +650,26 @@ impl Runtime {
         }
 
         let mut directory = control.begin_control_transaction(true).await?;
-        let foreign_tenants = sqlx::query_scalar::<_, String>(
-            r#"SELECT tenant_id FROM gonvex_runtime_tenants
-               WHERE project_id=$1 AND tenant_id<>$2 AND deleted_at IS NULL
-                 AND status NOT IN ('deleted','disabled') ORDER BY tenant_id"#,
+        let foreign_tenants = sqlx::query(
+            r#"SELECT tenant_id,database_url FROM gonvex_runtime_tenants
+               WHERE project_id=$1 AND tenant_id<>$2 ORDER BY tenant_id"#,
         )
         .bind(&connection.project_id)
         .bind(&caller.route.tenant_id)
         .fetch_all(&mut **directory.transaction())
         .await?;
         directory.commit().await?;
-        for tenant_id in foreign_tenants {
-            let foreign_route = control
-                .resolve_tenant(&connection.project_id, &tenant_id)
-                .await
-                .map_err(|_| recovery_required())?;
+        for tenant in foreign_tenants {
+            let tenant_id: String = tenant.get("tenant_id");
+            let database_url: String = tenant.get("database_url");
+            if database_url.trim().is_empty() {
+                return Err(recovery_required());
+            }
+            let foreign_route = TenantRoute {
+                project_id: connection.project_id.clone(),
+                tenant_id,
+                database_url,
+            };
             let mut foreign_tx = control
                 .begin_tenant_transaction(&foreign_route, true)
                 .await
@@ -681,100 +685,10 @@ impl Runtime {
             }
         }
 
-        let subject = control_subject(connection, Authorization::TenantAdmin);
-        let mut transaction = control.begin_control_transaction(false).await?;
-        if let Some(result) = claim_control_idempotency(
-            &mut transaction,
-            &connection.project_id,
-            &subject,
-            idempotency_key,
-            ControlKind::Reducer,
-            "control.accounts.resetMemberPassword",
-        )
-        .await?
-        {
-            transaction.commit().await?;
-            return Ok(result);
-        }
-        let eligibility = sqlx::query(
-            r#"SELECT account.email,
-                      EXISTS(SELECT 1 FROM gonvex_account_passwords password
-                             WHERE password.project_id=$2 AND password.account_id=account.id) AS password_exists,
-                      EXISTS(SELECT 1 FROM account_identities identity
-                             WHERE identity.project_id=$2 AND identity.account_id=account.id) AS identity_exists,
-                      EXISTS(SELECT 1 FROM gonvex_member_login_provisioning provisioning
-                             WHERE provisioning.project_id=$2 AND provisioning.account_id=account.id) AS admin_provisioned,
-                      (EXISTS(SELECT 1 FROM gonvex_runtime_projects project
-                              WHERE project.id=$2 AND lower(project.owner_email)=lower(account.email) AND project.owner_email<>'')
-                       OR EXISTS(SELECT 1 FROM gonvex_project_members developer
-                                 WHERE developer.project_id=$2 AND lower(developer.email)=lower(account.email))) AS project_developer,
-                      EXISTS(SELECT 1 FROM gonvex_auth_membership_invitations invitation
-                             WHERE invitation.project_id=$2 AND invitation.tenant_id<>$3
-                               AND lower(invitation.email)=lower(account.email)
-                               AND invitation.accepted_at IS NULL AND invitation.revoked_at IS NULL) AS foreign_invitation
-               FROM accounts account
-               WHERE account.id=$1 AND account.auth_realm_id=$2 AND account.disabled_at IS NULL"#,
-        )
-        .bind(&target_account)
-        .bind(&connection.project_id)
-        .bind(&caller.route.tenant_id)
-        .fetch_optional(&mut **transaction.transaction())
-        .await?;
-        let Some(eligibility) = eligibility else {
-            return Err(recovery_required());
-        };
-        if eligibility.get::<bool, _>("password_exists")
-            || eligibility.get::<bool, _>("identity_exists")
-            || eligibility.get::<bool, _>("admin_provisioned")
-            || eligibility.get::<bool, _>("project_developer")
-            || eligibility.get::<bool, _>("foreign_invitation")
-        {
-            return Err(recovery_required());
-        }
-        let email: String = eligibility.get("email");
-        if email.is_empty() {
-            return Err(recovery_required());
-        }
-        sqlx::query(
-            "INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash) VALUES($1,$2,$3)",
-        )
-        .bind(&connection.project_id)
-        .bind(&target_account)
-        .bind(hash_password(new_password))
-        .execute(&mut **transaction.transaction())
-        .await?;
-        sqlx::query(
-            r#"INSERT INTO account_identities
-               (project_id,account_id,provider,issuer,subject,email,verified_email,updated_at)
-               VALUES($1,$2,'password',$1,$3,$3,FALSE,CAST(unixepoch('subsec')*1000 AS INTEGER))"#,
-        )
-        .bind(&connection.project_id)
-        .bind(&target_account)
-        .bind(&email)
-        .execute(&mut **transaction.transaction())
-        .await?;
-        sqlx::query(
-            r#"INSERT INTO gonvex_member_login_provisioning
-               (project_id,tenant_id,email,account_id,created_by) VALUES($1,$2,$3,$4,$5)"#,
-        )
-        .bind(&connection.project_id)
-        .bind(&caller.route.tenant_id)
-        .bind(&email)
-        .bind(&target_account)
-        .bind(&caller.identity.account.id)
-        .execute(&mut **transaction.transaction())
-        .await?;
-        let result = serde_json::json!({"updated":true});
-        complete_control_idempotency(
-            &mut transaction,
-            &connection.project_id,
-            &subject,
-            idempotency_key,
-            &result,
-        )
-        .await?;
-        transaction.commit().await?;
-        Ok(result)
+        // This endpoint always targets an existing membership and Account. An
+        // administrator may set a password only while provision_member_login
+        // creates that Account and its credential in one control transaction.
+        Err(recovery_required())
     }
 
     async fn provision_member_login(
@@ -839,16 +753,21 @@ impl Runtime {
             ));
         }
         require_control_writer(&control_tx, "member login provisioning")?;
-        let existing = sqlx::query_scalar::<_, String>(
-            r#"SELECT account.id FROM accounts account
-               WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2)
-               ORDER BY account.id LIMIT 1"#,
+        let ineligible = sqlx::query_scalar::<_, bool>(
+            r#"SELECT
+                 EXISTS(SELECT 1 FROM accounts account
+                        WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2))
+                 OR EXISTS(SELECT 1 FROM gonvex_runtime_projects project
+                           WHERE project.id=$1 AND project.owner_email<>''
+                             AND lower(project.owner_email)=lower($2))
+                 OR EXISTS(SELECT 1 FROM gonvex_project_members developer
+                           WHERE developer.project_id=$1 AND lower(developer.email)=lower($2))"#,
         )
         .bind(&connection.project_id)
         .bind(&email)
-        .fetch_optional(&mut **control_tx.transaction())
+        .fetch_one(&mut **control_tx.transaction())
         .await?;
-        if existing.is_some() {
+        if ineligible {
             return Err(ControlError::InvalidArguments(
                 "this account already exists; invite it instead of provisioning its login"
                     .to_owned(),

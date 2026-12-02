@@ -766,7 +766,7 @@ async fn whsec_2026_101_initial_password_rejects_existing_credentials() {
 
     for (account, key) in [("multi", "reset-multi"), ("external", "reset-external")] {
         let error = reset(account, key).await.unwrap_err().to_string();
-        assert!(error.contains("ask them to use self-service password reset"));
+        assert!(error.contains("this person's login cannot be set by an administrator"));
         let password = sqlx::query_scalar::<_, Option<String>>(
             "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id=$1",
         )
@@ -794,7 +794,7 @@ async fn whsec_2026_101_initial_password_rejects_existing_credentials() {
             .await
             .unwrap_err()
             .to_string()
-            .contains("ask them to use self-service password reset"));
+            .contains("this person's login cannot be set by an administrator"));
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 r#"SELECT (SELECT count(*) FROM gonvex_auth_sessions WHERE account_id=$1 AND revoked_at IS NOT NULL)
@@ -808,16 +808,18 @@ async fn whsec_2026_101_initial_password_rejects_existing_credentials() {
         );
     }
 
-    assert_eq!(
-        reset("single", "reset-single").await.unwrap(),
-        serde_json::json!({"updated":true})
-    );
+    assert!(reset("single", "reset-single")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("this person's login cannot be set by an administrator"));
     assert!(sqlx::query_scalar::<_, String>(
         "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id='single'",
     )
-    .fetch_one(&fixture)
+    .fetch_optional(&fixture)
     .await
-    .is_ok());
+    .unwrap()
+    .is_none());
     assert_eq!(sqlx::query_scalar::<_, i64>(
         r#"SELECT (SELECT count(*) FROM gonvex_auth_sessions WHERE account_id='single' AND revoked_at IS NOT NULL)
                   +(SELECT count(*) FROM gonvex_auth_refresh_tokens WHERE account_id='single' AND revoked_at IS NOT NULL)"#,
@@ -832,7 +834,7 @@ async fn whsec_2026_101_initial_password_rejects_existing_credentials() {
 }
 
 #[tokio::test]
-async fn whsec_2026_101_initial_password_checks_authoritative_relationships_and_current_roles() {
+async fn whsec_2026_101_admin_passwords_are_create_only_and_check_authority() {
     let data = tempfile::tempdir().unwrap();
     let control_url = gonvex_store::database_url(&data.path().join("control.db"));
     let tenant_a_url = gonvex_store::database_url(&data.path().join("tenant-a.db"));
@@ -969,7 +971,7 @@ async fn whsec_2026_101_initial_password_checks_authoritative_relationships_and_
             ).await
             }
         };
-    let recovery = "ask them to use self-service password reset";
+    let recovery = "this person's login cannot be set by an administrator";
     let mut failures = Vec::new();
     for (member, key) in [
         ("existing", "existing"),
@@ -1000,19 +1002,31 @@ async fn whsec_2026_101_initial_password_checks_authoritative_relationships_and_
             ));
         }
     }
-    assert_eq!(
-        reset("initial", "initial").await.unwrap(),
-        serde_json::json!({"updated":true})
+
+    sqlx::query(
+        "UPDATE gonvex_runtime_tenants SET status='disabled' WHERE project_id='project' AND tenant_id='tenant-b'",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    let disabled_foreign = reset("race", "disabled-foreign").await;
+    assert!(
+        disabled_foreign
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains(recovery)),
+        "disabled foreign membership must deny initial password setup: {disabled_foreign:?}"
     );
-    let login = runtime.execute_control_action(
-        &ControlConnection { project_id: "project".into(), ..Default::default() },
-        "control.auth.passwordLogin",
-        &serde_json::json!({"email":"initial@example.test","password":"replacement-password-1"}),
-        "initial-login",
-    ).await.unwrap();
-    assert_eq!(login["activeTenantId"], "tenant-a");
+
+    let passwordless_existing = reset("initial", "initial").await;
+    assert!(
+        passwordless_existing
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains(recovery)),
+        "pre-existing passwordless account must be refused: {passwordless_existing:?}"
+    );
     assert!(failures.is_empty(), "unsafe reset outcomes: {failures:#?}");
-    assert_eq!(login["account"]["emailVerified"], false);
 
     let provisioned = runtime.execute_control_reducer(
         &connection,
@@ -1043,6 +1057,21 @@ async fn whsec_2026_101_initial_password_checks_authoritative_relationships_and_
             "role":"member","permissions":{}
         }),
         "provision-existing",
+    ).await.unwrap_err().to_string().contains("already exists"));
+    sqlx::query(
+        "INSERT INTO gonvex_project_members(project_id,email,name,role) VALUES('project','unclaimed-developer@example.test','Unclaimed Developer','dev')",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    assert!(runtime.execute_control_reducer(
+        &connection,
+        "control.accounts.provisionMemberLogin",
+        &serde_json::json!({
+            "email":"unclaimed-developer@example.test","name":"Developer","password":"provisioned-password-3",
+            "role":"member","permissions":{}
+        }),
+        "provision-developer",
     ).await.unwrap_err().to_string().contains("already exists"));
     runtime.shutdown().await;
     pools.close().await;
