@@ -17,10 +17,10 @@ const (
 type queryCacheDirective struct {
 	ProtocolVersion int    `json:"protocolVersion"`
 	Scope           string `json:"scope"`
-	// SyncScope identifies (project, tenant, user, permissions) without the
-	// code epoch. Sync collections are persisted and resumed under this scope
-	// so a deploy does not invalidate them; correctness across code changes is
-	// guaranteed by the authoritative reconcile that every resume performs.
+	// SyncScope identifies (project, tenant, user identity, permissions)
+	// without the code epoch. Sync collections are persisted and resumed under
+	// this scope so a deploy does not invalidate them. The authoritative
+	// reconcile on every resume preserves correctness across code changes.
 	SyncScope string `json:"syncScope"`
 	Epoch     string `json:"epoch"`
 	MaxAgeMS  int64  `json:"maxAgeMs"`
@@ -53,8 +53,10 @@ func (s *Server) queryCacheDirective(projectID string, tenantID string, caller c
 	})
 
 	userID := "anonymous"
+	userEmail := ""
 	if caller.user != nil && caller.user.ID != "" {
 		userID = caller.user.ID
+		userEmail = caller.user.Email
 	}
 	permissionsHash := hashQueryCacheValue(caller.permissions)
 	scope := hashQueryCacheValue(struct {
@@ -62,6 +64,7 @@ func (s *Server) queryCacheDirective(projectID string, tenantID string, caller c
 		ProjectID       string `json:"projectId"`
 		TenantID        string `json:"tenantId"`
 		UserID          string `json:"userId"`
+		UserEmail       string `json:"userEmail"`
 		PermissionsHash string `json:"permissionsHash"`
 		Epoch           string `json:"epoch"`
 	}{
@@ -69,6 +72,7 @@ func (s *Server) queryCacheDirective(projectID string, tenantID string, caller c
 		ProjectID:       projectID,
 		TenantID:        tenantID,
 		UserID:          userID,
+		UserEmail:       userEmail,
 		PermissionsHash: permissionsHash,
 		Epoch:           epoch,
 	})
@@ -90,8 +94,10 @@ func (s *Server) queryCacheDirective(projectID string, tenantID string, caller c
 // bundle epoch only forces needless full re-hydrations after every deploy.
 func syncVisibilityScope(projectID string, tenantID string, caller callerContext) string {
 	userID := "anonymous"
+	userEmail := ""
 	if caller.user != nil && caller.user.ID != "" {
 		userID = caller.user.ID
+		userEmail = caller.user.Email
 	}
 	return hashQueryCacheValue(struct {
 		ProtocolVersion int    `json:"protocolVersion"`
@@ -99,6 +105,7 @@ func syncVisibilityScope(projectID string, tenantID string, caller callerContext
 		ProjectID       string `json:"projectId"`
 		TenantID        string `json:"tenantId"`
 		UserID          string `json:"userId"`
+		UserEmail       string `json:"userEmail"`
 		PermissionsHash string `json:"permissionsHash"`
 	}{
 		ProtocolVersion: queryCacheProtocolVersion,
@@ -106,6 +113,7 @@ func syncVisibilityScope(projectID string, tenantID string, caller callerContext
 		ProjectID:       projectID,
 		TenantID:        tenantID,
 		UserID:          userID,
+		UserEmail:       userEmail,
 		PermissionsHash: hashQueryCacheValue(caller.permissions),
 	})
 }

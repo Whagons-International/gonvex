@@ -145,9 +145,14 @@ func TestQueryCacheDirectiveIsStableAndScopeSafe(t *testing.T) {
 		user:        caller.user,
 		permissions: map[string]any{"role": "viewer", "tasks:read": true},
 	})
+	otherEmail := server.queryCacheDirective("project-a", "tenant-a", callerContext{
+		user:        &gonvex.User{ID: caller.user.ID, Email: "changed@example.test"},
+		permissions: caller.permissions,
+	})
 	for name, directive := range map[string]*queryCacheDirective{
 		"tenant":      otherTenant,
 		"user":        otherUser,
+		"email":       otherEmail,
 		"permissions": otherPermissions,
 	} {
 		if directive == nil || directive.Scope == first.Scope {
@@ -207,6 +212,10 @@ func TestSyncScopeTracksVisibilityNotBundle(t *testing.T) {
 		"tenant": server.queryCacheDirective("project-a", "tenant-b", caller),
 		"user": server.queryCacheDirective("project-a", "tenant-a", callerContext{
 			user:        &gonvex.User{ID: "user-b"},
+			permissions: caller.permissions,
+		}),
+		"email": server.queryCacheDirective("project-a", "tenant-a", callerContext{
+			user:        &gonvex.User{ID: caller.user.ID, Email: "changed@example.test"},
 			permissions: caller.permissions,
 		}),
 		"permissions": server.queryCacheDirective("project-a", "tenant-a", callerContext{
