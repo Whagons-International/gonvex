@@ -709,6 +709,7 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   filesReadTarget(...args: Parameters<FilesTenantRpc["filesReadTarget"]>) { return this.filePort.filesReadTarget(...args); }
   filesClaimUpload(...args: Parameters<FilesTenantRpc["filesClaimUpload"]>) { return this.filePort.filesClaimUpload(...args); }
   filesReleaseUpload(...args: Parameters<FilesTenantRpc["filesReleaseUpload"]>) { return this.filePort.filesReleaseUpload(...args); }
+  filesCompleteUpload(...args: Parameters<FilesTenantRpc["filesCompleteUpload"]>) { return this.filePort.filesCompleteUpload(...args); }
   filesDownloadTarget(...args: Parameters<FilesTenantRpc["filesDownloadTarget"]>) { return this.filePort.filesDownloadTarget(...args); }
   async recordOverrun(commandId: string, path: string): Promise<"quarantined" | "committed" | "unrelated"> {
     const key = overrunMarkerKey(this.kernel.module?.artifactHash, commandId, path);

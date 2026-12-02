@@ -29,8 +29,11 @@ export class FilesTenant extends DurableObject<Env> implements FilesTenantRpc {
   }
   filesRecordStored(session: FilesSession, stored: StoredObject) { return this.rpc.filesRecordStored(session, stored); }
   filesReadTarget(session: FilesSession, fileId: string) { return this.rpc.filesReadTarget(session, fileId); }
-  filesClaimUpload(key: string) { return this.rpc.filesClaimUpload(key); }
+  filesClaimUpload(key: string, contentType: string, declaredSize: number | undefined) { return this.rpc.filesClaimUpload(key, contentType, declaredSize); }
   filesReleaseUpload(key: string, consumedAt: number) { return this.rpc.filesReleaseUpload(key, consumedAt); }
+  filesCompleteUpload(key: string, consumedAt: number, actualSize: number, contentType: string, checksum: string) {
+    return this.rpc.filesCompleteUpload(key, consumedAt, actualSize, contentType, checksum);
+  }
   filesDownloadTarget(key: string) { return this.rpc.filesDownloadTarget(key); }
 }
 

@@ -6,12 +6,12 @@
 //
 // Bytes never pass through the tenant object. Status codes, bodies and headers
 // are Rust's; the differences are IB1's (README.md).
-import { type FilesConfig, MAX_STORE_BYTES, MAX_UPLOAD_BYTES } from "../../kernel/files/config";
+import type { FilesConfig } from "../../kernel/files/config";
 import { parseObjectKey } from "../../kernel/files/keys";
 import { protectStorageResponse, storageCors } from "../../kernel/files/media";
 import type { FilesTenantRpc } from "../../kernel/files/rpc";
 import { type SignatureScope, verifyProxy } from "../../kernel/files/signing";
-import { UPLOAD_CONSUMED } from "../../kernel/files/tenant-files";
+import { UPLOAD_CONSUMED, UPLOAD_CONTENT_TYPE_MISMATCH, UPLOAD_RESERVATION_UNAVAILABLE, UPLOAD_TOO_LARGE } from "../../kernel/files/tenant-files";
 
 export const STORAGE_PREFIX = "/storage/";
 
@@ -174,43 +174,100 @@ async function download(request: Request, key: string, query: ProxyQuery, now: n
 
 async function upload(request: Request, key: string, query: ProxyQuery, now: number, bucket: R2Bucket, config: FilesConfig, options: StorageRouteOptions): Promise<Response> {
   if (query.upload !== 1 || !await verifyProxy(config.secret, key, query.exp, query.sig, { kind: "upload" }, now)) return text(403, INVALID_SIGNATURE);
-  const contentType = request.headers.get("content-type") ?? "";
   const declared = request.headers.get("content-length");
   const length = declared !== null && /^\d+$/.test(declared) ? Number(declared) : undefined;
-  if (length !== undefined && length > MAX_UPLOAD_BYTES) return text(413, "upload too large");
-  // A body of unknown length is buffered, so it is capped at the `store` limit (a 128 MB isolate); see README.
-  let body: ReadableStream | ArrayBuffer | null = request.body;
-  if (length === undefined) {
-    const buffered = await readCapped(request.body, MAX_STORE_BYTES);
-    if (!buffered) return text(413, "upload too large");
-    body = buffered;
-  }
   const parsed = parseObjectKey(key);
   if (!parsed) return json(409, { error: UPLOAD_CONSUMED });
   const tenant = options.tenant(parsed.tenant);
+  const contentType = request.headers.get("content-type") ?? "";
   let claim;
   try {
-    claim = await tenant.filesClaimUpload(key);
+    claim = await tenant.filesClaimUpload(key, contentType, length);
   } catch (error) {
     return json(502, { error: String((error as Error)?.message ?? error) });
   }
-  if (!claim.ok) return json(claim.error === UPLOAD_CONSUMED ? 409 : 502, { error: claim.error });
+  if (!claim.ok) {
+    if (claim.error === UPLOAD_CONTENT_TYPE_MISMATCH) return json(400, { error: claim.error });
+    if (claim.error === UPLOAD_TOO_LARGE) return text(413, UPLOAD_TOO_LARGE);
+    const conflict = claim.error === UPLOAD_CONSUMED || claim.error === UPLOAD_RESERVATION_UNAVAILABLE;
+    return json(conflict ? 409 : 502, { error: claim.error });
+  }
+  const release = () => tenant.filesReleaseUpload(key, claim.consumedAt).catch(() => undefined);
+  // Unknown-length bodies are buffered before R2 sees a byte. The ticket is
+  // the actual limit; 32 MiB remains only the isolate-safety outer bound.
+  let body: ReadableStream | ArrayBuffer | null = request.body;
+  let bodyOverflowed = false;
+  if (length === undefined) {
+    let buffered: ArrayBuffer | undefined;
+    try {
+      buffered = await readCapped(request.body, claim.maxSize);
+    } catch (error) {
+      await release();
+      return json(502, { error: String((error as Error)?.message ?? error) });
+    }
+    if (!buffered) {
+      await release();
+      return text(413, "upload too large");
+    }
+    body = buffered;
+  } else {
+    // Content-Length is attacker-controlled. Keep the streaming path for
+    // large proxy uploads, but error the source before R2 can atomically
+    // commit a byte beyond the smaller declared/reserved claim.
+    body = cappedStream(request.body, claim.maxSize, () => { bodyOverflowed = true; });
+  }
   let failure: string | undefined;
+  let stored: R2Object | null = null;
   try {
     // `If-None-Match: *` at the store, atomically with the write (storage.rs put_once).
-    const put = await bucket.put(key, body, {
+    stored = await bucket.put(key, body, {
       onlyIf: new Headers({ "if-none-match": "*" }),
-      ...(contentType ? { httpMetadata: { contentType } } : {}),
+      httpMetadata: { contentType: claim.contentType },
     });
-    if (!put) failure = UPLOAD_CONSUMED;
+    if (!stored) failure = UPLOAD_CONSUMED;
   } catch (error) {
     failure = String((error as Error)?.message ?? error);
   }
   if (failure !== undefined) {
-    await tenant.filesReleaseUpload(key, claim.consumedAt).catch(() => undefined);
+    await release();
+    if (bodyOverflowed || failure.includes(UPLOAD_TOO_LARGE)) return text(413, UPLOAD_TOO_LARGE);
     return json(failure === UPLOAD_CONSUMED ? 409 : 502, { error: failure });
   }
+  // Defense in depth for alternate R2 implementations: successful storage
+  // must report a size inside the durable claim before metadata can advance.
+  if (stored!.size > claim.maxSize || stored!.size > claim.reservedSize) {
+    await bucket.delete(key);
+    await release();
+    return text(413, UPLOAD_TOO_LARGE);
+  }
+  try {
+    await tenant.filesCompleteUpload(
+      key, claim.consumedAt, stored!.size, stored!.httpMetadata?.contentType ?? "", stored!.etag.replace(/^"|"$/g, ""),
+    );
+  } catch (error) {
+    // The immutable object exists and the ticket stays consumed. A later
+    // metadata read can still finalize it by HEAD, as before this RPC existed.
+    return json(502, { error: String((error as Error)?.message ?? error) });
+  }
   return json(200, { storageId: key.split("/").pop() ?? "" });
+}
+
+function cappedStream(body: ReadableStream<Uint8Array> | null, limit: number, overflow: () => void): ReadableStream<Uint8Array> | null {
+  if (!body) return null;
+  let total = 0;
+  const capped = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      total += chunk.byteLength;
+      if (total > limit) {
+        overflow();
+      }
+      controller.enqueue(chunk);
+    },
+  });
+  // R2 accepts only a request body or the readable side of a
+  // FixedLengthStream. The counting transform distrusts the request header;
+  // the fixed-length stage keeps the resulting stream eligible for R2.
+  return body.pipeThrough(capped).pipeThrough(new FixedLengthStream(limit));
 }
 
 async function readCapped(body: ReadableStream<Uint8Array> | null, limit: number): Promise<ArrayBuffer | undefined> {
