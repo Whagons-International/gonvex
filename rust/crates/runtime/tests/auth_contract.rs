@@ -598,6 +598,485 @@ async fn internal_e2e_actor_creation_uses_native_auth_and_tenant_admission() {
     drop(data);
 }
 
+#[tokio::test]
+async fn whsec_2026_101_initial_password_rejects_existing_credentials() {
+    let (data, database_url, pools, fixture) = sqlite_fixture("control").await;
+    let control = ControlPlane::connect(&database_url, pools.clone(), BTreeMap::new())
+        .await
+        .unwrap();
+    control
+        .clone()
+        .provision_tenant_database(
+            TenantRoute {
+                project_id: "project".into(),
+                tenant_id: "tenant-a".into(),
+                database_url: database_url.clone(),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','gonvex-native')",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    for (tenant, name) in [("tenant-a", "Tenant A")] {
+        sqlx::query(
+            "INSERT INTO gonvex_runtime_tenants(relationship_id,project_id,tenant_id,name,database_url,status) VALUES($1,'project',$1,$2,$3,'active')",
+        )
+        .bind(tenant)
+        .bind(name)
+        .bind(&database_url)
+        .execute(&fixture)
+        .await
+        .unwrap();
+    }
+    for (account, email) in [
+        ("caller", "caller@example.test"),
+        ("peer", "peer@example.test"),
+        ("single", "single@example.test"),
+        ("multi", "multi@example.test"),
+        ("external", "external@example.test"),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,$1)")
+            .bind(account)
+            .bind(email)
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO members(id,account_id,status,role) VALUES($1,$1,'active',$2)")
+            .bind(account)
+            .bind(if matches!(account, "caller" | "peer") {
+                "owner"
+            } else {
+                "member"
+            })
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO account_tenant_index(account_id,tenant_id,member_id,status) VALUES($1,'tenant-a',$1,'active')",
+        )
+        .bind(account)
+        .execute(&fixture)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO gonvex_auth_sessions(token_hash,project_id,account_id,expires_at) VALUES($1,'project',$2,9999999999999)",
+        )
+        .bind(format!("session-{account}"))
+        .bind(account)
+        .execute(&fixture)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO gonvex_auth_refresh_tokens(token_hash,family_id,project_id,account_id,expires_at) VALUES($1,$2,'project',$3,9999999999999)",
+        )
+        .bind(format!("refresh-{account}"))
+        .bind(format!("family-{account}"))
+        .bind(account)
+        .execute(&fixture)
+        .await
+        .unwrap();
+    }
+    for account in ["multi"] {
+        sqlx::query(
+            "INSERT INTO account_identities(account_id,project_id,provider,issuer,subject) VALUES($1,'project','password','gonvex-native',$1)",
+        )
+        .bind(account)
+        .execute(&fixture)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash) VALUES('project',$1,'old-hash')",
+        )
+        .bind(account)
+        .execute(&fixture)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO account_tenant_index(account_id,tenant_id,member_id,status) VALUES('multi','tenant-b','multi-b','active')",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_identities(account_id,project_id,provider,issuer,subject) VALUES('external','project','external-oidc','https://idp.example.test','external-subject')",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+
+    let identity = SessionIdentity {
+        project_id: "project".into(),
+        account: Account {
+            id: "caller".into(),
+            email: "caller@example.test".into(),
+            email_verified: true,
+            name: "Caller".into(),
+            avatar_url: String::new(),
+            provider: "password".into(),
+        },
+    };
+    let connection = ControlConnection {
+        project_id: "project".into(),
+        identity: Some(identity.clone()),
+        tenant: Some(TenantSession {
+            identity,
+            route: TenantRoute {
+                project_id: "project".into(),
+                tenant_id: "tenant-a".into(),
+                database_url: database_url.clone(),
+            },
+            member: Member {
+                id: "caller".into(),
+                account_id: "caller".into(),
+                status: "active".into(),
+                display_name: "Caller".into(),
+                avatar_url: String::new(),
+                role: "owner".into(),
+                permissions: serde_json::json!({}),
+                membership_revision: 1,
+            },
+            admission_revision: 0,
+            delegation: None,
+            developer_session: None,
+        }),
+        ..ControlConnection::default()
+    };
+    let runtime = Runtime::new(test_config(database_url.clone()));
+    runtime.start().await.unwrap();
+    let reset = |member: &'static str, key: &'static str| {
+        let runtime = &runtime;
+        let connection = &connection;
+        async move {
+            runtime
+                .execute_control_reducer(
+                    connection,
+                    "control.accounts.resetMemberPassword",
+                    &serde_json::json!({"memberId":member,"newPassword":"replacement-password-1"}),
+                    key,
+                )
+                .await
+        }
+    };
+
+    for (account, key) in [("multi", "reset-multi"), ("external", "reset-external")] {
+        let error = reset(account, key).await.unwrap_err().to_string();
+        assert!(error.contains("this person's login cannot be set by an administrator"));
+        let password = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id=$1",
+        )
+        .bind(account)
+        .fetch_optional(&fixture)
+        .await
+        .unwrap()
+        .flatten();
+        assert_eq!(
+            password.as_deref(),
+            (account == "multi").then_some("old-hash")
+        );
+        assert_eq!(sqlx::query_scalar::<_, i64>(
+            r#"SELECT (SELECT count(*) FROM gonvex_auth_sessions WHERE account_id=$1 AND revoked_at IS NOT NULL)
+                      +(SELECT count(*) FROM gonvex_auth_refresh_tokens WHERE account_id=$1 AND revoked_at IS NOT NULL)"#,
+        )
+        .bind(account)
+        .fetch_one(&fixture)
+        .await
+        .unwrap(), 0);
+    }
+
+    for (account, key) in [("caller", "reset-self"), ("peer", "reset-peer")] {
+        assert!(reset(account, key)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("this person's login cannot be set by an administrator"));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                r#"SELECT (SELECT count(*) FROM gonvex_auth_sessions WHERE account_id=$1 AND revoked_at IS NOT NULL)
+                          +(SELECT count(*) FROM gonvex_auth_refresh_tokens WHERE account_id=$1 AND revoked_at IS NOT NULL)"#,
+            )
+            .bind(account)
+            .fetch_one(&fixture)
+            .await
+            .unwrap(),
+            0
+        );
+    }
+
+    assert!(reset("single", "reset-single")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("this person's login cannot be set by an administrator"));
+    assert!(sqlx::query_scalar::<_, String>(
+        "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id='single'",
+    )
+    .fetch_optional(&fixture)
+    .await
+    .unwrap()
+    .is_none());
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        r#"SELECT (SELECT count(*) FROM gonvex_auth_sessions WHERE account_id='single' AND revoked_at IS NOT NULL)
+                  +(SELECT count(*) FROM gonvex_auth_refresh_tokens WHERE account_id='single' AND revoked_at IS NOT NULL)"#,
+    )
+    .fetch_one(&fixture)
+    .await
+    .unwrap(), 0);
+
+    runtime.shutdown().await;
+    pools.close().await;
+    drop(data);
+}
+
+#[tokio::test]
+async fn whsec_2026_101_admin_passwords_are_create_only_and_check_authority() {
+    let data = tempfile::tempdir().unwrap();
+    let control_url = gonvex_store::database_url(&data.path().join("control.db"));
+    let tenant_a_url = gonvex_store::database_url(&data.path().join("tenant-a.db"));
+    let tenant_b_url = gonvex_store::database_url(&data.path().join("tenant-b.db"));
+    let pools = PoolRegistry::new(PoolLimits::default());
+    let control = ControlPlane::connect(&control_url, pools.clone(), BTreeMap::new())
+        .await
+        .unwrap();
+    for (tenant_id, database_url) in [
+        ("tenant-a", tenant_a_url.clone()),
+        ("tenant-b", tenant_b_url.clone()),
+    ] {
+        control
+            .clone()
+            .provision_tenant_database(
+                TenantRoute {
+                    project_id: "project".into(),
+                    tenant_id: tenant_id.into(),
+                    database_url,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let fixture = pools.pool(&control_url).await.unwrap();
+    let tenant_a = pools.pool(&tenant_a_url).await.unwrap();
+    let tenant_b = pools.pool(&tenant_b_url).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','gonvex-native')")
+        .execute(&fixture).await.unwrap();
+    for (tenant_id, database_url) in [
+        ("tenant-a", tenant_a_url.clone()),
+        ("tenant-b", tenant_b_url.clone()),
+    ] {
+        sqlx::query("INSERT INTO gonvex_runtime_tenants(relationship_id,project_id,tenant_id,name,database_url,status) VALUES($1,'project',$1,$1,$2,'active')")
+            .bind(tenant_id).bind(database_url).execute(&fixture).await.unwrap();
+    }
+    let accounts = [
+        ("caller", "caller@example.test", "owner"),
+        ("initial", "initial@example.test", "member"),
+        ("existing", "existing@example.test", "member"),
+        ("developer", "developer@example.test", "member"),
+        ("external", "external@example.test", "member"),
+        ("race", "race@example.test", "member"),
+        ("revoked", "revoked@example.test", "member"),
+        ("pending", "pending@example.test", "member"),
+        ("admin-target", "admin@example.test", "admin"),
+        ("owner-target", "owner@example.test", "owner"),
+        ("system-target", "system@example.test", "systemAdmin"),
+    ];
+    for (account_id, email, role) in accounts {
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,$1)")
+            .bind(account_id)
+            .bind(email)
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO members(id,account_id,status,role) VALUES($1,$1,'active',$2)")
+            .bind(account_id)
+            .bind(role)
+            .execute(&tenant_a)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account_tenant_index(account_id,tenant_id,member_id,status) VALUES($1,'tenant-a',$1,'active')")
+            .bind(account_id).execute(&fixture).await.unwrap();
+    }
+    sqlx::query("INSERT INTO members(id,account_id,status,role) VALUES('race-b','race','active','member'),('revoked-b','revoked','revoked','member')")
+        .execute(&tenant_b).await.unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('existing','project','password','gonvex-native','existing@example.test','existing@example.test',TRUE)")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash) VALUES('project','existing','old-hash')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('external','project','external-oidc','https://idp.example.test','external-subject','external@example.test',TRUE)")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_project_members(project_id,email,name,role) VALUES('project','developer@example.test','Developer','dev')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_auth_membership_invitations(project_id,tenant_id,email) VALUES('project','tenant-b','pending@example.test')")
+        .execute(&fixture).await.unwrap();
+
+    let identity = SessionIdentity {
+        project_id: "project".into(),
+        account: Account {
+            id: "caller".into(),
+            email: "caller@example.test".into(),
+            email_verified: true,
+            name: "Caller".into(),
+            avatar_url: String::new(),
+            provider: "password".into(),
+        },
+    };
+    let connection = ControlConnection {
+        project_id: "project".into(),
+        identity: Some(identity.clone()),
+        tenant: Some(TenantSession {
+            identity,
+            route: TenantRoute {
+                project_id: "project".into(),
+                tenant_id: "tenant-a".into(),
+                database_url: tenant_a_url.clone(),
+            },
+            member: Member {
+                id: "caller".into(),
+                account_id: "caller".into(),
+                status: "active".into(),
+                display_name: "Caller".into(),
+                avatar_url: String::new(),
+                role: "owner".into(),
+                permissions: serde_json::json!({}),
+                membership_revision: 1,
+            },
+            admission_revision: 0,
+            delegation: None,
+            developer_session: None,
+        }),
+        ..ControlConnection::default()
+    };
+    // The socket retains owner, but the authoritative Member has been downgraded.
+    sqlx::query("UPDATE members SET role='admin' WHERE account_id='caller'")
+        .execute(&tenant_a)
+        .await
+        .unwrap();
+    let runtime = Runtime::new(test_config(control_url.clone()));
+    runtime.start().await.unwrap();
+    let reset =
+        |member: &'static str, key: &'static str| {
+            let runtime = &runtime;
+            let connection = &connection;
+            async move {
+                runtime.execute_control_reducer(
+                connection,
+                "control.accounts.resetMemberPassword",
+                &serde_json::json!({"memberId":member,"newPassword":"replacement-password-1"}),
+                key,
+            ).await
+            }
+        };
+    let recovery = "this person's login cannot be set by an administrator";
+    let mut failures = Vec::new();
+    for (member, key) in [
+        ("existing", "existing"),
+        ("developer", "developer"),
+        ("external", "external"),
+        ("race", "projection-race"),
+        ("revoked", "revoked-foreign"),
+        ("pending", "pending-foreign"),
+        ("admin-target", "downgraded-caller"),
+        ("owner-target", "owner-target"),
+        ("system-target", "system-target"),
+    ] {
+        let before = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id=$1",
+        ).bind(member).fetch_optional(&fixture).await.unwrap().flatten();
+        let result = reset(member, key).await;
+        let after = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id=$1",
+        ).bind(member).fetch_optional(&fixture).await.unwrap().flatten();
+        if !result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains(recovery))
+            || after != before
+        {
+            failures.push(format!(
+                "{member}: {result:?}, before={before:?}, after={after:?}"
+            ));
+        }
+    }
+
+    sqlx::query(
+        "UPDATE gonvex_runtime_tenants SET status='disabled' WHERE project_id='project' AND tenant_id='tenant-b'",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    let disabled_foreign = reset("race", "disabled-foreign").await;
+    assert!(
+        disabled_foreign
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains(recovery)),
+        "disabled foreign membership must deny initial password setup: {disabled_foreign:?}"
+    );
+
+    let passwordless_existing = reset("initial", "initial").await;
+    assert!(
+        passwordless_existing
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains(recovery)),
+        "pre-existing passwordless account must be refused: {passwordless_existing:?}"
+    );
+    assert!(failures.is_empty(), "unsafe reset outcomes: {failures:#?}");
+
+    let provisioned = runtime.execute_control_reducer(
+        &connection,
+        "control.accounts.provisionMemberLogin",
+        &serde_json::json!({
+            "email":"provisioned@example.test","name":"Provisioned","password":"provisioned-password-1",
+            "role":"member","permissions":{}
+        }),
+        "provision-new",
+    ).await.unwrap();
+    let provisioned_account = provisioned["accountId"].as_str().unwrap();
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT verified_email FROM account_identities WHERE project_id='project' AND account_id=$1 AND provider='password'",
+    ).bind(provisioned_account).fetch_one(&fixture).await.unwrap());
+    let provisioned_login = runtime.execute_control_action(
+        &ControlConnection { project_id: "project".into(), ..Default::default() },
+        "control.auth.passwordLogin",
+        &serde_json::json!({"email":"provisioned@example.test","password":"provisioned-password-1"}),
+        "provisioned-login",
+    ).await.unwrap();
+    assert_eq!(provisioned_login["activeTenantId"], "tenant-a");
+    assert_eq!(provisioned_login["account"]["emailVerified"], false);
+    assert!(runtime.execute_control_reducer(
+        &connection,
+        "control.accounts.provisionMemberLogin",
+        &serde_json::json!({
+            "email":"existing@example.test","name":"Existing","password":"provisioned-password-2",
+            "role":"member","permissions":{}
+        }),
+        "provision-existing",
+    ).await.unwrap_err().to_string().contains("already exists"));
+    sqlx::query(
+        "INSERT INTO gonvex_project_members(project_id,email,name,role) VALUES('project','unclaimed-developer@example.test','Unclaimed Developer','dev')",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    assert!(runtime.execute_control_reducer(
+        &connection,
+        "control.accounts.provisionMemberLogin",
+        &serde_json::json!({
+            "email":"unclaimed-developer@example.test","name":"Developer","password":"provisioned-password-3",
+            "role":"member","permissions":{}
+        }),
+        "provision-developer",
+    ).await.unwrap_err().to_string().contains("already exists"));
+    runtime.shutdown().await;
+    pools.close().await;
+}
+
 /// Real sign-ins, including directory routing and tenant-local admission, with
 /// only two control connections and two shared SQL slots.
 #[tokio::test]
