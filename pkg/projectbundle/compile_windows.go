@@ -65,6 +65,7 @@ func gonvexHostSymbols() map[string]map[string]reflect.Value {
 			"Nullable":             reflect.ValueOf(gonvex.Nullable),
 			"ReadsEphemeral":       reflect.ValueOf(gonvex.ReadsEphemeral),
 			"WritesEphemeral":      reflect.ValueOf(gonvex.WritesEphemeral),
+			"AccountScoped":        reflect.ValueOf(gonvex.AccountScoped),
 			"OptimisticMutation":   reflect.ValueOf(gonvex.OptimisticMutation),
 			"OptimisticProjection": reflect.ValueOf(gonvex.OptimisticProjection),
 			"EphemeralAPI":         reflect.ValueOf((*gonvex.EphemeralAPI)(nil)),

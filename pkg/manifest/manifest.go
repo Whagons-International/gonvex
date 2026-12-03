@@ -15,11 +15,12 @@ const (
 const NotifySchemaVersion = "16"
 
 type FunctionEntry struct {
-	Kind         FunctionKind         `json:"kind"`
-	Handler      string               `json:"handler"`
-	File         string               `json:"file"`
-	Dependencies FunctionDependencies `json:"dependencies,omitempty"`
-	Sync         *SyncDefinition      `json:"sync,omitempty"`
+	Kind          FunctionKind         `json:"kind"`
+	Handler       string               `json:"handler"`
+	File          string               `json:"file"`
+	AccountScoped bool                 `json:"accountScoped,omitempty"`
+	Dependencies  FunctionDependencies `json:"dependencies,omitempty"`
+	Sync          *SyncDefinition      `json:"sync,omitempty"`
 }
 
 // SyncDefinition describes an entity-shaped, locally materialized collection.

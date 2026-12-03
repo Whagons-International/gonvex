@@ -57,16 +57,44 @@ func (s *Server) authenticateSocketWithState(ctx context.Context, projectID stri
 	// does whenever the project declares Firebase configuration.
 	firebaseProjectID := s.firebaseProjectID(ctx, projectID)
 	appIdentity := func() (socketAuthentication, error) {
-		tenant := tenantIDFromRequest(projectID, requestedTenantID)
-		if requestedTenantID == "" {
-			tenant = tenantIDFromRequest(projectID, currentTenantID)
+		explicitTenant := strings.TrimSpace(requestedTenantID)
+		if explicitTenant == "" {
+			explicitTenant = strings.TrimSpace(currentTenantID)
 		}
+		tenant := tenantIDFromRequest(projectID, explicitTenant)
 		if firebaseProjectID == "" {
 			user, err := s.firebaseIdentityFromToken(ctx, firebaseProjectID, token)
 			if err != nil {
 				return socketAuthentication{}, err
 			}
 			return socketAuthentication{User: user, Permissions: map[string]any{}, ProjectID: projectID, TenantID: tenant}, nil
+		}
+		if explicitTenant == "" {
+			// A client connecting without selecting a tenant (for example on a
+			// landlord origin for tenant discovery or first-organization creation)
+			// must still present a cryptographically verified Firebase token. If
+			// the caller holds an active membership in the default project tenant,
+			// admit them normally; otherwise bind an account-scoped session that
+			// can only invoke functions explicitly marked gonvex.AccountScoped().
+			identity, err := s.authenticateFirebaseAccount(ctx, projectID, token)
+			if err != nil {
+				return socketAuthentication{}, err
+			}
+			user := &gonvex.User{ID: identity.Subject, Email: identity.Email}
+			if membership, err := s.resolveFirebaseTenantMembership(ctx, projectID, tenant, *identity); err == nil && membership != nil {
+				return socketAuthentication{
+					User: user, Permissions: membership.Permissions, ProjectID: projectID, TenantID: tenant,
+					Firebase: &firebaseSocketAuthContext{
+						Subject: identity.Subject, MembershipUserID: membership.UserID, ExpiresAt: identity.ExpiresAt,
+					},
+				}, nil
+			}
+			return socketAuthentication{
+				User: user, Permissions: map[string]any{}, ProjectID: projectID, TenantID: tenant,
+				Firebase: &firebaseSocketAuthContext{
+					Subject: identity.Subject, AccountScoped: true, ExpiresAt: identity.ExpiresAt,
+				},
+			}, nil
 		}
 		identity, membership, err := s.authenticateFirebaseTenant(ctx, projectID, tenant, token)
 		if err != nil {

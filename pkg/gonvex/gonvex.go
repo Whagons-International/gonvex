@@ -35,14 +35,15 @@ type App struct {
 }
 
 type Function struct {
-	Path         string
-	Kind         FunctionKind
-	Public       bool
-	Dependencies FunctionDependencies
-	Handler      any
-	ArgType      reflect.Type
-	ResultType   reflect.Type
-	Sync         *SyncDefinition
+	Path          string
+	Kind          FunctionKind
+	Public        bool
+	AccountScoped bool
+	Dependencies  FunctionDependencies
+	Handler       any
+	ArgType       reflect.Type
+	ResultType    reflect.Type
+	Sync          *SyncDefinition
 
 	handlerValue reflect.Value
 }
@@ -354,6 +355,12 @@ func (o *writeOption) applyFunctionOption(target *FunctionDependencies) {
 
 type shareByPermissionsOption struct{}
 
+type accountScopedOption struct{}
+
+type functionFlagOption interface {
+	applyFunctionFlag(*Function)
+}
+
 type readsEphemeralOption struct{}
 
 type writesEphemeralOption struct{}
@@ -384,6 +391,20 @@ func ShareByPermissions() FunctionOption { return shareByPermissionsOption{} }
 
 func (shareByPermissionsOption) applyFunctionOption(target *FunctionDependencies) {
 	target.ShareByPermissions = true
+}
+
+// AccountScoped marks a Query, Mutation, Action, or HTTP handler as operating
+// on the authenticated caller's account/landlord scope rather than a single
+// tenant's data. When a Firebase-authenticated client connects without
+// selecting a tenant, only AccountScoped functions may execute on that socket;
+// Sync subscriptions and non-AccountScoped functions still require an active
+// tenant membership.
+func AccountScoped() FunctionOption { return accountScopedOption{} }
+
+func (accountScopedOption) applyFunctionOption(*FunctionDependencies) {}
+
+func (accountScopedOption) applyFunctionFlag(target *Function) {
+	target.AccountScoped = true
 }
 
 type shareByVisibilityOption struct{ resolver string }
@@ -838,6 +859,9 @@ func (a *App) registerWithVisibility(kind FunctionKind, path string, handler any
 	for _, option := range options {
 		if option != nil {
 			option.applyFunctionOption(&function.Dependencies)
+			if flagOption, ok := option.(functionFlagOption); ok {
+				flagOption.applyFunctionFlag(&function)
+			}
 		}
 	}
 	a.functions[path] = function
