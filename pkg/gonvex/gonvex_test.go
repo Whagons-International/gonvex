@@ -75,6 +75,27 @@ func TestPublicHTTPRecordsExplicitAnonymousVisibility(t *testing.T) {
 	}
 }
 
+func TestAccountScopedRecordsExplicitFunctionFlag(t *testing.T) {
+	app := NewApp()
+	app.Query("users.myTenants", func(_ *QueryCtx, _ map[string]any) ([]string, error) { return nil, nil }, AccountScoped())
+	app.Query("tasks.list", func(_ *QueryCtx, _ map[string]any) ([]string, error) { return nil, nil })
+	app.Mutation("tenants.create", func(_ *MutationCtx, _ map[string]any) (string, error) { return "ok", nil }, AccountScoped())
+	app.Action("auth.handoff", func(_ *ActionCtx, _ map[string]any) (string, error) { return "ok", nil }, AccountScoped())
+	app.HTTP("/api/internal/dev", func(_ *HTTPContext, _ HTTPRequest) (HTTPResponse, error) {
+		return HTTPResponse{Status: 200}, nil
+	}, Reads("developerEmails"), AccountScoped())
+
+	for _, path := range []string{"users.myTenants", "tenants.create", "auth.handoff", "/api/internal/dev"} {
+		fn, ok := app.Lookup(path)
+		if !ok || !fn.AccountScoped {
+			t.Fatalf("expected %s to be AccountScoped, got %#v", path, fn)
+		}
+	}
+	if fn, ok := app.Lookup("tasks.list"); !ok || fn.AccountScoped {
+		t.Fatalf("ordinary query must default to tenant-scoped, got %#v", fn)
+	}
+}
+
 func TestAppDispatchRejectsUnknownArgFields(t *testing.T) {
 	app := NewApp()
 	app.Query("hello.echo", func(ctx *QueryCtx, args echoArgs) (string, error) {

@@ -30,6 +30,7 @@ func Register(app *gonvex.App) {
   )
   app.Mutation("locations.upsert", UpsertLocation, gonvex.Writes("locations").Columns("tenantId", "userId"))
   app.Mutation("presence.beat", Beat, gonvex.WritesEphemeral())
+  app.Mutation("tenants.create", CreateTenant, gonvex.AccountScoped())
 }
 `,
     );
@@ -67,6 +68,9 @@ func Register(app *gonvex.App) {
     assert.deepEqual(manifest.functions["presence.beat"].dependencies, {
       writesEphemeral: true,
     });
+    assert.equal(manifest.functions["tenants.create"].accountScoped, true);
+    assert.equal(manifest.functions["tenants.create"].dependencies, undefined);
+    assert.equal(manifest.functions["locations.list"].accountScoped, undefined);
   } finally {
     rmSync(project, { recursive: true, force: true });
   }

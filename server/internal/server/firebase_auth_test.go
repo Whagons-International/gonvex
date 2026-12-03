@@ -577,6 +577,21 @@ func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
 	if err != nil || developer.ID != "developer-subject" || developer.Email != "developer@example.test" {
 		t.Fatalf("explicit whitelisted developer exception was not preserved: user=%#v err=%v", developer, err)
 	}
+	firstVisitDeveloperClaims := validFirebaseClaims("firebase-project")
+	firstVisitDeveloperClaims["sub"] = "new-developer-subject"
+	firstVisitDeveloperClaims["email"] = "developer@example.test"
+	firstVisitDeveloper, _, _, _, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", signer.token(t, firstVisitDeveloperClaims), "tenant-b",
+	)
+	if err != nil || firstVisitDeveloper.ID != "new-developer-subject" {
+		t.Fatalf("verified whitelisted developer without prior tenant row was not admitted: user=%#v err=%v", firstVisitDeveloper, err)
+	}
+	firstVisitDeveloperClaims["email_verified"] = false
+	if _, _, _, _, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", signer.token(t, firstVisitDeveloperClaims), "tenant-b",
+	); err == nil {
+		t.Fatal("unverified email matching developerEmails was admitted")
+	}
 	if _, err := db.Exec(`DELETE FROM "developerEmails" WHERE email = 'developer@example.test'`); err != nil {
 		t.Fatal(err)
 	}
@@ -584,6 +599,12 @@ func TestFirebaseTenantAdmissionRequiresLiveExplicitMembership(t *testing.T) {
 		context.Background(), runtimeProject, "", signer.token(t, developerClaims), "tenant-b",
 	); err == nil {
 		t.Fatal("disabled developer was admitted after removal from the explicit allowlist")
+	}
+	firstVisitDeveloperClaims["email_verified"] = true
+	if _, _, _, _, err := runtime.authenticateSocket(
+		context.Background(), runtimeProject, "", signer.token(t, firstVisitDeveloperClaims), "tenant-b",
+	); err == nil {
+		t.Fatal("first-visit developer was admitted after removal from developerEmails")
 	}
 
 	// An exact subject or id binding for the requested tenant is authoritative,
@@ -1022,5 +1043,240 @@ func TestSharedQueryDeliveryRevalidatesOncePerConnectionBeforeFanout(t *testing.
 	}
 	if frame.Type != "query.fanout" || frame.QueryType != "query.result" || len(frame.IDs) != 2 {
 		t.Fatalf("fanout frame = %#v", frame)
+	}
+}
+
+func TestFirebaseAccountScopedSocketAllowsOnlyAccountScopedFunctions(t *testing.T) {
+	signer := newFirebaseTestSigner(t)
+	runtime := New(config.Config{
+		RequireAuth:       true,
+		FirebaseProjectID: "firebase-project",
+		FirebaseJWKSURL:   signer.jwks.URL,
+		QueryCacheEnabled: true,
+	})
+	runtime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, _ firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		return nil, fmt.Errorf("active tenant membership is required")
+	}
+
+	app := gonvex.NewApp()
+	app.Query("users.myTenants", func(ctx *gonvex.QueryCtx, _ map[string]any) (map[string]any, error) {
+		return map[string]any{"userId": ctx.User.ID, "email": ctx.User.Email}, nil
+	}, gonvex.AccountScoped())
+	app.Query("tasks.list", func(_ *gonvex.QueryCtx, _ map[string]any) ([]string, error) {
+		return []string{"secret-task"}, nil
+	})
+	app.Mutation("tenants.create", func(ctx *gonvex.MutationCtx, _ map[string]any) (map[string]any, error) {
+		return map[string]any{"creator": ctx.User.ID}, nil
+	}, gonvex.AccountScoped())
+	app.Mutation("tasks.create", func(_ *gonvex.MutationCtx, _ map[string]any) (string, error) {
+		return "should-not-run", nil
+	})
+	app.Action("auth.createCustomToken", func(ctx *gonvex.ActionCtx, _ map[string]any) (map[string]any, error) {
+		return map[string]any{"uid": ctx.User.ID}, nil
+	}, gonvex.AccountScoped())
+	app.Action("tasks.bulkDelete", func(_ *gonvex.ActionCtx, _ map[string]any) (string, error) {
+		return "should-not-run", nil
+	})
+	runtime.app = app
+
+	claims := validFirebaseClaims("firebase-project")
+	claims["sub"] = "first-time-user"
+	claims["email"] = "founder@example.test"
+	token := signer.token(t, claims)
+
+	// Explicitly selecting a tenant still rejects a caller without membership.
+	if _, err := runtime.authenticateSocketWithState(context.Background(), "project-a", "", token, "tenant-b"); err == nil {
+		t.Fatal("tenant-scoped auth succeeded without tenant membership")
+	}
+	// Invalid or expired tokens are still rejected on tenantless sockets.
+	expiredClaims := validFirebaseClaims("firebase-project")
+	expiredClaims["exp"] = time.Now().Add(-time.Minute).Unix()
+	if _, err := runtime.authenticateSocketWithState(context.Background(), "project-a", "", signer.token(t, expiredClaims), ""); err == nil {
+		t.Fatal("expired Firebase token authenticated account-scoped socket")
+	}
+
+	// Connecting without selecting a tenant authenticates in account-scoped mode.
+	connection, peer := newSyncReadyTestConnection(t, false)
+	connection.server = runtime
+	connection.project = "project-a"
+	connection.tenant = "project-a"
+	connection.tenantPinned = false
+
+	readFrame := func() serverMessage {
+		t.Helper()
+		if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var frame serverMessage
+		if err := peer.ReadJSON(&frame); err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+
+	connection.handle(context.Background(), clientMessage{Type: "auth", ID: "auth-1", Project: "project-a", Token: token})
+	authFrame := readFrame()
+	if authFrame.Type != "auth.result" {
+		t.Fatalf("expected account-scoped auth.result, got %#v", authFrame)
+	}
+	if !connection.isFirebaseAccountScoped() {
+		t.Fatal("expected connection to be marked account-scoped")
+	}
+	if connection.currentCacheScope() != "" {
+		t.Fatalf("account-scoped socket must not receive tenant queryCache scope, got %q", connection.currentCacheScope())
+	}
+
+	// Tenant-scoped query, mutation, action, and sync must all be rejected.
+	connection.handle(context.Background(), clientMessage{Type: "query.subscribe", ID: "q-secret", Path: "tasks.list"})
+	if frame := readFrame(); frame.Type != "query.error" || frame.ID != "q-secret" || !strings.Contains(frame.Error, "active tenant membership is required") {
+		t.Fatalf("non-account-scoped query was not rejected: %#v", frame)
+	}
+	connection.handle(context.Background(), clientMessage{Type: "mutation.call", ID: "m-secret", Path: "tasks.create"})
+	if frame := readFrame(); frame.Type != "mutation.error" || frame.ID != "m-secret" || !strings.Contains(frame.Error, "active tenant membership is required") {
+		t.Fatalf("non-account-scoped mutation was not rejected: %#v", frame)
+	}
+	connection.handle(context.Background(), clientMessage{Type: "action.call", ID: "a-secret", Path: "tasks.bulkDelete"})
+	if frame := readFrame(); frame.Type != "action.error" || frame.ID != "a-secret" || !strings.Contains(frame.Error, "active tenant membership is required") {
+		t.Fatalf("non-account-scoped action was not rejected: %#v", frame)
+	}
+	connection.handle(context.Background(), clientMessage{Type: "sync.open", ID: "s-secret", Path: "sync.tasks"})
+	if frame := readFrame(); frame.Type != "sync.error" || frame.ID != "s-secret" || !strings.Contains(frame.Error, "active tenant membership is required") {
+		t.Fatalf("sync.open was not rejected on account-scoped socket: %#v", frame)
+	}
+	connection.handle(context.Background(), clientMessage{
+		Type:  "sync.openMany",
+		Opens: []syncOpenRequest{{ID: "s-batch-1", Path: "sync.tasks"}, {ID: "s-batch-2", Path: "sync.users"}},
+	})
+	for _, wantID := range []string{"s-batch-1", "s-batch-2"} {
+		if frame := readFrame(); frame.Type != "sync.error" || frame.ID != wantID || !strings.Contains(frame.Error, "active tenant membership is required") {
+			t.Fatalf("sync.openMany item %s was not rejected: %#v", wantID, frame)
+		}
+	}
+
+	// Mixed batches reject tenant-scoped entries while permitting account-scoped entries.
+	connection.handle(context.Background(), clientMessage{
+		Type: "mutation.callMany",
+		Calls: []mutationCallRequest{
+			{ID: "m-batch-secret", Path: "tasks.create"},
+			{ID: "m-batch-allowed", Path: "tenants.create"},
+		},
+	})
+	if frame := readFrame(); frame.Type != "mutation.error" || frame.ID != "m-batch-secret" {
+		t.Fatalf("expected batch tenant mutation error first, got %#v", frame)
+	}
+	if frame := readFrame(); frame.Type != "mutation.result" || frame.ID != "m-batch-allowed" {
+		t.Fatalf("expected account-scoped mutation result, got %#v", frame)
+	}
+
+	// Account-scoped query and action execute with the verified Firebase user.
+	connection.handle(context.Background(), clientMessage{Type: "query.subscribe", ID: "q-allowed", Path: "users.myTenants"})
+	if frame := readFrame(); frame.Type != "query.result" || frame.ID != "q-allowed" {
+		t.Fatalf("expected account-scoped query result, got %#v", frame)
+	}
+	connection.handle(context.Background(), clientMessage{Type: "action.call", ID: "a-allowed", Path: "auth.createCustomToken"})
+	if frame := readFrame(); frame.Type != "action.result" || frame.ID != "a-allowed" {
+		t.Fatalf("expected account-scoped action result, got %#v", frame)
+	}
+
+	// Downgrading from a tenant-member socket to an account-scoped socket drops
+	// existing tenant-only subscriptions.
+	connection.mu.Lock()
+	connection.subs["q-carried-over"] = querySubscription{
+		conn: connection, id: "q-carried-over", project: "project-a", tenant: "tenant-a", path: "tasks.list",
+		caller: callerContext{user: &gonvex.User{ID: "first-time-user"}}, token: newSubscriptionToken(),
+	}
+	connection.firebaseAuth = &firebaseSocketAuthContext{
+		Subject: "first-time-user", MembershipUserID: "member-1", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	connection.mu.Unlock()
+	connection.handle(context.Background(), clientMessage{Type: "auth", ID: "auth-2", Project: "project-a", Token: token})
+	sawDropped := false
+	sawAuth := false
+	for i := 0; i < 4 && (!sawDropped || !sawAuth); i++ {
+		frame := readFrame()
+		if frame.Type == "query.error" && frame.ID == "q-carried-over" && strings.Contains(frame.Error, "active tenant membership is required") {
+			sawDropped = true
+		}
+		if frame.Type == "auth.result" && frame.ID == "auth-2" {
+			sawAuth = true
+		}
+	}
+	if !sawDropped || !sawAuth {
+		t.Fatalf("expected tenant-only subscription to be dropped on downgrade to account-scoped auth (dropped=%v auth=%v)", sawDropped, sawAuth)
+	}
+}
+
+func TestFirebaseHTTPAccountScopedAndPublicInvitationAcceptance(t *testing.T) {
+	signer := newFirebaseTestSigner(t)
+	runtime := New(config.Config{
+		RequireAuth:       true,
+		FirebaseProjectID: "firebase-project",
+		FirebaseJWKSURL:   signer.jwks.URL,
+	})
+	runtime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, _ firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		return nil, fmt.Errorf("active tenant membership is required")
+	}
+
+	app := gonvex.NewApp()
+	app.HTTP("/api/v1/tenant-only", func(ctx *gonvex.HTTPContext, _ gonvex.HTTPRequest) (gonvex.HTTPResponse, error) {
+		return gonvex.HTTPResponse{Status: http.StatusOK, Body: []byte(ctx.User.ID)}, nil
+	})
+	app.HTTP("/api/internal/account-only", func(ctx *gonvex.HTTPContext, _ gonvex.HTTPRequest) (gonvex.HTTPResponse, error) {
+		return gonvex.HTTPResponse{Status: http.StatusOK, Body: []byte(ctx.User.ID + ":" + ctx.User.Email)}, nil
+	}, gonvex.AccountScoped())
+	app.PublicHTTP("/api/public/invitation/accept", func(ctx *gonvex.HTTPContext, _ gonvex.HTTPRequest) (gonvex.HTTPResponse, error) {
+		if ctx.User == nil {
+			return gonvex.HTTPResponse{Status: http.StatusUnauthorized}, nil
+		}
+		return gonvex.HTTPResponse{Status: http.StatusOK, Body: []byte(ctx.TenantID + ":" + ctx.User.ID)}, nil
+	})
+	runtime.app = app
+
+	claims := validFirebaseClaims("firebase-project")
+	claims["sub"] = "invited-user"
+	claims["email"] = "invited@example.test"
+	token := signer.token(t, claims)
+
+	// Protected non-AccountScoped HTTP route without membership must return 401.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tenant-only?project=project-a", nil)
+	req.Header.Set("authorization", "Bearer "+token)
+	res := httptest.NewRecorder()
+	runtime.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("tenant-only HTTP without membership returned %d %s, want 401", res.Code, res.Body.String())
+	}
+
+	// Protected AccountScoped HTTP route with tenantless verified Firebase token must succeed.
+	req = httptest.NewRequest(http.MethodPost, "/api/internal/account-only?project=project-a", nil)
+	req.Header.Set("authorization", "Bearer "+token)
+	res = httptest.NewRecorder()
+	runtime.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK || res.Body.String() != "invited-user:invited@example.test" {
+		t.Fatalf("account-only HTTP returned %d %q", res.Code, res.Body.String())
+	}
+
+	// PublicHTTP with a known tenant and valid Firebase token authenticates the
+	// verified caller even before tenant membership exists, while rejecting
+	// unknown tenants and forged JWTs.
+	publicFn, _ := app.Lookup("/api/public/invitation/accept")
+	tenantRuntime := New(config.Config{
+		RequireAuth:       true,
+		FirebaseProjectID: "firebase-project",
+		FirebaseJWKSURL:   signer.jwks.URL,
+		ProjectDatabases:  map[string]string{"project-a": "postgres://unused/project_a"},
+		TenantDatabases:   map[string]string{"project-a:tenant-a": "postgres://unused/tenant_a"},
+	})
+	tenantRuntime.firebaseMembershipLookup = func(_ context.Context, _ string, _ string, _ firebaseTokenIdentity) (*firebaseTenantMembership, error) {
+		return nil, fmt.Errorf("active tenant membership is required")
+	}
+	auth, err := tenantRuntime.authenticateRegisteredHTTP(context.Background(), "project-a", "tenant-a", token, publicFn)
+	if err != nil || auth.User == nil || auth.User.ID != "invited-user" || auth.TenantID != "tenant-a" {
+		t.Fatalf("public invitation accept auth = %#v err=%v", auth, err)
+	}
+	if _, err := tenantRuntime.authenticateRegisteredHTTP(context.Background(), "project-a", "tenant-unknown", token, publicFn); err == nil || !strings.Contains(err.Error(), "not related") {
+		t.Fatalf("expected unknown tenant rejection, got %v", err)
+	}
+	if _, err := tenantRuntime.authenticateRegisteredHTTP(context.Background(), "project-a", "tenant-a", token+"corrupted", publicFn); err == nil {
+		t.Fatal("expected forged JWT rejection on public invitation accept")
 	}
 }

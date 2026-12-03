@@ -15,6 +15,7 @@ type FunctionEntry = {
   kind: FunctionKind;
   handler: string;
   file: string;
+  accountScoped?: boolean;
   dependencies?: FunctionDependencies;
   sync?: SyncDefinition;
 };
@@ -1287,10 +1288,14 @@ async function parseRegistrations(root: string, file: string) {
     const openParen = source.indexOf("(", match.index);
     const closeParen = findClosingParen(source, openParen);
     if (openParen >= 0 && closeParen > openParen) {
-      const dependencies = parseFunctionDependencies(source.slice(openParen + 1, closeParen));
+      const callBody = source.slice(openParen + 1, closeParen);
+      if (/(?:gonvex\.)?AccountScoped\s*\(\s*\)/.test(callBody)) {
+        entry.accountScoped = true;
+      }
+      const dependencies = parseFunctionDependencies(callBody);
       if (Object.keys(dependencies).length > 0) entry.dependencies = dependencies;
       if (match[1] === "Sync") {
-        entry.sync = parseSyncDefinition(source.slice(openParen + 1, closeParen));
+        entry.sync = parseSyncDefinition(callBody);
       }
     }
     entries[match[2]!] = entry;

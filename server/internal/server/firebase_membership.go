@@ -21,6 +21,7 @@ type firebaseTenantMembership struct {
 type firebaseSocketAuthContext struct {
 	Subject          string
 	MembershipUserID string
+	AccountScoped    bool
 	ExpiresAt        time.Time
 }
 
@@ -37,23 +38,31 @@ type firebaseMembershipCandidate struct {
 	RawPermissions json.RawMessage
 }
 
-func (s *Server) authenticateFirebaseTenant(ctx context.Context, projectID string, tenantID string, token string) (*firebaseTokenIdentity, *firebaseTenantMembership, error) {
+func (s *Server) authenticateFirebaseAccount(ctx context.Context, projectID string, token string) (*firebaseTokenIdentity, error) {
 	if strings.TrimSpace(token) == "" {
-		return nil, nil, fmt.Errorf("authentication is required")
+		return nil, fmt.Errorf("authentication is required")
 	}
 	firebaseProjectID := s.firebaseProjectID(ctx, projectID)
 	if firebaseProjectID == "" {
-		return nil, nil, fmt.Errorf("Firebase authentication is not configured")
+		return nil, fmt.Errorf("Firebase authentication is not configured")
 	}
 	identity, err := s.verifyFirebaseIDTokenIdentity(ctx, firebaseProjectID, token)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	membership, err := s.resolveFirebaseTenantMembership(ctx, projectID, tenantID, identity)
+	return &identity, nil
+}
+
+func (s *Server) authenticateFirebaseTenant(ctx context.Context, projectID string, tenantID string, token string) (*firebaseTokenIdentity, *firebaseTenantMembership, error) {
+	identity, err := s.authenticateFirebaseAccount(ctx, projectID, token)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &identity, membership, nil
+	membership, err := s.resolveFirebaseTenantMembership(ctx, projectID, tenantID, *identity)
+	if err != nil {
+		return nil, nil, err
+	}
+	return identity, membership, nil
 }
 
 // resolveFirebaseTenantMembership is the legacy Firebase admission boundary.
@@ -105,6 +114,14 @@ func (s *Server) resolveFirebaseTenantMembership(ctx context.Context, projectID 
 		}
 		if found {
 			return membership, nil
+		}
+		if firebaseEmailIsVerifiedDeveloper(ctx, store.DB, identity) {
+			return &firebaseTenantMembership{
+				UserID:      "developer:" + identity.Subject,
+				FirebaseUID: identity.Subject,
+				Email:       strings.ToLower(strings.TrimSpace(identity.Email)),
+				Permissions: map[string]any{"globalRoles": []any{}},
+			}, nil
 		}
 	}
 	return nil, fmt.Errorf("active tenant membership is required")
@@ -276,13 +293,24 @@ func firebaseCandidateIsVerifiedDeveloper(ctx context.Context, db *sql.DB, ident
 	if !candidate.DeveloperMode || candidate.FirebaseUID != identity.Subject || identity.Email == "" {
 		return false
 	}
+	return firebaseDeveloperEmailAllowed(ctx, db, identity.Email)
+}
+
+func firebaseEmailIsVerifiedDeveloper(ctx context.Context, db *sql.DB, identity firebaseTokenIdentity) bool {
+	if !identity.EmailVerified || strings.TrimSpace(identity.Email) == "" {
+		return false
+	}
+	return firebaseDeveloperEmailAllowed(ctx, db, identity.Email)
+}
+
+func firebaseDeveloperEmailAllowed(ctx context.Context, db *sql.DB, email string) bool {
 	var allowed bool
 	if err := db.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM "developerEmails"
 			WHERE lower(email) = lower($1)
 		)
-	`, identity.Email).Scan(&allowed); err != nil {
+	`, email).Scan(&allowed); err != nil {
 		return false
 	}
 	return allowed

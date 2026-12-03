@@ -430,6 +430,10 @@ func parseRegistrations(root string, file string) (map[string]manifest.FunctionE
 			optionStart = 3
 		}
 		for _, option := range call.Args[optionStart:] {
+			if isAccountScopedOption(option) {
+				entry.AccountScoped = true
+				continue
+			}
 			parseDependencyOption(option, &entry.Dependencies)
 		}
 		entries[pathValue] = entry
@@ -540,6 +544,19 @@ func stringLiteral(expression ast.Expr) (string, bool) {
 type dependencyOptionTarget struct {
 	kind  string
 	start int
+}
+
+func isAccountScopedOption(expression ast.Expr) bool {
+	call, ok := expression.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	selector, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	receiver, ok := selector.X.(*ast.Ident)
+	return ok && receiver.Name == "gonvex" && selector.Sel.Name == "AccountScoped"
 }
 
 func parseDependencyOption(expression ast.Expr, dependencies *manifest.FunctionDependencies) dependencyOptionTarget {

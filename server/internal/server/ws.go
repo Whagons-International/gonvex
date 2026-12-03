@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gonvex/gonvex/pkg/gonvex"
+	"github.com/gonvex/gonvex/pkg/manifest"
 	"github.com/gonvex/gonvex/server/internal/data"
 	"github.com/gonvex/gonvex/server/internal/sandbox"
 	"github.com/gorilla/websocket"
@@ -570,6 +571,9 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 		if !c.requireAuth(ctx, "query.error", message.ID) {
 			return
 		}
+		if !c.requireFunctionScope(ctx, "query.error", message.ID, message.Path) {
+			return
+		}
 		c.subscribeQuery(ctx, querySubscribeRequest{
 			ID: message.ID, Path: message.Path, Args: message.Args, CacheRevision: message.CacheRevision,
 		})
@@ -582,6 +586,9 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 			return
 		}
 		for _, subscribe := range message.Subscribes {
+			if !c.requireFunctionScope(ctx, "query.error", subscribe.ID, subscribe.Path) {
+				continue
+			}
 			c.subscribeQuery(ctx, subscribe)
 		}
 	case "query.unsubscribe":
@@ -600,9 +607,19 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 		if !c.requireAuth(ctx, "sync.error", message.ID) {
 			return
 		}
+		if c.isFirebaseAccountScoped() {
+			c.write(serverMessage{Type: "sync.error", ID: message.ID, Path: message.Path, Error: "active tenant membership is required"})
+			return
+		}
 		c.openSync(ctx, message)
 	case "sync.openMany":
 		if !c.requireAuth(ctx, "sync.error", "") {
+			return
+		}
+		if c.isFirebaseAccountScoped() {
+			for _, open := range message.Opens[:min(len(message.Opens), maxBatchedClientRequests)] {
+				c.write(serverMessage{Type: "sync.error", ID: open.ID, Path: open.Path, Error: "active tenant membership is required"})
+			}
 			return
 		}
 		c.openSyncMany(ctx, message.Opens)
@@ -610,6 +627,10 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 		c.closeSync(message.ID)
 	case "mutation.call":
 		if !c.requireAuth(ctx, "mutation.error", message.ID) {
+			c.observeRejectedMutation(ctx, mutationCallRequest{ID: message.ID, Path: message.Path, Args: message.Args})
+			return
+		}
+		if !c.requireFunctionScope(ctx, "mutation.error", message.ID, message.Path) {
 			c.observeRejectedMutation(ctx, mutationCallRequest{ID: message.ID, Path: message.Path, Args: message.Args})
 			return
 		}
@@ -633,10 +654,17 @@ func (c *wsConn) handle(ctx context.Context, message clientMessage) {
 			return
 		}
 		for _, call := range message.Calls {
+			if !c.requireFunctionScope(ctx, "mutation.error", call.ID, call.Path) {
+				c.observeRejectedMutation(ctx, call)
+				continue
+			}
 			c.callMutation(ctx, receivedAt, call)
 		}
 	case "action.call":
 		if !c.requireAuth(ctx, "action.error", message.ID) {
+			return
+		}
+		if !c.requireFunctionScope(ctx, "action.error", message.ID, message.Path) {
 			return
 		}
 		trace := traceFromClient(message.Trace)
@@ -805,6 +833,39 @@ func transactionEntryFromClientTelemetry(project string, tenant string, message 
 	return entry
 }
 
+func (s *Server) functionIsAccountScoped(ctx context.Context, projectID string, path string) bool {
+	if app := s.appForProject(ctx, projectID); app != nil {
+		if function, ok := app.Lookup(path); ok {
+			return function.AccountScoped
+		}
+	}
+	if entry, ok := s.runtime.ManifestForProject(projectID).Functions[path]; ok {
+		return entry.AccountScoped
+	}
+	return false
+}
+
+func (c *wsConn) isFirebaseAccountScoped() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.firebaseAuth != nil && c.firebaseAuth.AccountScoped
+}
+
+func (c *wsConn) requireFunctionScope(ctx context.Context, errorType string, id string, path string) bool {
+	c.mu.Lock()
+	accountScoped := c.firebaseAuth != nil && c.firebaseAuth.AccountScoped
+	project := c.project
+	c.mu.Unlock()
+	if !accountScoped {
+		return true
+	}
+	if c.server.functionIsAccountScoped(ctx, project, path) {
+		return true
+	}
+	c.write(serverMessage{Type: errorType, ID: id, Path: path, Error: "active tenant membership is required"})
+	return false
+}
+
 func (c *wsConn) requireAuth(ctx context.Context, errorType string, id string) bool {
 	requiresAuthentication := c.server.projectRequiresAuthentication(ctx, c.project)
 	c.mu.Lock()
@@ -860,6 +921,27 @@ func (c *wsConn) revalidateAppAuth(ctx context.Context) error {
 			return fmt.Errorf("the Firebase ID token has expired")
 		}
 		if time.Since(checkedAt) < firebaseMembershipRevalidationInterval {
+			return nil
+		}
+		if firebaseAuth.AccountScoped {
+			identity, err := c.server.authenticateFirebaseAccount(ctx, project, token)
+			if err != nil {
+				return err
+			}
+			if identity.Subject != firebaseAuth.Subject {
+				return fmt.Errorf("account identity changed")
+			}
+			c.mu.Lock()
+			if c.authToken != token || c.firebaseAuth == nil ||
+				!c.firebaseAuth.AccountScoped ||
+				c.firebaseAuth.Subject != firebaseAuth.Subject {
+				c.mu.Unlock()
+				return nil
+			}
+			c.user = &gonvex.User{ID: identity.Subject, Email: identity.Email}
+			c.authCheckedAt = time.Now()
+			c.firebaseAuth.ExpiresAt = identity.ExpiresAt
+			c.mu.Unlock()
 			return nil
 		}
 		identity, membership, err := c.server.authenticateFirebaseTenant(ctx, project, tenant, token)
@@ -920,7 +1002,11 @@ func (c *wsConn) applySocketAuthentication(
 	rebindOnSamePrincipal bool,
 ) (*queryCacheDirective, bool) {
 	caller := callerContext{user: authentication.User, permissions: authentication.Permissions}
-	directive := c.server.queryCacheDirective(authentication.ProjectID, authentication.TenantID, caller)
+	newAccountScoped := authentication.Firebase != nil && authentication.Firebase.AccountScoped
+	var directive *queryCacheDirective
+	if !newAccountScoped {
+		directive = c.server.queryCacheDirective(authentication.ProjectID, authentication.TenantID, caller)
+	}
 	cacheScope := ""
 	if directive != nil {
 		cacheScope = directive.Scope
@@ -928,6 +1014,12 @@ func (c *wsConn) applySocketAuthentication(
 	// Sync visibility is a server-side authentication boundary, not a browser
 	// cache feature. Keep it populated even when query caching is disabled.
 	newSyncScope := syncVisibilityScope(authentication.ProjectID, authentication.TenantID, caller)
+	var accountScopedApp *gonvex.App
+	var accountScopedManifest map[string]manifest.FunctionEntry
+	if newAccountScoped {
+		accountScopedApp = c.server.appForProject(ctx, authentication.ProjectID)
+		accountScopedManifest = c.server.runtime.ManifestForProject(authentication.ProjectID).Functions
+	}
 
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
@@ -936,8 +1028,9 @@ func (c *wsConn) applySocketAuthentication(
 		c.mu.Unlock()
 		return directive, false
 	}
+	oldAccountScoped := c.firebaseAuth != nil && c.firebaseAuth.AccountScoped
 	oldSyncScope := syncVisibilityScope(c.project, c.tenant, callerContext{user: c.user, permissions: c.perms})
-	principalChanged := oldSyncScope != newSyncScope
+	principalChanged := oldSyncScope != newSyncScope || oldAccountScoped != newAccountScoped
 	if principalChanged {
 		c.authTransition = true
 		c.authEpoch++
@@ -1002,11 +1095,30 @@ func (c *wsConn) applySocketAuthentication(
 	}
 	oldSubs := make([]querySubscription, 0, len(c.subs))
 	newSubs := make([]querySubscription, 0, len(c.subs))
+	rejectedSubs := make([]querySubscription, 0)
 	if principalChanged || rebindOnSamePrincipal {
 		for id, sub := range c.subs {
 			oldSubs = append(oldSubs, sub)
 			if sub.cancel != nil {
 				sub.cancel()
+			}
+			sub.token.active.Store(false)
+			if newAccountScoped {
+				allowed := false
+				if accountScopedApp != nil {
+					if fn, ok := accountScopedApp.Lookup(sub.path); ok {
+						allowed = fn.AccountScoped
+					} else if entry, ok := accountScopedManifest[sub.path]; ok {
+						allowed = entry.AccountScoped
+					}
+				} else if entry, ok := accountScopedManifest[sub.path]; ok {
+					allowed = entry.AccountScoped
+				}
+				if !allowed {
+					delete(c.subs, id)
+					rejectedSubs = append(rejectedSubs, sub)
+					continue
+				}
 			}
 			subCtx, cancel := context.WithCancel(ctx)
 			sub.ctx = subCtx
@@ -1014,7 +1126,6 @@ func (c *wsConn) applySocketAuthentication(
 			sub.project = authentication.ProjectID
 			sub.tenant = authentication.TenantID
 			sub.caller = caller
-			sub.token.active.Store(false)
 			sub.token = newSubscriptionToken("")
 			sub.cacheScope = cacheScope
 			sub.authEpoch = c.authEpoch
@@ -1026,6 +1137,9 @@ func (c *wsConn) applySocketAuthentication(
 	c.mu.Unlock()
 	for _, sub := range oldSubs {
 		c.server.subscriptions.detach(sub)
+	}
+	for _, sub := range rejectedSubs {
+		c.write(serverMessage{Type: "query.error", ID: sub.id, Path: sub.path, Error: "active tenant membership is required"})
 	}
 	for _, sub := range newSubs {
 		c.server.subscriptions.attach(sub)

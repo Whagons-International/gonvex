@@ -97,6 +97,34 @@ func Register(app *gonvex.App) {
 	}
 }
 
+func TestParseRegistrationsIncludesAccountScopedFlag(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "tenants.go")
+	source := `package app
+import "github.com/gonvex/gonvex/pkg/gonvex"
+func Register(app *gonvex.App) {
+	app.Mutation("tenants.create", CreateTenant, gonvex.AccountScoped())
+	app.Query("developer.access", DevAccess, gonvex.Reads("developerEmails"), gonvex.AccountScoped())
+	app.Query("tasks.list", ListTasks, gonvex.Reads("tasks"))
+}`
+	if err := os.WriteFile(file, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := parseRegistrations(root, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !entries["tenants.create"].AccountScoped {
+		t.Fatalf("expected tenants.create AccountScoped, got %#v", entries["tenants.create"])
+	}
+	if dev := entries["developer.access"]; !dev.AccountScoped || len(dev.Dependencies.Reads) != 1 || dev.Dependencies.Reads[0].Table != "developerEmails" {
+		t.Fatalf("developer.access entry = %#v", dev)
+	}
+	if entries["tasks.list"].AccountScoped {
+		t.Fatalf("expected tasks.list tenant-scoped, got %#v", entries["tasks.list"])
+	}
+}
+
 func TestParseRegistrationsIncludesCompleteProgressiveSyncDefinition(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "sync.go")
