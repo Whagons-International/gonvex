@@ -13,6 +13,7 @@ import {
 } from "../checkpoint/index";
 import { replicaModule } from "../delivery/definition";
 import { handleCheckpointEdgeRequest, type EdgeCheckpointEnv } from "./checkpoints-edge";
+import { isMultiRegionEnv, tenantStub, type ResidencyEnv, type TenantPlacement } from "./residency";
 
 export { handleCheckpointEdgeRequest, type EdgeCheckpointEnv };
 
@@ -21,7 +22,7 @@ export const MIN_CHECKPOINTS_INTERVAL_MS = 1_000;
 export const DEFAULT_CHECKPOINTS_MIN_SEQ_DELTA = 1;
 export const CHECKPOINT_ALARM_KEY = "dod/checkpoint-alarm-at";
 
-export interface CheckpointsEnv extends EdgeCheckpointEnv {
+export interface CheckpointsEnv extends EdgeCheckpointEnv, ResidencyEnv {
   /** Opt-in flag ("1") enabling periodic Tenant DO checkpoint compaction alarms. */
   GONVEX_CHECKPOINTS_ENABLED?: string;
   /** Optional alarm compaction interval in ms (default 300_000, min 1_000). */
@@ -30,6 +31,7 @@ export interface CheckpointsEnv extends EdgeCheckpointEnv {
   GONVEX_CHECKPOINTS_MIN_SEQ_DELTA?: string;
   /** Admin bearer key gating `/_gonvex/checkpoints/*` operator endpoints. */
   GONVEX_ADMIN_KEY?: string;
+  CONTROL?: DurableObjectNamespace;
   TENANT?: DurableObjectNamespace;
 }
 
@@ -80,8 +82,31 @@ function sameText(left: string, right: string): boolean {
   return a.byteLength === b.byteLength && crypto.subtle.timingSafeEqual(a, b);
 }
 
-const tenantStubFor = (env: CheckpointsEnv, tenantId: string): CheckpointTenantPort =>
-  (env.TENANT as unknown as { getByName(name: string): unknown }).getByName(tenantId) as CheckpointTenantPort;
+async function resolveCheckpointPlacement(
+  env: CheckpointsEnv,
+  tenantId: string,
+  explicit: { region?: string; locationHint?: string },
+): Promise<TenantPlacement | undefined> {
+  if (explicit.region !== undefined || explicit.locationHint !== undefined) {
+    return {
+      region: explicit.region ?? null,
+      locationHint: explicit.locationHint ?? null,
+    };
+  }
+  if (isMultiRegionEnv(env) && env.CONTROL) {
+    const control = (env.CONTROL as unknown as {
+      getByName(name: string): {
+        operatorBackupTenants(): Promise<Array<{ projectId: string; tenantId: string; region?: string | null; locationHint?: string | null }>>;
+      };
+    }).getByName("control");
+    const found = (await control.operatorBackupTenants()).find((t) => t.tenantId === tenantId);
+    if (found) return { region: found.region ?? null, locationHint: found.locationHint ?? null };
+  }
+  return undefined;
+}
+
+const tenantStubFor = (env: CheckpointsEnv, tenantId: string, placement?: TenantPlacement): CheckpointTenantPort =>
+  tenantStub<CheckpointTenantPort>(env as { TENANT: DurableObjectNamespace } & ResidencyEnv, tenantId, placement);
 
 const noStoreJson = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -107,7 +132,18 @@ export async function handleCheckpointAdminRequest(
     if (request.method !== "GET") return new Response(null, { status: 405, headers: { allow: "GET" } });
     const tenantId = (url.searchParams.get("tenant") ?? "").trim();
     if (!isValidTenantSegment(tenantId)) return noStoreJson({ error: "valid tenant query parameter is required" }, 400);
-    const stub = tenantStubFor(env, tenantId);
+    const explicitRegion = url.searchParams.get("region") ?? undefined;
+    const explicitHint = url.searchParams.get("locationHint") ?? undefined;
+    let stub: CheckpointTenantPort;
+    try {
+      const placement = await resolveCheckpointPlacement(env, tenantId, {
+        ...(explicitRegion !== undefined ? { region: explicitRegion } : {}),
+        ...(explicitHint !== undefined ? { locationHint: explicitHint } : {}),
+      });
+      stub = tenantStubFor(env, tenantId, placement);
+    } catch (error) {
+      return noStoreJson({ error: (error as Error).message }, 400);
+    }
     return noStoreJson(await stub.operatorCheckpointStatus());
   }
 
@@ -144,7 +180,18 @@ export async function handleCheckpointAdminRequest(
     opts.tables = body.tables as CheckpointTableSpec[];
   }
 
-  const stub = tenantStubFor(env, tenantId);
+  const explicitRegion = typeof body.region === "string" ? body.region : undefined;
+  const explicitHint = typeof body.locationHint === "string" ? body.locationHint : undefined;
+  let stub: CheckpointTenantPort;
+  try {
+    const placement = await resolveCheckpointPlacement(env, tenantId, {
+      ...(explicitRegion !== undefined ? { region: explicitRegion } : {}),
+      ...(explicitHint !== undefined ? { locationHint: explicitHint } : {}),
+    });
+    stub = tenantStubFor(env, tenantId, placement);
+  } catch (error) {
+    return noStoreJson({ error: (error as Error).message }, 400);
+  }
   const report = await stub.operatorCompactCheckpoints(opts);
   return noStoreJson(report);
 }

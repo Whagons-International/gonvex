@@ -50,6 +50,10 @@ export interface TenantRoute {
   tenantId: string;
   /** Reproduces Rust's `database_url` (0008); input to the replica epoch. */
   databaseUrl: string;
+  /** Data residency jurisdiction (`eu` | `fedramp`) when pinned to one; omitted/null for default. */
+  region?: string | null;
+  /** Best-effort Cloudflare Durable Object location hint (`wnam`, `sam`, `weur`, ...); omitted/null when unset. */
+  locationHint?: string | null;
 }
 
 export interface SessionIdentity {

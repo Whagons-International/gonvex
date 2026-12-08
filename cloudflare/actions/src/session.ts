@@ -11,6 +11,10 @@ export interface ActionSession {
   reply?: { host: string; connectionId: string; epoch: number; id: string; path: string; generation?: number | undefined; traceJson?: string };
   projectId: string;
   tenantId: string;
+  /** Data residency jurisdiction (`eu` | `fedramp`) when pinned; omitted/null for default. */
+  region?: string | null;
+  /** Best-effort Cloudflare Durable Object location hint; omitted/null when unset. */
+  locationHint?: string | null;
   account: { id: string; email?: string; name?: string; avatarUrl?: string };
   member: { id: string; accountId?: string; status?: string; role?: string; displayName?: string; permissions?: unknown };
   delegation?: unknown;

@@ -42,7 +42,7 @@ export interface HandoffTenantPort {
 }
 
 /** The Workflow payload of a handed-off run. */
-export interface HandoffJob { v: 1; kind: "handoff"; projectId: string; tenantId: string; run: DurableRun }
+export interface HandoffJob { v: 1; kind: "handoff"; projectId: string; tenantId: string; run: DurableRun; region?: string | null; locationHint?: string | null }
 
 /** One Workflow instance per claim: a retried hand-off of the same claim is the same instance. */
 export function handoffInstanceId(run: Pick<DurableRun, "id" | "claim">): string {
@@ -52,11 +52,27 @@ export function handoffInstanceId(run: Pick<DurableRun, "id" | "claim">): string
 
 /** K11's `ActionHandoff`, implemented with a Workflow (0016 G0-8): every Action is accepted and runs in a step. */
 export class WorkflowHandoff {
-  constructor(private readonly workflow: Workflow<HandoffJob>, private readonly projectId: string, private readonly tenantId: string) {}
+  constructor(
+    private readonly workflow: Workflow<HandoffJob>,
+    private readonly projectId: string,
+    private readonly tenantId: string,
+    private readonly placement?: { region?: string | null | undefined; locationHint?: string | null | undefined },
+  ) {}
 
   async startAction(run: DurableRun): Promise<HandoffOutcome> {
     try {
-      await this.workflow.create({ id: handoffInstanceId(run), params: { v: 1, kind: "handoff", projectId: this.projectId, tenantId: this.tenantId, run } });
+      await this.workflow.create({
+        id: handoffInstanceId(run),
+        params: {
+          v: 1,
+          kind: "handoff",
+          projectId: this.projectId,
+          tenantId: this.tenantId,
+          run,
+          ...(this.placement?.region ? { region: this.placement.region } : {}),
+          ...(this.placement?.locationHint ? { locationHint: this.placement.locationHint } : {}),
+        },
+      });
     } catch (error) {
       if (!/already exists|duplicate/i.test(String((error as Error)?.message ?? error))) throw error;
     }
@@ -95,7 +111,7 @@ export async function runHandoff(deps: HandoffDeps, job: HandoffJob): Promise<Ha
   let session: ActionSession;
   try {
     session = run.actor.kind === "system" || run.actor.accountId === "" || run.actor.accountId.startsWith("_gonvex_")
-      ? systemSession(job.projectId, job.tenantId)
+      ? { ...systemSession(job.projectId, job.tenantId), ...(job.region ? { region: job.region } : {}), ...(job.locationHint ? { locationHint: job.locationHint } : {}) }
       : await requireControl(deps).tenantSessionForAccount(job.projectId, job.tenantId, run.actor.accountId);
   } catch (error) {
     return { kind: "done", outcome: { ok: false, error: String((error as Error)?.message ?? error) }, renewals: { renewed: 0, errors: 0, gapsMs: null }, hostCalls: 0, fetches: 0 };

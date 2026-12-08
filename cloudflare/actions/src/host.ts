@@ -19,8 +19,9 @@ import { DurableObject } from "cloudflare:workers";
 import { KEEPALIVE_CHECK_MS } from "../../kernel/delivery/keepalive";
 import { prewarm, serveCall, type ActionEnv, type DirectCall } from "./worker.js";
 import type { ActionReport } from "./runtime.js";
+import { tenantStub } from "../../kernel/assembly/residency";
 
-export interface HoldRequest { v: 1; projectId: string; tenantId: string; /** X13g review: newer wins; absent = legacy, always applied. */ generation?: number }
+export interface HoldRequest { v: 1; projectId: string; tenantId: string; region?: string | null; locationHint?: string | null; /** X13g review: newer wins; absent = legacy, always applied. */ generation?: number }
 export interface ReleaseRequest { v: 1; generation?: number }
 export interface HoldReply { v: 1; held: boolean; warm: boolean }
 
@@ -39,7 +40,13 @@ export class ActionHost extends DurableObject<ActionEnv> {
   /** Same as `ActionWorker.call`, in this resident isolate. */
   async call(input: DirectCall): Promise<ActionReport | { pending: true; id: string }> {
     // A call can arrive before `hold` (or after an eviction lost it): the next check asks the tenant.
-    if (!this.held) this.held = { v: 1, projectId: input.session.projectId, tenantId: input.session.tenantId };
+    if (!this.held) this.held = {
+      v: 1,
+      projectId: input.session.projectId,
+      tenantId: input.session.tenantId,
+      ...(input.session.region ? { region: input.session.region } : {}),
+      ...(input.session.locationHint ? { locationHint: input.session.locationHint } : {}),
+    };
     this.arm();
     return serveCall(this.env, (work) => this.ctx.waitUntil(work), input);
   }
@@ -50,7 +57,7 @@ export class ActionHost extends DurableObject<ActionEnv> {
     this.held = request;
     this.arm();
     let warm = false;
-    try { this.prewarms++; warm = prewarm(this.env, request.tenantId, request.projectId); }
+    try { this.prewarms++; warm = prewarm(this.env, request.tenantId, request.projectId, request); }
     catch (error) { console.error("action host: prewarm failed", { error: String((error as Error)?.message ?? error).slice(0, 200) }); }
     return { v: 1, held: true, warm };
   }
@@ -95,7 +102,7 @@ export class ActionHost extends DurableObject<ActionEnv> {
     let wanted = false;
     this.checking = held;
     try {
-      const tenant = (this.env.TENANT as unknown as { getByName(name: string): TenantWant }).getByName(held.tenantId);
+      const tenant = tenantStub<TenantWant>(this.env, held.tenantId, held);
       wanted = await tenant.actionHostWanted();
     } catch { wanted = false; } finally { if (this.checking === held) this.checking = undefined; }
     if (this.held !== held) return;

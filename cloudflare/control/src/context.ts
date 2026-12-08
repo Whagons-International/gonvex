@@ -33,6 +33,10 @@ export interface Ctx {
   config: ControlConfig;
   /** The tenant object behind a resolved route. */
   tenant(route: TenantRoute): TenantPort;
+  /** Optional placement lookup (`region` and `locationHint`) provided by the operator control catalog. */
+  tenantPlacement?(projectId: string, tenantId: string): { region: string | null; locationHint: string | null };
+  /** Optional batch placement lookup for a project (avoids SQL inside loops). */
+  tenantPlacements?(projectId: string): Map<string, { region: string | null; locationHint: string | null }>;
   /** Fires `ControlChanged{project}` to every socket owner watching the project. */
   controlChanged(projectId: string): void;
   /** Network access for JWKS, Google and provider token endpoints. */

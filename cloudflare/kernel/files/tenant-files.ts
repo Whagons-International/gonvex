@@ -68,6 +68,7 @@ interface UploadReservation {
 interface DownloadTargetRow {
   visibility: string;
   owner_id: string;
+  bucket: string;
   deleted_at: number | null;
   status: string;
   size_bytes: number;
@@ -79,10 +80,11 @@ interface DownloadTargetRow {
   consumed_at: number | null;
 }
 
-/** What the download proxy needs to verify a URL: the row's visibility and owner (no row: deleted or unknown). */
+/** What the download proxy needs to verify a URL: the row's visibility, owner, and recorded bucket (no row: deleted or unknown). */
 export interface DownloadTarget {
   visibility: string;
   ownerId: string;
+  bucket?: string;
 }
 
 /** What a reader (sandbox `importFile`) gets after the owner check: the metadata and the object key. */
@@ -96,6 +98,8 @@ export interface TenantFilesOptions {
   /** `ctx.storage.transactionSync`: groups the statements of one step. */
   transactionSync: <T>(closure: () => T) => T;
   bucket: R2Bucket | undefined;
+  /** Optional resolver for a row's recorded `_gonvex_files.bucket` (multi-region backward compatibility). */
+  bucketFor?: (bucketName: string) => R2Bucket | undefined;
   /** `undefined`: storage is not configured, and every call fails with Rust's text. */
   config: FilesConfig | undefined;
   /** Wall clock in ms (tests pin it). */
@@ -129,6 +133,16 @@ export class TenantFiles {
   private get bucket(): R2Bucket {
     if (!this.options.bucket) throw new Error(NOT_CONFIGURED);
     return this.options.bucket;
+  }
+
+  /** Resolves the R2 bucket for an existing row's recorded `_gonvex_files.bucket`. */
+  private bucketFor(bucketName: string): R2Bucket {
+    if (this.options.bucketFor && bucketName && bucketName !== this.options.config?.bucket) {
+      const resolved = this.options.bucketFor(bucketName);
+      if (!resolved) throw new Error(NOT_CONFIGURED);
+      return resolved;
+    }
+    return this.bucket;
   }
 
   private exec<T extends Record<string, SqlStorageValue>>(sql: string, ...binds: SqlStorageValue[]): T[] {
@@ -266,7 +280,7 @@ export class TenantFiles {
   /** `delete` (storage.rs:249-270): owner check, then the object (missing is fine), then the row. */
   private async delete(session: FilesSession, fileId: string): Promise<null> {
     const row = await this.metadata(session, fileId, false);
-    await this.bucket.delete(row.object_key);
+    await this.bucketFor(row.bucket).delete(row.object_key);
     this.exec("DELETE FROM _gonvex_files WHERE id=? AND tenant_id=?", fileId, session.tenantId);
     return null;
   }
@@ -285,13 +299,14 @@ export class TenantFiles {
     let row = this.row(fileId, session.tenantId);
     if (!row || row.deleted_at !== null || !mayAccess(row, session)) throw new Error(FILE_NOT_FOUND);
     if (finalize && row.status === "pending") {
-      const head = await this.bucket.head(row.object_key);
+      const targetBucket = this.bucketFor(row.bucket);
+      const head = await targetBucket.head(row.object_key);
       if (head) {
         const reservation = this.uploadReservation(row.object_key);
         if (reservation && !this.validProxyObject(reservation, head.size, head.httpMetadata?.contentType ?? "")) {
           // A proxy object that does not match the durable claim can never be
           // finalized. Remove the immutable orphan before reporting failure.
-          await this.bucket.delete(row.object_key);
+          await targetBucket.delete(row.object_key);
           throw new Error("file is not uploaded");
         }
         row = this.finalize(fileId, head, reservation !== undefined) ?? row;
@@ -470,7 +485,7 @@ export class TenantFiles {
     let row: DownloadTargetRow | undefined;
     try {
       row = this.exec<DownloadTargetRow & Record<string, SqlStorageValue>>(
-        `SELECT f.visibility,f.owner_id,f.deleted_at,f.status,f.size_bytes,f.content_type,
+        `SELECT f.visibility,f.owner_id,f.bucket,f.deleted_at,f.status,f.size_bytes,f.content_type,
                 u.object_key AS upload_key,u.reserved_size_bytes,u.content_type AS upload_content_type,
                 u.claimed_size_bytes,u.consumed_at
          FROM _gonvex_files f LEFT JOIN _gonvex_storage_uploads u ON u.object_key=f.object_key
@@ -491,7 +506,7 @@ export class TenantFiles {
       };
       if (row.status !== "uploaded" || !this.validProxyObject(reservation, Number(row.size_bytes), row.content_type)) return null;
     }
-    return { visibility: row.visibility, ownerId: row.owner_id };
+    return { visibility: row.visibility, ownerId: row.owner_id, ...(row.bucket ? { bucket: row.bucket } : {}) };
   }
 
   private uploadReservation(key: string): UploadReservation | undefined {

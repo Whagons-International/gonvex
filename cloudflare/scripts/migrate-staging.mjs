@@ -28,17 +28,54 @@ import {
 } from "../tools/tenant-transfer/src/transfer.mjs";
 
 export const DEFAULT_CONCURRENCY = 5;
+export const SUPPORTED_REGIONS = ["eu", "fedramp"];
+export const SUPPORTED_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"];
+export const REGION_COMPATIBLE_HINTS = {
+  eu: ["weur", "eeur"],
+  fedramp: ["wnam", "enam"],
+};
+
+/** Validates optional `region` and `locationHint` placement for a tenant migration entry. */
+export function validateTenantPlacement({ region = null, locationHint = null } = {}) {
+  const r = region === undefined || region === null || region === "" || region === "default" ? null : region;
+  const h = locationHint === undefined || locationHint === null || locationHint === "" ? null : locationHint;
+  if (r !== null && (typeof r !== "string" || !SUPPORTED_REGIONS.includes(r))) {
+    return { error: `region must be one of ${SUPPORTED_REGIONS.join(", ")}` };
+  }
+  if (h !== null && (typeof h !== "string" || !SUPPORTED_LOCATION_HINTS.includes(h))) {
+    return { error: `locationHint must be one of ${SUPPORTED_LOCATION_HINTS.join(", ")}` };
+  }
+  if (r !== null && h !== null && !REGION_COMPATIBLE_HINTS[r].includes(h)) {
+    return { error: `locationHint ${h} conflicts with region ${r} (allowed: ${REGION_COMPATIBLE_HINTS[r].join(", ")})` };
+  }
+  return { region: r, locationHint: h };
+}
 
 /**
  * Inspects a local SQLite tenant database file (read-only) to build a migration plan entry.
  */
-export function inspectTenantFile(tenant) {
+export function inspectTenantFile(tenant, defaults = {}) {
+  const placement = validateTenantPlacement({
+    region: tenant.region ?? defaults.region ?? null,
+    locationHint: tenant.locationHint ?? defaults.locationHint ?? null,
+  });
   const absPath = resolve(tenant.dbPath);
+  if ("error" in placement) {
+    return {
+      tenantId: tenant.tenantId,
+      ring: tenant.ring ?? 1,
+      dbPath: absPath,
+      ok: false,
+      error: placement.error,
+    };
+  }
   if (!existsSync(absPath)) {
     return {
       tenantId: tenant.tenantId,
       ring: tenant.ring ?? 1,
       dbPath: absPath,
+      ...(placement.region ? { region: placement.region } : {}),
+      ...(placement.locationHint ? { locationHint: placement.locationHint } : {}),
       ok: false,
       error: `database file not found: ${absPath}`,
     };
@@ -59,6 +96,8 @@ export function inspectTenantFile(tenant) {
       cfTenantName: tenant.cfTenantName ?? tenant.tenantId,
       ring: tenant.ring ?? 1,
       dbPath: absPath,
+      ...(placement.region ? { region: placement.region } : {}),
+      ...(placement.locationHint ? { locationHint: placement.locationHint } : {}),
       bytes,
       tables: plans.length,
       totalRows,
@@ -75,8 +114,9 @@ export function inspectTenantFile(tenant) {
  * Builds a wave migration plan for all manifest entries matching optional `ring` / `tenantId`.
  */
 export function planMigration(manifest, { ring = null, tenantId = null } = {}) {
+  const defaults = { region: manifest.defaultRegion ?? null, locationHint: manifest.defaultLocationHint ?? null };
   const selected = filterTenants(manifest.tenants ?? [], { ring, tenantId });
-  const entries = selected.map((t) => inspectTenantFile(t));
+  const entries = selected.map((t) => inspectTenantFile(t, defaults));
   let totalBytes = 0;
   let totalRows = 0;
   let ready = 0;
@@ -122,7 +162,7 @@ export function saveState(statePath, state) {
 /** Default HTTP routing control-plane client for atomic cutover & instant rollback. */
 export function createHttpRouter({ routingUrl, token }) {
   return {
-    async setBackend({ tenantId, backend, cfTenantName, wireMode = "dual", txLogMode = "triggers" }) {
+    async setBackend({ tenantId, backend, cfTenantName, wireMode = "dual", txLogMode = "triggers", region = null, locationHint = null }) {
       if (!routingUrl) return { skipped: true, tenantId, backend };
       const res = await fetch(`${routingUrl.replace(/\/$/, "")}/tenants/${encodeURIComponent(tenantId)}/routing`, {
         method: "POST",
@@ -130,7 +170,15 @@ export function createHttpRouter({ routingUrl, token }) {
           authorization: `Bearer ${token}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ tenantId, backend, cfTenantName, wireMode, txLogMode }),
+        body: JSON.stringify({
+          tenantId,
+          backend,
+          cfTenantName,
+          wireMode,
+          txLogMode,
+          ...(region ? { region } : {}),
+          ...(locationHint ? { locationHint } : {}),
+        }),
       });
       const text = await res.text();
       if (!res.ok) throw new Error(`routing flip failed (HTTP ${res.status}): ${text.slice(0, 400)}`);
@@ -172,6 +220,8 @@ export async function migrateOneTenant(
     state,
     statePath = null,
     dryRun = false,
+    defaultRegion = null,
+    defaultLocationHint = null,
     log = () => {},
     clientFactory = (opts) => new ObjectClient(opts),
   },
@@ -184,11 +234,15 @@ export async function migrateOneTenant(
     return existing;
   }
 
+  const rawRegion = tenant.region ?? defaultRegion ?? null;
+  const rawLocationHint = tenant.locationHint ?? defaultLocationHint ?? null;
   const record = {
     tenantId: id,
     cfTenantName,
     ring: tenant.ring ?? 1,
     dbPath: resolve(tenant.dbPath),
+    ...(rawRegion ? { region: rawRegion } : {}),
+    ...(rawLocationHint ? { locationHint: rawLocationHint } : {}),
     previousBackend: tenant.previousBackend ?? "legacy",
     backend: existing?.backend ?? (tenant.previousBackend ?? "legacy"),
     wireMode: tenant.wireMode ?? "dual",
@@ -208,7 +262,7 @@ export async function migrateOneTenant(
   };
 
   try {
-    const pre = inspectTenantFile(tenant);
+    const pre = inspectTenantFile(tenant, { region: defaultRegion, locationHint: defaultLocationHint });
     if (!pre.ok) throw new Error(pre.error);
     record.rows = pre.totalRows;
     record.tables = pre.tables;
@@ -219,7 +273,14 @@ export async function migrateOneTenant(
       return record;
     }
 
-    const client = clientFactory({ url: transferUrl, token: transferToken, tenant: cfTenantName, log: (m) => log(`[${id}] ${m}`) });
+    const client = clientFactory({
+      url: transferUrl,
+      token: transferToken,
+      tenant: cfTenantName,
+      ...(pre.region ? { region: pre.region } : {}),
+      ...(pre.locationHint ? { locationHint: pre.locationHint } : {}),
+      log: (m) => log(`[${id}] ${m}`),
+    });
 
     setPhase("wiping");
     await client.call("wipe");
@@ -253,6 +314,8 @@ export async function migrateOneTenant(
       cfTenantName,
       wireMode: record.wireMode,
       txLogMode: record.txLogMode,
+      ...(pre.region ? { region: pre.region } : {}),
+      ...(pre.locationHint ? { locationHint: pre.locationHint } : {}),
     });
 
     setPhase("complete", {
@@ -311,6 +374,8 @@ export async function runMigrationWave(
         state,
         statePath,
         dryRun,
+        defaultRegion: manifest.defaultRegion ?? null,
+        defaultLocationHint: manifest.defaultLocationHint ?? null,
         log,
         ...(clientFactory ? { clientFactory } : {}),
       });
@@ -427,7 +492,7 @@ async function main() {
   if (cmd === "status") {
     const state = loadState(flags.state);
     for (const rec of Object.values(state.tenants)) {
-      console.log(`${rec.tenantId.padEnd(28)} ring=${rec.ring} phase=${String(rec.phase).padEnd(12)} backend=${rec.backend} rows=${rec.rows}${rec.error ? ` err=${rec.error}` : ""}`);
+      console.log(`${rec.tenantId.padEnd(28)} ring=${rec.ring} phase=${String(rec.phase).padEnd(12)} backend=${rec.backend} rows=${rec.rows}${rec.region ? ` region=${rec.region}` : ""}${rec.locationHint ? ` hint=${rec.locationHint}` : ""}${rec.error ? ` err=${rec.error}` : ""}`);
     }
     return;
   }

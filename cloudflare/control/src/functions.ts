@@ -1442,14 +1442,20 @@ async function resetMemberPassword(ctx: Ctx, connection: ControlConnection, args
     connection.projectId,
     caller.route.tenantId,
   );
+  const placements = ctx.tenantPlacements?.(connection.projectId);
   for (const tenantRow of foreignTenants) {
     try {
       const databaseUrl = str(tenantRow.database_url);
       if (!databaseUrl.trim()) throw recovery();
+      const foreignTenantId = str(tenantRow.tenant_id);
+      const foreignKey = `${connection.projectId}\u0000${foreignTenantId}`;
+      const placement = placements?.get(foreignKey);
       const foreignRoute: TenantRoute = {
         projectId: connection.projectId,
-        tenantId: str(tenantRow.tenant_id),
+        tenantId: foreignTenantId,
         databaseUrl,
+        ...(placement?.region ? { region: placement.region } : {}),
+        ...(placement?.locationHint ? { locationHint: placement.locationHint } : {}),
       };
       if (await tenantCall(ctx, foreignRoute, (port) => port.memberByAccount(authority.targetAccountId))) throw recovery();
     } catch {

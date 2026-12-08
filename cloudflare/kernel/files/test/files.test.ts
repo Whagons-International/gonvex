@@ -899,3 +899,47 @@ describe("rows read and written (PR numbers)", () => {
     ]);
   });
 });
+
+describe("multi-region storage routing and _gonvex_files.bucket compatibility", () => {
+  it("routes proxy upload/download through resolve() and honors recorded _gonvex_files.bucket on reads", async () => {
+    const t = tenant();
+    const fileId = await uploaded(t, t.alice, { visibility: "tenant" });
+    const url = await t.as(t.alice).call("getUrl", { fileId }) as string;
+    const key = objectKey("proj", t.id, fileId);
+    const seenBuckets: string[] = [];
+    const fallbackBucket = {
+      get: async () => { throw new Error("should not read fallback bucket when bucketFor matches"); },
+    } as unknown as R2Bucket;
+
+    const response = await handleStorageRequest(new Request(url), {
+      bucket: undefined,
+      config,
+      tenant: () => { throw new Error("should use resolve()"); },
+      resolve: async (project, tenantId) => {
+        expect(project).toBe("proj");
+        expect(tenantId).toBe(t.id);
+        return {
+          tenant: t.rpc,
+          bucket: fallbackBucket,
+          bucketFor: (bucketName) => {
+            seenBuckets.push(bucketName);
+            return bucketName === config.bucket ? env.FILES : fallbackBucket;
+          },
+        };
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(PNG);
+    expect(seenBuckets).toEqual([config.bucket]);
+
+    // Unknown tenant fails closed (404 on download) without hitting any bucket
+    const unknown = await handleStorageRequest(new Request(url), {
+      bucket: undefined,
+      config,
+      tenant: () => { throw new Error("should not call default tenant()"); },
+      resolve: async () => null,
+    });
+    expect(unknown.status).toBe(404);
+    expect(await env.FILES.head(key)).not.toBeNull();
+  });
+});

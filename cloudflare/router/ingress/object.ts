@@ -18,13 +18,14 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import type { ServiceGrant } from "../../control/src/types.ts";
+import type { ResidencyEnv } from "../../kernel/assembly/residency.ts";
 import { commandId, reportOf, tenantPort, type ServiceActionReport, type ServiceTenantPort } from "./invoke.ts";
 import { Limiter, parseRate, SHARE_RATE, WEBHOOK_RATE } from "./limits.ts";
 
 /** Ledger entries kept per tenant before the oldest are dropped. */
 export const MAX_LEDGER = 10_000;
 
-export interface IngressObjectEnv {
+export interface IngressObjectEnv extends ResidencyEnv {
   /** Tenant objects (K07's class), which serve K17's `serviceCall`. */
   TENANT?: DurableObjectNamespace;
   GONVEX_INGRESS_TENANT_RATE?: string;
@@ -128,7 +129,7 @@ export class IngressObject extends DurableObject<IngressObjectEnv> {
       webhook: parseRate(env.GONVEX_INGRESS_TENANT_RATE, WEBHOOK_RATE),
       share: parseRate(env.GONVEX_INGRESS_SHARE_RATE, SHARE_RATE),
     });
-    this.desk = new DeliveryDesk((grant) => tenantPort(env.TENANT, grant), limiter);
+    this.desk = new DeliveryDesk((grant) => tenantPort(env.TENANT, grant, env), limiter);
   }
 
   async deliver(request: DeliveryRequest): Promise<DeliveryOutcome> {

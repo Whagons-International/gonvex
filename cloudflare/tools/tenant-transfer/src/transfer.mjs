@@ -19,9 +19,11 @@ export const LIMITS = {
 };
 
 export class ObjectClient {
-  constructor({ url, token, tenant, log = () => {} }) {
+  constructor({ url, token, tenant, region = null, locationHint = null, log = () => {} }) {
     this.base = `${url.replace(/\/$/, '')}/t/${encodeURIComponent(tenant)}`;
     this.token = token;
+    this.region = region || null;
+    this.locationHint = locationHint || null;
     this.log = log;
     this.requests = 0;
     this.bytesSent = 0;
@@ -30,12 +32,18 @@ export class ObjectClient {
 
   async call(op, body = {}) {
     const payload = JSON.stringify(body);
+    const headers = {
+      authorization: `Bearer ${this.token}`,
+      'content-type': 'application/json',
+      ...(this.region ? { 'x-gonvex-region': this.region } : {}),
+      ...(this.locationHint ? { 'x-gonvex-location-hint': this.locationHint } : {}),
+    };
     for (let attempt = 1; ; attempt++) {
       let response;
       try {
         response = await fetch(`${this.base}/${op}`, {
           method: 'POST',
-          headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
+          headers,
           body: payload,
           // An object reset can leave a request without a response.
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

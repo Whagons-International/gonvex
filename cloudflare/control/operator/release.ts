@@ -121,6 +121,10 @@ export interface RolloutMessage {
   tenant: string;
   planId: string;
   index: number;
+  /** Data residency jurisdiction for multi-region stacks (optional for backward compatibility). */
+  region?: string | null;
+  /** Best-effort Cloudflare Durable Object location hint (optional). */
+  locationHint?: string | null;
 }
 
 export interface RolloutReport {

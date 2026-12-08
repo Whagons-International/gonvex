@@ -726,4 +726,127 @@ describe("DOD Phase 2c + Phase 3 wiring (Edge Auth + R2 WLP1 Checkpoints)", () =
     expect((authFrame.result.edgeToken as string).startsWith("wlt1.")).toBe(true);
     expect(typeof authFrame.result.edgeTokenExpiresAt).toBe("number");
   });
+
+  it("integrates wlt1. edge auth, router prewarm, and checkpoint admin routes with multi-region tenantStub placement", async () => {
+    const { edgeEnv } = await makeKeyEnv("k-multi-1");
+    const tenantId = "dod-eu-tenant";
+    const minted = await mintEdgeTokenForSession(
+      edgeEnv,
+      sampleSession(tenantId, { projectId: "proj_multi", accountId: "acct_eu", memberId: "mem_eu", membershipRev: 2 }),
+    );
+    expect(minted).not.toBeNull();
+
+    // 1. Multi-region /ws upgrade: stateless wlt1. verify skips unscoped env.TENANT prewarm and makes 0 Control calls.
+    let unscopedPings = 0;
+    let routerControlCalls = 0;
+    const multiRouterEnv = {
+      ...edgeEnv,
+      GONVEX_ALLOWED_REGIONS: "default,eu",
+      GATEWAY: {
+        getByName: () => ({ fetch: async () => new Response("ok", { status: 200 }) }),
+      },
+      CONTROL: {
+        getByName: () => { routerControlCalls++; throw new Error("Control must NOT be called"); },
+      },
+      TENANT: {
+        getByName: () => ({ ping: async () => { unscopedPings++; return Date.now(); } }),
+        jurisdiction: () => ({
+          getByName: () => ({ ping: async () => { unscopedPings++; return Date.now(); } }),
+        }),
+      },
+    } as unknown as WebSocketRouteEnv;
+    const wsRes = await handleWebSocketUpgrade(
+      new Request(`https://api.whagons.test/ws?edgeToken=${encodeURIComponent(minted!.token)}`, {
+        headers: { upgrade: "websocket" },
+      }),
+      multiRouterEnv,
+      { waitUntil: () => {} },
+    );
+    expect(wsRes.status).toBe(200);
+    expect(routerControlCalls).toBe(0);
+    expect(unscopedPings).toBe(0);
+
+    // 2. Multi-region Gateway assemblyPorts: wlt1. resolves EU placement once (cached) and routes admit + revalidate to EU + weur.
+    const routedCalls: Array<{ jurisdiction: string | null; name: string; locationHint: string | undefined }> = [];
+    let placementLookups = 0;
+    const makeNs = (jurisdiction: string | null) => ({
+      getByName: (name: string, options?: { locationHint?: string }) => {
+        routedCalls.push({ jurisdiction, name, locationHint: options?.locationHint });
+        return {
+          admit: async () => ({
+            id: "mem_eu",
+            accountId: "acct_eu",
+            status: "active",
+            displayName: "EU User",
+            avatarUrl: "",
+            role: "admin",
+            permissions: { tasks: "write" },
+            membershipRevision: 2,
+            admissionRevision: 9,
+          }),
+          operatorCheckpointStatus: async () => ({
+            enabled: true,
+            bucketBound: true,
+            state: { epoch: 1, lastSeq: 3, lastManifestKey: null, totalRows: 10 },
+          }),
+        };
+      },
+      jurisdiction: (j: string) => makeNs(j),
+    });
+
+    const multiGwEnv = {
+      ...edgeEnv,
+      GONVEX_ALLOWED_REGIONS: "default,eu",
+      CONTROL: {
+        getByName: () => ({
+          tenantPlacement: async (_project: string, tId: string) => {
+            placementLookups++;
+            return tId === tenantId ? { region: "eu", locationHint: "weur" } : null;
+          },
+          operatorBackupTenants: async () => [{ projectId: "proj_multi", tenantId, region: "eu", locationHint: "weur" }],
+        }),
+      },
+      TENANT: makeNs(null),
+      GATEWAY: { idFromName: () => ({ toString: () => "gw-multi" }) },
+    } as unknown as AssemblyGatewayEnv;
+
+    const ports = assemblyPorts(multiGwEnv);
+    const authed = await ports.control.authenticateSession(minted!.token, "proj_multi", tenantId);
+    expect(authed.ok).toBe(true);
+    if (authed.ok) {
+      expect(authed.value.route.region).toBe("eu");
+      expect(authed.value.route.locationHint).toBe("weur");
+    }
+    const reval = await ports.control.revalidate([
+      { connectionId: "c-eu", projectId: "proj_multi", token: minted!.token, impersonationId: "", accountId: "acct_eu", tenantId, memberId: "mem_eu" },
+    ]);
+    expect(reval).toEqual([true]);
+    expect(placementLookups).toBe(1); // cached across authenticateSession + revalidate
+    expect(routedCalls).toEqual([
+      { jurisdiction: "eu", name: tenantId, locationHint: "weur" },
+      { jurisdiction: "eu", name: tenantId, locationHint: "weur" },
+    ]);
+
+    // 3. Multi-region Checkpoint admin route resolves EU placement from Control and fails closed on bad placement.
+    const multiAdminEnv = {
+      ...multiGwEnv,
+      GONVEX_ADMIN_KEY: ADMIN_KEY,
+    } as unknown as CheckpointsEnv;
+    const statusOk = await handleCheckpointAdminRequest(
+      new Request(`https://api.whagons.test/_gonvex/checkpoints/status?tenant=${tenantId}`, {
+        headers: { authorization: `Bearer ${ADMIN_KEY}` },
+      }),
+      multiAdminEnv,
+    );
+    expect(statusOk?.status).toBe(200);
+    expect(routedCalls[2]).toEqual({ jurisdiction: "eu", name: tenantId, locationHint: "weur" });
+
+    const badPlacement = await handleCheckpointAdminRequest(
+      new Request(`https://api.whagons.test/_gonvex/checkpoints/status?tenant=${tenantId}&region=eu&locationHint=sam`, {
+        headers: { authorization: `Bearer ${ADMIN_KEY}` },
+      }),
+      multiAdminEnv,
+    );
+    expect(badPlacement?.status).toBe(400);
+  });
 });

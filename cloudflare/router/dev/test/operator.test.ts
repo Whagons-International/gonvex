@@ -2,6 +2,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { OperatorControlObject } from "../../../control/operator/object.ts";
+import { resolveTenant } from "../../../control/src/directory.ts";
 import { ADMIN, FALLBACK_SYNC_KEY, call, control, createProject, manifest, sync, useBuilder } from "./helpers.ts";
 
 const CONFIGURED = { email: "operator@example.test", password: "configured-password-123" };
@@ -331,7 +332,47 @@ describe("tenants and memberships", () => {
     expect(refused.status).toBe(422);
     expect(JSON.stringify(refused.body)).toMatch(/GONVEX_JURISDICTION=eu/);
     expect((await call("POST", "/dev/tenants", { body: { projectId: project.id, id: "mars-tenant", name: "Mars", region: "mars" } })).status).toBe(422);
+    expect((await call("POST", "/dev/tenants", { body: { projectId: project.id, id: "bad-hint", name: "Bad", locationHint: "moon" } })).status).toBe(422);
     expect((await call("GET", `/dev/tenants?project=${project.id}`)).body).toEqual(before.body);
+  });
+
+  it("stores optional locationHint on POST /dev/tenants, returns it on GET /dev/tenants and TenantRoute, and keeps exact shape when omitted", async () => {
+    await useBuilder();
+    const project = await createProject("hint-project");
+    expect((await sync(project.id, await manifest(project.id), project.key)).status).toBe(200);
+
+    // 1. Tenant with locationHint="sam"
+    const latam = await call("POST", "/dev/tenants", { body: { projectId: project.id, id: "latam-tenant", name: "LATAM", locationHint: "sam" } });
+    expect(latam.status).toBe(201);
+    expect(latam.body.locationHint).toBe("sam");
+    expect("region" in latam.body).toBe(false);
+
+    // 2. Tenant without region or locationHint keeps exact reference shape
+    const plain = await call("POST", "/dev/tenants", { body: { projectId: project.id, id: "plain-tenant", name: "Plain" } });
+    expect(plain.status).toBe(201);
+    expect("region" in plain.body).toBe(false);
+    expect("locationHint" in plain.body).toBe(false);
+
+    // 3. GET /dev/tenants reflects both accurately
+    const list = await call("GET", `/dev/tenants?project=${project.id}`);
+    const byId = new Map<string, Record<string, unknown>>(list.body.tenants.map((t: Record<string, unknown>) => [String(t.id), t]));
+    expect(byId.get("latam-tenant")?.locationHint).toBe("sam");
+    expect("region" in (byId.get("latam-tenant") ?? {})).toBe(false);
+    expect("locationHint" in (byId.get("plain-tenant") ?? {})).toBe(false);
+    expect("region" in (byId.get("plain-tenant") ?? {})).toBe(false);
+
+    // 4. Control resolveTenant returns TenantRoute with locationHint for latam-tenant and without it for plain-tenant
+    const routes = await runInDurableObject(control(), (instance: OperatorControlObject) => ({
+      latam: resolveTenant(instance.operatorCtx(), project.id, "latam-tenant"),
+      plain: resolveTenant(instance.operatorCtx(), project.id, "plain-tenant"),
+    }));
+    expect(routes.latam).toEqual({ projectId: project.id, tenantId: "latam-tenant", databaseUrl: "do://tenant/latam-tenant", locationHint: "sam" });
+    expect(routes.plain).toEqual({ projectId: project.id, tenantId: "plain-tenant", databaseUrl: "do://tenant/plain-tenant" });
+
+    // 5. Deleting a tenant also cleans up its placement row
+    expect((await call("DELETE", `/dev/tenants/latam-tenant?project=${project.id}`)).status).toBe(200);
+    const remaining = await sql("SELECT tenant_id FROM gonvex_cf_tenant_regions WHERE project_id=$1 AND tenant_id=$2", project.id, "latam-tenant");
+    expect(remaining).toEqual([]);
   });
 });
 

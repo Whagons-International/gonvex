@@ -48,24 +48,47 @@ export function assertTenantCpuLimit(config) {
 
 /** Jurisdictions a whole stack can use: Durable Objects and R2 both support them (kernel/assembly/residency.ts). */
 export const STACK_JURISDICTIONS = ['eu', 'fedramp'];
+/** Regions a multi-region shared stack may allow (`GONVEX_ALLOWED_REGIONS`). */
+export const ALLOWED_REGIONS = ['default', ...STACK_JURISDICTIONS];
 /** Daily, at a quiet hour for Europe (UTC). */
 export const DEFAULT_BACKUP_CRON = '17 2 * * *';
 
 /**
  * The stack-wide settings beyond names (docs/cloudflare/data-residency.md), normalized and validated:
- * - `jurisdiction`: every Durable Object namespace and R2 bucket of the stack is restricted to it. Workers Logs,
- *   Analytics Engine telemetry and the Workers observability store are off unless `observability` / `telemetry` is
- *   `true`, because their storage is not restricted to the jurisdiction.
+ * - `jurisdiction`: stack home jurisdiction (`eu` | `fedramp`). On a single-jurisdiction stack (`regions` unset),
+ *   every Durable Object namespace and R2 bucket of the stack is restricted to it.
+ * - `regions`: opt-in multi-region shared-stack allowlist (e.g. `['default', 'eu']`). Sets `GONVEX_ALLOWED_REGIONS`
+ *   on every Worker and emits regional R2 bindings (`FILES_EU`, `FILES_FEDRAMP`) + `GONVEX_STORAGE_BUCKET_<REGION>`
+ *   on every Worker that binds `FILES`. Workers Logs and Analytics Engine default off whenever any jurisdiction is used.
  * - `backups`: `{ bucket?, jurisdiction?, cron?, prefix? }` binds BACKUPS (default `<name>-backups`, in the stack's
  *   jurisdiction) to the kernel and runtime and schedules the nightly backup (backups.ts).
+ * - `checkpoints`: `{ bucket?, jurisdiction? }` binds CHECKPOINTS (default `<name>-checkpoints`, in the stack's
+ *   jurisdiction) to the kernel and runtime and enables periodic WLP1 base checkpoints (checkpoints.ts).
  * - `builderResidency`: the builder image passes these settings on when it redeploys the runtime (built from source
- *   that has GONVEX_STACK_OPTIONS). A jurisdiction stack whose builder image lacks it refuses /dev/sync (builder.ts).
+ *   that has GONVEX_STACK_OPTIONS). A residency stack whose builder image lacks it refuses /dev/sync (builder.ts).
  */
-export function stackOptions({ jurisdiction = null, backups = null, checkpoints = null, observability, telemetry, builderResidency = false } = {}) {
+export function stackOptions({ jurisdiction = null, regions = null, backups = null, checkpoints = null, observability, telemetry, builderResidency = false } = {}) {
   if (jurisdiction !== null && jurisdiction !== undefined && jurisdiction !== '' && !STACK_JURISDICTIONS.includes(jurisdiction)) {
     throw new Error(`jurisdiction must be one of ${STACK_JURISDICTIONS.join(', ')}`);
   }
   const j = jurisdiction || null;
+  let r = null;
+  if (regions !== null && regions !== undefined && regions !== '') {
+    const rawList = Array.isArray(regions) ? regions : typeof regions === 'string' ? regions.split(',') : null;
+    if (!rawList) throw new Error(`regions must be an array or comma-separated list of ${ALLOWED_REGIONS.join(', ')}`);
+    const normalized = [];
+    for (const item of rawList) {
+      if (typeof item !== 'string') throw new Error(`regions entry must be one of ${ALLOWED_REGIONS.join(', ')}`);
+      const token = item.trim();
+      if (!token) continue;
+      if (!ALLOWED_REGIONS.includes(token)) throw new Error(`regions entry ${JSON.stringify(token)} must be one of ${ALLOWED_REGIONS.join(', ')}`);
+      if (!normalized.includes(token)) normalized.push(token);
+    }
+    if (normalized.length === 0) throw new Error(`regions must contain at least one of ${ALLOWED_REGIONS.join(', ')}`);
+    if (j && !normalized.includes(j)) throw new Error(`jurisdiction ${j} must be included in regions (${normalized.join(', ')})`);
+    if (!j && !normalized.includes('default')) throw new Error(`regions without default (${normalized.join(', ')}) require a home jurisdiction`);
+    r = normalized;
+  }
   let b = null;
   if (backups) {
     const { bucket = null, jurisdiction: bj = j, cron = DEFAULT_BACKUP_CRON, prefix = 'nightly' } = backups === true ? {} : backups;
@@ -84,7 +107,16 @@ export function stackOptions({ jurisdiction = null, backups = null, checkpoints 
     if (bucket !== null && !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)) throw new Error('checkpoint bucket name is invalid');
     c = { bucket, jurisdiction: cj };
   }
-  return { jurisdiction: j, backups: b, ...(c ? { checkpoints: c } : {}), observability: observability ?? !j, telemetry: telemetry ?? !j, builderResidency: !!builderResidency };
+  const hasJurisdiction = !!j || (r !== null && r.some((region) => region !== 'default'));
+  return {
+    jurisdiction: j,
+    ...(r !== null ? { regions: r } : {}),
+    backups: b,
+    ...(c ? { checkpoints: c } : {}),
+    observability: observability ?? !hasJurisdiction,
+    telemetry: telemetry ?? !hasJurisdiction,
+    builderResidency: !!builderResidency,
+  };
 }
 
 /** GONVEX_STACK_OPTIONS (builder Container env) → the options its redeploys must keep. Absent: none. */
@@ -140,9 +172,30 @@ export async function servingConfigs(name, directory, { kernelUrl, images = {}, 
 /** Applies the stack-wide settings (`stackOptions`) to one component's config. */
 export function applyStack(kind, name, config, stack) {
   config.vars = { ...config.vars, GONVEX_STACK_NAME: name };
+  const regions = Array.isArray(stack.regions) ? stack.regions : null;
+  const multiRegion = regions !== null && (regions.length > 1 || regions[0] !== (stack.jurisdiction ?? 'default'));
   if (stack.jurisdiction) {
     config.vars.GONVEX_JURISDICTION = stack.jurisdiction;
-    for (const bucket of config.r2_buckets ?? []) bucket.jurisdiction = stack.jurisdiction;
+    for (const bucket of config.r2_buckets ?? []) {
+      // On a multi-region stack that admits `default`, `FILES` stays in default while `FILES_<REGION>` holds jurisdictional files.
+      if (multiRegion && bucket.binding === 'FILES' && regions.includes('default')) continue;
+      bucket.jurisdiction = stack.jurisdiction;
+    }
+  }
+  if (regions) {
+    config.vars.GONVEX_ALLOWED_REGIONS = regions.join(',');
+    const hasFiles = (config.r2_buckets ?? []).some((b) => b.binding === 'FILES');
+    for (const region of regions) {
+      if (region === 'default') continue;
+      const suffix = region.toUpperCase();
+      const bucketName = `${name}-files-${region}`;
+      if (hasFiles) {
+        const binding = `FILES_${suffix}`;
+        config.r2_buckets = [...(config.r2_buckets ?? []).filter((b) => b.binding !== binding),
+          { binding, bucket_name: bucketName, jurisdiction: region }];
+      }
+      config.vars[`GONVEX_STORAGE_BUCKET_${suffix}`] = bucketName;
+    }
   }
   if (!stack.observability) config.observability = { enabled: false, logs: { enabled: false, invocation_logs: false } };
   if (!stack.telemetry) delete config.analytics_engine_datasets;
@@ -249,10 +302,21 @@ export async function deployAssembly({ name, directory, images, secrets = {}, pu
   const url = publicOrigin(name, subdomain.subdomain, publicUrl);
   const configs = await servingConfigs(name, directory, { images, kernelUrl: url, ...stack });
   const resources = [];
+  const regions = Array.isArray(stack.regions) ? stack.regions : null;
+  const multiRegion = regions !== null && (regions.length > 1 || regions[0] !== (stack.jurisdiction ?? 'default'));
   for (const suffix of ['releases', 'files']) {
     const bucket = `${name}-${suffix}`;
-    await ensureBucket(api, bucket, stack.jurisdiction);
-    resources.push({ kind: 'r2', name: bucket, jurisdiction: stack.jurisdiction });
+    const bucketJurisdiction = multiRegion && suffix === 'files' && regions.includes('default') ? null : stack.jurisdiction;
+    await ensureBucket(api, bucket, bucketJurisdiction);
+    resources.push({ kind: 'r2', name: bucket, jurisdiction: bucketJurisdiction });
+  }
+  if (regions) {
+    for (const region of regions) {
+      if (region === 'default') continue;
+      const bucket = `${name}-files-${region}`;
+      await ensureBucket(api, bucket, region);
+      resources.push({ kind: 'r2', name: bucket, jurisdiction: region });
+    }
   }
   if (stack.backups) {
     const bucket = stack.backups.bucket ?? `${name}-backups`;
@@ -298,9 +362,8 @@ export async function deployAssembly({ name, directory, images, secrets = {}, pu
 }
 
 /** Removes only this exact branch's development composition, including its data buckets. */
-export async function deleteAssembly({ name, directory, jurisdiction = null }) {
+export async function deleteAssembly({ name, directory, jurisdiction = null, regions = null }) {
   // Backups buckets are never deleted here: they outlive the stack they protect.
-  const headers = r2Headers(jurisdiction);
   developmentName(name); directory = resolve(directory);
   const credentials = await cloudflareCredentials(), api = accountApi(credentials);
   const removed = [];
@@ -315,9 +378,16 @@ export async function deleteAssembly({ name, directory, jurisdiction = null }) {
     await api(`/queues/${queue.queue_id}`, { method: 'DELETE' });
     removed.push({ kind: 'queue', name: queue.queue_name });
   }
+  const normalizedRegions = Array.isArray(regions) ? regions : null;
+  const multiRegion = normalizedRegions !== null && (normalizedRegions.length > 1 || normalizedRegions[0] !== (jurisdiction ?? 'default'));
+  const bucketsToDelete = [
+    { bucket: `${name}-releases`, jurisdiction },
+    { bucket: `${name}-files`, jurisdiction: multiRegion && normalizedRegions.includes('default') ? null : jurisdiction },
+    ...(normalizedRegions ?? []).filter((r) => r !== 'default').map((r) => ({ bucket: `${name}-files-${r}`, jurisdiction: r })),
+  ];
   const deadline = Date.now() + 120_000;
-  for (const suffix of ['releases', 'files']) {
-    const bucket = `${name}-${suffix}`;
+  for (const { bucket, jurisdiction: bucketJurisdiction } of bucketsToDelete) {
+    const headers = r2Headers(bucketJurisdiction);
     if (!await api(`/r2/buckets/${bucket}`, { missing: true, headers })) continue;
     for (;;) {
       if (Date.now() > deadline) throw new Error('owned development bucket cleanup exceeded its finite budget');

@@ -27,8 +27,9 @@ import { HttpReleaseBuilder, type DeploymentRef, type DeploymentGrant, type Rele
 import { handleOperatorRoute, type Op } from "./routes";
 import { OPERATOR_SCHEMA, SyncCoordinator, type SyncOutcome, type SyncRequest } from "./sync";
 import { installDeploymentSchema } from "./deployment";
-import { REGION_SCHEMA } from "./regions";
+import { installRegionSchema, placementByTenantId, placementOfTenant, placementsOf } from "./regions";
 import { deleteTenantStorage, rustTenantError, waitForRelease, type OperatorTenantPort } from "./tenant/port";
+import { tenantStub } from "../../kernel/assembly/residency";
 
 export interface OperatorObjectEnv extends ControlEnv, OperatorEnv {
   /** Releases, plans and incoming bodies (release.ts). */
@@ -58,7 +59,7 @@ export class OperatorControlObject extends ControlObject {
     state.blockConcurrencyWhile(async () => {
       this.sql.script(OPERATOR_SCHEMA);
       installDeploymentSchema(this.sql);
-      this.sql.script(REGION_SCHEMA);
+      installRegionSchema(this.sql);
     });
     this.syncs = new SyncCoordinator({
       sql: this.sql,
@@ -71,7 +72,13 @@ export class OperatorControlObject extends ControlObject {
       enqueue: async (message) => {
         const queue = (this.env as OperatorObjectEnv).ROLLOUT;
         if (!queue) throw new Error("the rollout queue (ROLLOUT) is not bound");
-        await queue.send(message, { contentType: "json" });
+        const placement = placementOfTenant(this.sql, this.operatorConfig.jurisdiction ?? null, message.project, message.tenant);
+        const enriched: RolloutMessage = {
+          ...message,
+          ...(placement.region !== null ? { region: placement.region } : {}),
+          ...(placement.locationHint !== null ? { locationHint: placement.locationHint } : {}),
+        };
+        await queue.send(enriched, { contentType: "json" });
       },
       versionReady: (version) => this.publicationVersionReady(version),
       versionAbsent: (version) => this.publicationVersionAbsent(version),
@@ -109,7 +116,7 @@ export class OperatorControlObject extends ControlObject {
   /** True only when no component serves the version; without a serving composition nothing can prove it. */
   protected publicationVersionAbsent(_version: string): boolean | Promise<boolean> { return false; }
   protected activatePublicationTenant(tenant: string, release: {projectId:string;hash:string;generation:number}): Promise<boolean> {
-    return this.tenantPort(tenant).operatorActivateRelease(release);
+    return this.tenantPort(tenant, release.projectId).operatorActivateRelease(release);
   }
   protected async runtimeNamespaceReady(_version:string):Promise<boolean>{return false;}
   async runtimeTopology(action:"status"|"freeze"|"thaw",version?:string) {
@@ -174,25 +181,34 @@ export class OperatorControlObject extends ControlObject {
     throw new Error("no release builder is configured (RELEASE_BUILDER or GONVEX_RELEASE_BUILDER_URL)");
   }
 
-  /** A per-call context, as K06's private `context()` builds it. */
-  operatorCtx(): Ctx {
+  /** Per-call context shared by K06 auth/control calls and K19 operator routes, enriched with tenant placement. */
+  protected override context(): Ctx {
     const env = this.env;
+    const stack = this.operatorConfig.jurisdiction ?? null;
     return {
       sql: this.sql,
       config: this.config,
-      tenant: (route: TenantRoute) => env.TENANT.getByName(route.tenantId) as unknown as TenantPort,
+      tenant: (route: TenantRoute) => tenantStub<TenantPort>(env, route.tenantId, route),
+      tenantPlacement: (projectId: string, tenantId: string) => placementOfTenant(this.sql, stack, projectId, tenantId),
+      tenantPlacements: (projectId: string) => placementsOf(this.sql, projectId),
       controlChanged: (projectId: string) => this.controlChanged(projectId),
       fetch: (input, init) => fetch(input, init),
       tenantCalls: 0,
     };
   }
 
+  /** A per-call context, as K06's `context()` builds it. */
+  operatorCtx(): Ctx {
+    return this.context();
+  }
+
   operatorAuth(): OperatorAuth {
     return new OperatorAuth(this.operatorCtx(), this.operatorConfig);
   }
 
-  tenantPort(tenantId: string): OperatorTenantPort {
-    return this.env.TENANT.getByName(tenantId) as unknown as OperatorTenantPort;
+  tenantPort(tenantId: string, projectId?: string): OperatorTenantPort {
+    const placement = placementByTenantId(this.sql, this.operatorConfig.jurisdiction ?? null, tenantId, projectId);
+    return tenantStub<OperatorTenantPort>(this.env, tenantId, placement);
   }
 
   /** K06's `notify` (ControlChanged to watching socket owners). Private there; called by name. */
@@ -209,17 +225,17 @@ export class OperatorControlObject extends ControlObject {
       sync: this.syncs,
       releases: (this.env as OperatorObjectEnv).RELEASES,
       // A reset tenant (CPU limit, eviction) must not answer the next operator call with a 500 (X10, run9).
-      tenant: (tenantId) => resetTolerantTenantPort(tenantId, () => this.tenantPort(tenantId)),
+      tenant: (tenantId, projectId) => resetTolerantTenantPort(tenantId, () => this.tenantPort(tenantId, projectId)),
       controlChanged: (projectId) => this.controlChanged(projectId),
       tenantCounts: (projectId) => this.tenantCounts(projectId),
       provisionTenant: (projectId, tenantId, planId) => this.provisionTenant(projectId, tenantId, planId),
-      deleteTenantStorage: (tenantId) => deleteTenantStorage(this.tenantPort(tenantId)),
+      deleteTenantStorage: (tenantId, projectId) => deleteTenantStorage(this.tenantPort(tenantId, projectId)),
     };
   }
 
   /** Applies the active release to one tenant object and waits until it is done or failed. */
   async provisionTenant(projectId: string, tenantId: string, planId: string): Promise<void> {
-    const status = await waitForRelease(this.tenantPort(tenantId), planId, projectId, Date.now() + this.operatorConfig.syncDeadlineMs);
+    const status = await waitForRelease(this.tenantPort(tenantId, projectId), planId, projectId, Date.now() + this.operatorConfig.syncDeadlineMs);
     if (status === "timeout") throw new Error(`tenant ${tenantId} provisioning did not finish within the deadline`);
     if (status.state === "failed") throw new Error(rustTenantError(status.error));
   }

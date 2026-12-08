@@ -95,7 +95,7 @@ export const ACTION_OBJECTS: readonly (readonly ["table" | "index", string])[] =
 ];
 
 /** What the tenant hands to a runner: one Workflow instance per (run, hand-off number). */
-export interface CallJob { v: 1; kind: "call"; projectId: string; tenantId: string; id: string; n: number }
+export interface CallJob { v: 1; kind: "call"; projectId: string; tenantId: string; id: string; n: number; region?: string | null; locationHint?: string | null }
 
 export interface Dispatcher {
   /** Starts a runner for `job`. Idempotent per (id, n): a second create of the same instance is not an error. */
@@ -109,6 +109,8 @@ export interface ActionCallsOptions {
   storage: DurableObjectStorage;
   projectId: string;
   tenantId: string;
+  region?: string | null | undefined;
+  locationHint?: string | null | undefined;
   dispatcher: Dispatcher;
   /** Re-arms the object's alarm after work was queued (K11's `TenantAlarm.arm`); the alarm runs `alarmSource()`. */
   wake: () => void | Promise<void>;
@@ -201,7 +203,16 @@ export class ActionCalls {
       await Promise.all(runs.slice(start, start + DISPATCH_CONCURRENCY).map(async (run) => {
         const n = run.dispatch_count + 1;
         try {
-          await this.options.dispatcher.dispatch({ v: 1, kind: "call", projectId: this.options.projectId, tenantId: this.options.tenantId, id: run.id, n });
+          await this.options.dispatcher.dispatch({
+            v: 1,
+            kind: "call",
+            projectId: this.options.projectId,
+            tenantId: this.options.tenantId,
+            id: run.id,
+            n,
+            ...(this.options.region ? { region: this.options.region } : {}),
+            ...(this.options.locationHint ? { locationHint: this.options.locationHint } : {}),
+          });
           done.push({ id: run.id, n });
           this.retryAt.delete(run.id);
         } catch {

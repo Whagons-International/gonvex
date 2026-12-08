@@ -1,7 +1,8 @@
 // Production session ports. No fixture handlers or K05 stand-ins enter this graph.
 import { tenantDispatchWithDeadline } from "./deadline";
+import { isMultiRegionEnv, tenantStub, type ResidencyEnv, type TenantPlacement } from "./residency";
 import { GatewayObjectBase, type GatewayBindings, type GatewayEnv } from "../session/placement/gateway";
-import type { Ports } from "../session/ports";
+import type { Ports, TenantRoute } from "../session/ports";
 import { rpc, type TenantRpc } from "../session/rpc";
 import { publicGuard, type PublicGuardEnv } from "../public/guard";
 import { controlTelemetryPort, type TelemetryControlRpc } from "../telemetry/port";
@@ -17,9 +18,9 @@ type Control = Pick<SessionControlObject,
   "sessionProject" | "sessionIdentity" | "sessionAuthenticate" | "sessionImpersonation" |
   "sessionPublicTenant" | "sessionRevalidate" | "sessionDispatch" | "serviceAuthenticate" |
   "serviceControl" | "moduleInfo" | "moduleEpoch" | "connectionState" | "watch" | "watchModule" |
-  "runtimeInstance" | "mintEdgeSessionToken"> & TelemetryControlRpc;
+  "runtimeInstance" | "mintEdgeSessionToken" | "tenantPlacement"> & TelemetryControlRpc;
 
-export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv, EdgeAuthEnv {
+export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv, ResidencyEnv, EdgeAuthEnv {
   GATEWAY: DurableObjectNamespace<any>;
   CONTROL: DurableObjectNamespace<any>;
   TENANT: DurableObjectNamespace<any>;
@@ -29,7 +30,32 @@ export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv, EdgeAuth
 
 export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
   const control = () => rpc<Control>(env.CONTROL, "control");
-  const tenant = (id: string) => rpc<Required<TenantRpc>>(env.TENANT, id);
+  const tenant = (route: TenantRoute) => tenantStub<Required<TenantRpc>>(env, route.tenantId, route);
+  const edgePlacements = new Map<string, TenantPlacement>();
+  const resolveEdgeRoute = async (projectId: string, tenantId: string): Promise<TenantRoute | null> => {
+    if (!isMultiRegionEnv(env)) {
+      return { projectId, tenantId, databaseUrl: `do://tenant/${tenantId}` };
+    }
+    const key = `${projectId}\u0000${tenantId}`;
+    let placement = edgePlacements.get(key);
+    if (!placement) {
+      const found = await control().tenantPlacement(projectId, tenantId);
+      if (!found) return null;
+      placement = found;
+      if (edgePlacements.size >= 4_096) {
+        const oldest = edgePlacements.keys().next().value;
+        if (oldest !== undefined) edgePlacements.delete(oldest);
+      }
+      edgePlacements.set(key, placement);
+    }
+    return {
+      projectId,
+      tenantId,
+      databaseUrl: `do://tenant/${tenantId}`,
+      ...(placement.region !== null && placement.region !== undefined ? { region: placement.region } : {}),
+      ...(placement.locationHint !== null && placement.locationHint !== undefined ? { locationHint: placement.locationHint } : {}),
+    };
+  };
   const leases = leasesFor(env);
   const controlReads = controlReadsFor(env);
   return {
@@ -69,7 +95,9 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
           const claims = verified.claims;
           if (project && claims.projectId !== project) return { ok: false, kind: "SessionProjectMismatch", message: "session does not belong to this project" };
           if (id && id !== claims.tenantId) return { ok: false, kind: "NoTenantMembership", message: "edge session token is scoped to a different tenant" };
-          const admitted = admittedMember(await tenant(claims.tenantId).admit(claims.accountId, { prewarm: true }));
+          const route = await resolveEdgeRoute(claims.projectId, claims.tenantId);
+          if (!route) return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
+          const admitted = admittedMember(await tenant(route).admit(claims.accountId, { prewarm: true }));
           if (!admitted || admitted.member.id !== claims.memberId) {
             return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
           }
@@ -84,7 +112,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
                 projectId: claims.projectId,
                 account: { id: claims.accountId, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
               },
-              route: { projectId: claims.projectId, tenantId: claims.tenantId, databaseUrl: `do://tenant/${claims.tenantId}` },
+              route,
               member: admitted.member,
               admissionRevision: admitted.admissionRevision,
               delegation: null,
@@ -96,7 +124,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
         const leased = id ? leases.session(token, project, id) : undefined;
         if (leased) {
           try {
-            const admitted = admittedMember(await tenant(leased.route.tenantId).admit(leased.identity.account.id, { prewarm: true }));
+            const admitted = admittedMember(await tenant(leased.route).admit(leased.identity.account.id, { prewarm: true }));
             if (admitted) {
               const session = { ...leased, member: admitted.member, admissionRevision: admitted.admissionRevision };
               if (options?.mintEdgeToken) {
@@ -145,7 +173,9 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
           if (claims.projectId !== item.projectId || claims.accountId !== item.accountId) { results[idx] = false; return; }
           if (item.tenantId) {
             if (claims.tenantId !== item.tenantId) { results[idx] = false; return; }
-            const admitted = admittedMember(await tenant(item.tenantId).admit(item.accountId));
+            const route = await resolveEdgeRoute(claims.projectId, item.tenantId);
+            if (!route) { results[idx] = false; return; }
+            const admitted = admittedMember(await tenant(route).admit(item.accountId));
             if (!admitted || admitted.member.id !== claims.memberId || admitted.member.membershipRevision > claims.membershipRev) {
               if (admitted && admitted.member.membershipRevision > claims.membershipRev) {
                 verifier.revocations.fenceMember(claims.memberId, admitted.member.membershipRevision);
@@ -207,12 +237,12 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
     tenants: {
       dispatch: async (socket, frame) => {
         const route = socket.tenant!.route;
-        return tenantDispatchWithDeadline(route.projectId, frame, () => tenant(route.tenantId).dispatch(socket, frame),
-          (id, path) => rpc<{ recordOverrun(id: string, path: string): Promise<"quarantined" | "committed" | "unrelated"> }>(env.TENANT, route.tenantId).recordOverrun(id, path));
+        return tenantDispatchWithDeadline(route.projectId, frame, () => tenant(route).dispatch(socket, frame),
+          (id, path) => tenantStub<{ recordOverrun(id: string, path: string): Promise<"quarantined" | "committed" | "unrelated"> }>(env, route.tenantId, route).recordOverrun(id, path));
       },
-      serviceCall: (grant, call) => tenant(grant.route.tenantId).serviceCall(grant, call),
-      presenceLeave: (route, id, host, previous) => tenant(route.tenantId).presenceLeave(id, host, previous ?? null),
-      connectionReset: (route, id, epoch) => tenant(route.tenantId).connectionReset(id, epoch),
+      serviceCall: (grant, call) => tenant(grant.route).serviceCall(grant, call),
+      presenceLeave: (route, id, host, previous) => tenant(route).presenceLeave(id, host, previous ?? null),
+      connectionReset: (route, id, epoch) => tenant(route).connectionReset(id, epoch),
     },
     telemetry: controlTelemetryPort(control),
   };
@@ -233,7 +263,7 @@ const bindings: GatewayBindings = {
       return control().moduleInfo(project);
     }
   },
-  tenantLink: (env, route) => rpc<Pick<TenantRpc, "attachGateway" | "detachGateway">>((env as AssemblyGatewayEnv).TENANT, route.tenantId),
+  tenantLink: (env, route) => tenantStub<Pick<TenantRpc, "attachGateway" | "detachGateway">>(env as AssemblyGatewayEnv, route.tenantId, route),
   publicGuard: (env) => publicGuard(env as AssemblyGatewayEnv),
 };
 

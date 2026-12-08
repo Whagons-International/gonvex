@@ -18,9 +18,10 @@ import { clientAddress, FIXTURE_ADDRESS_HEADERS, UNKNOWN_ADDRESS } from "../publ
 import { admitUpgrade, type PublicGuardEnv, publicGuard } from "../public/guard";
 import { prewarmTenantForUpgrade, type PrewarmEnv } from "./prewarm";
 import { edgeAuthVerifyConfigured, edgeVerifierFor, serializeEdgeClaimsHeader, type EdgeAuthEnv } from "../assembly/edge-auth";
+import { isMultiRegionEnv, tenantStub, type ResidencyEnv } from "../assembly/residency";
 import type { EdgeSessionClaims } from "../edge-auth/index";
 
-export interface WebSocketRouteEnv extends GatewayEnv, PublicGuardEnv, PrewarmEnv, EdgeAuthEnv {
+export interface WebSocketRouteEnv extends GatewayEnv, PublicGuardEnv, PrewarmEnv, EdgeAuthEnv, ResidencyEnv {
   GATEWAY: DurableObjectNamespace;
   TENANT?: DurableObjectNamespace;
   /** Dev/test only: enables the fixture client-address override (public/address.ts). */
@@ -258,10 +259,14 @@ export async function handleWebSocketUpgrade(request: Request, env: WebSocketRou
   // When edge auth already verified `tenantId` statelessly, wake the Tenant DO directly with 0 Control DO RPCs.
   const prewarm = () => {
     if (verifiedEdgeClaims !== null) {
-      if (waitUntil && env.TENANT && verifiedEdgeClaims.tenantId) {
-        const tenantStub = env.TENANT.getByName(verifiedEdgeClaims.tenantId) as unknown as { ping?: () => Promise<number> };
-        if (typeof tenantStub.ping === "function") {
-          waitUntil(tenantStub.ping().catch(() => undefined));
+      // On multi-region stacks, tenant jurisdiction is per-tenant; never wake an unscoped DO here.
+      if (waitUntil && env.TENANT && verifiedEdgeClaims.tenantId && !isMultiRegionEnv(env)) {
+        const stub = tenantStub<{ ping?: () => Promise<number> }>(
+          env as { TENANT: DurableObjectNamespace } & ResidencyEnv,
+          verifiedEdgeClaims.tenantId,
+        );
+        if (typeof stub.ping === "function") {
+          waitUntil(stub.ping().catch(() => undefined));
         }
       }
       return;
