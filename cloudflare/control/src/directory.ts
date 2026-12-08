@@ -77,7 +77,11 @@ export function resolveTenant(ctx: Ctx, projectId: string, tenantId: string): Te
   if (!row) throw db.tenantDatabaseMissing(tenantKey);
   const canonical = str(row.tenant_id);
   if (row.database_url === null || row.database_url === undefined) throw db.tenantDatabaseMissing(canonical);
-  return { projectId: projectKey, tenantId: canonical, databaseUrl: str(row.database_url) };
+  const placement = ctx.tenantPlacement?.(projectKey, canonical);
+  const route: TenantRoute = { projectId: projectKey, tenantId: canonical, databaseUrl: str(row.database_url) };
+  if (placement?.region) route.region = placement.region;
+  if (placement?.locationHint) route.locationHint = placement.locationHint;
+  return route;
 }
 
 /** `ControlPlane::resolve_public_tenant`: needs an active directory row. */

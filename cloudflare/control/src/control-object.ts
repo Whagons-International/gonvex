@@ -45,8 +45,9 @@ import type { TenantPort } from "./tenant-port";
 import type { ControlConnection, Cost, Member, Outcome, ServiceGrant, ServicePrincipalConfig, TenantRoute } from "./types";
 import type { PerformanceRow, PreparedErrorEvent } from "../../kernel/telemetry/envelope";
 import { type ErrorSessionInput, TelemetryStore } from "../../kernel/telemetry/store";
+import { tenantStub, type ResidencyEnv } from "../../kernel/assembly/residency";
 
-export interface ControlEnv {
+export interface ControlEnv extends ResidencyEnv {
   /** Tenant objects, `idFromName(tenantId)`. */
   TENANT: DurableObjectNamespace;
   GONVEX_DASHBOARD_SESSION_SECRET?: string;
@@ -165,7 +166,7 @@ export class ControlObject extends DurableObject<ControlEnv> implements LiveConn
     return {
       sql: this.sql,
       config: this.config,
-      tenant: (route: TenantRoute) => env.TENANT.getByName(route.tenantId) as unknown as TenantPort,
+      tenant: (route: TenantRoute) => tenantStub<TenantPort>(env, route.tenantId, route),
       controlChanged: (projectId: string) => this.notify(projectId),
       fetch: (input, init) => fetch(input, init),
       tenantCalls: 0,

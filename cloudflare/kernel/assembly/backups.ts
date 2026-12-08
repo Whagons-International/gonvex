@@ -11,7 +11,7 @@
 //     POST /_gonvex/backups/drill               body `{ "prefix": "<snapshot>" }`: restore into a scratch object, verify, wipe
 //     GET  /_gonvex/residency?tenant=<id>       jurisdiction of the namespaces and, measured inside the objects, their colo
 
-import { stackJurisdiction, type ObjectResidency } from "./residency";
+import { allowedRegions, stackJurisdiction, tenantNamespace, tenantStub, type ObjectResidency, type ResidencyEnv, type TenantPlacement } from "./residency";
 import type { RestoreStep, SnapshotManifest } from "./snapshot";
 
 export interface SnapshotPort {
@@ -21,11 +21,12 @@ export interface SnapshotPort {
   operatorRestoreDiscard(): Promise<void>;
   gonvexResidency(): Promise<ObjectResidency>;
 }
-interface ControlBackupPort extends SnapshotPort { operatorBackupTenants(): Promise<Array<{ projectId: string; tenantId: string }>> }
+interface ControlBackupPort extends SnapshotPort {
+  operatorBackupTenants(): Promise<Array<{ projectId: string; tenantId: string; region?: string | null; locationHint?: string | null }>>;
+}
 
-export interface BackupEnv {
+export interface BackupEnv extends ResidencyEnv {
   GONVEX_ADMIN_KEY?: string;
-  GONVEX_JURISDICTION?: string;
   GONVEX_BACKUP_PREFIX?: string;
   /** "0" turns off the drills after each nightly backup. */
   GONVEX_BACKUP_DRILL?: string;
@@ -45,7 +46,7 @@ function sameText(left: string, right: string): boolean {
 }
 
 const control = (env: BackupEnv) => (env.CONTROL as { getByName(name: string): unknown }).getByName(CONTROL_NAME) as ControlBackupPort;
-const tenant = (env: BackupEnv, id: string) => (env.TENANT as { getByName(name: string): unknown }).getByName(id) as SnapshotPort;
+const tenant = (env: BackupEnv, id: string, placement?: TenantPlacement | null) => tenantStub<SnapshotPort>(env, id, placement);
 
 export interface BackupObjectResult { kind: "control" | "tenant"; name: string; prefix: string; ok: boolean; tables?: number; rows?: number; storedBytes?: number; blockedMs?: number; ms?: number; error?: string }
 export interface DrillResult { prefix: string; scratch: string; ok: boolean; steps: number; rows?: number; mismatches?: number; quickCheck?: string; error?: string }
@@ -61,11 +62,11 @@ const stamp = (at: Date) => at.toISOString().replace(/\.\d{3}Z$/, "Z").replaceAl
 
 /** Snapshots Control and every tenant Control lists. One failed object does not stop the others; `ok` is all of them. */
 /** Restores the snapshot at `prefix` into the fresh scratch tenant object `scratch`, verifies it, then wipes it. */
-export async function drillRestore(env: BackupEnv, prefix: string, scratch: string): Promise<DrillResult> {
+export async function drillRestore(env: BackupEnv, prefix: string, scratch: string, placement?: TenantPlacement | null): Promise<DrillResult> {
   if (!scratch.startsWith(DRILL_PREFIX) || !/^[a-z0-9-]{1,120}$/.test(scratch)) return { prefix, scratch, ok: false, steps: 0, error: "invalid scratch name" };
   try {
     if ((await control(env).operatorBackupTenants()).some((t) => t.tenantId === scratch)) return { prefix, scratch, ok: false, steps: 0, error: "scratch name is a tenant" };
-    const port = tenant(env, scratch);
+    const port = tenant(env, scratch, placement);
     const { steps, result } = await restoreObject(port, prefix, { discard: true });
     const report = result.report;
     return { prefix, scratch, ok: result.phase === "done", steps, ...(report ? { rows: report.rows, mismatches: report.mismatches.length, quickCheck: report.quickCheck } : {}), ...(result.error ? { error: result.error.slice(0, 400) } : {}) };
@@ -90,10 +91,14 @@ export async function runBackup(env: BackupEnv, options: { prefix?: string; stac
     }
   };
   await one("control", CONTROL_NAME, control(env), `${prefix}/control`);
-  let tenants: Array<{ projectId: string; tenantId: string }> = [];
+  let tenants: Array<{ projectId: string; tenantId: string; region?: string | null; locationHint?: string | null }> = [];
   try { tenants = await control(env).operatorBackupTenants(); }
   catch (error) { objects.push({ kind: "tenant", name: "*", prefix, ok: false, error: `tenant list: ${String((error as Error)?.message ?? error).slice(0, 400)}` }); }
-  for (const { tenantId } of tenants) await one("tenant", tenantId, tenant(env, tenantId), `${prefix}/tenants/${tenantId}`);
+  const tenantPlacements = new Map<string, TenantPlacement>();
+  for (const t of tenants) {
+    tenantPlacements.set(t.tenantId, { region: t.region ?? null, locationHint: t.locationHint ?? null });
+    await one("tenant", t.tenantId, tenant(env, t.tenantId, t), `${prefix}/tenants/${t.tenantId}`);
+  }
   // Tested restores: every night the Control snapshot, on Sundays (UTC) every tenant snapshot too, each restored into
   // a scratch object, verified (checksums, schema, integrity) and wiped again.
   const drills: DrillResult[] = [];
@@ -101,7 +106,8 @@ export async function runBackup(env: BackupEnv, options: { prefix?: string; stac
     const sunday = started.getUTCDay() === 0;
     for (const o of objects) {
       if (!o.ok || (o.kind === "tenant" && !sunday && options.drill !== "all")) continue;
-      drills.push(await drillRestore(env, o.prefix, `${DRILL_PREFIX}${stamp(started).toLowerCase().replace(/[^a-z0-9]/g, "")}-${drills.length}`));
+      const drillPlacement = o.kind === "tenant" ? tenantPlacements.get(o.name) : undefined;
+      drills.push(await drillRestore(env, o.prefix, `${DRILL_PREFIX}${stamp(started).toLowerCase().replace(/[^a-z0-9]/g, "")}-${drills.length}`, drillPlacement));
     }
   }
   const index: BackupIndex = {
@@ -142,14 +148,17 @@ export async function handleBackupRequest(request: Request, env: BackupEnv, stac
   if (!env.GONVEX_ADMIN_KEY || !sameText(request.headers.get("authorization") ?? "", `Bearer ${env.GONVEX_ADMIN_KEY}`)) return new Response(null, { status: 404 });
   if (url.pathname === "/_gonvex/residency" && request.method === "GET") {
     const tenantId = url.searchParams.get("tenant");
-    const listed = tenantId ? (await control(env).operatorBackupTenants()).some((t) => t.tenantId === tenantId) : false;
-    if (tenantId && !listed) return json({ error: "no such tenant" }, 404);
+    const found = tenantId ? (await control(env).operatorBackupTenants()).find((t) => t.tenantId === tenantId) : undefined;
+    if (tenantId && !found) return json({ error: "no such tenant" }, 404);
     const idOf = (ns: DurableObjectNamespace, name: string) => { const id = ns.idFromName(name); return { id: id.toString(), jurisdiction: (id as { jurisdiction?: string }).jurisdiction ?? null }; };
+    const allowed = allowedRegions(env);
     return json({
       stack, jurisdiction: stackJurisdiction(env),
+      ...(allowed !== null ? { allowedRegions: allowed } : {}),
       kernel: { colo: (request as { cf?: { colo?: string } }).cf?.colo ?? null },
-      ids: { control: idOf(env.CONTROL, CONTROL_NAME), ...(tenantId ? { tenant: idOf(env.TENANT, tenantId) } : {}) },
-      objects: { control: await control(env).gonvexResidency(), ...(tenantId ? { tenant: await tenant(env, tenantId).gonvexResidency() } : {}) },
+      ids: { control: idOf(env.CONTROL, CONTROL_NAME), ...(tenantId && found ? { tenant: idOf(tenantNamespace(env, found.region), tenantId) } : {}) },
+      ...(tenantId && found ? { placement: { region: found.region ?? null, locationHint: found.locationHint ?? null } } : {}),
+      objects: { control: await control(env).gonvexResidency(), ...(tenantId && found ? { tenant: await tenant(env, tenantId, found).gonvexResidency() } : {}) },
     });
   }
   if (!env.BACKUPS) return json({ error: "no BACKUPS bucket is bound" }, 503);
@@ -171,7 +180,18 @@ export async function handleBackupRequest(request: Request, env: BackupEnv, stac
     if (!prefix) return json({ error: "prefix (a snapshot) is required" }, 400);
     const kind = body.object;
     if (kind === "control") return json(await restoreObject(control(env), prefix));
-    if (kind === "tenant" && typeof body.tenant === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(body.tenant)) return json(await restoreObject(tenant(env, body.tenant), prefix));
+    if (kind === "tenant" && typeof body.tenant === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(body.tenant)) {
+      const explicitRegion = typeof body.region === "string" ? body.region : undefined;
+      const explicitHint = typeof body.locationHint === "string" ? body.locationHint : undefined;
+      const found = explicitRegion === undefined && explicitHint === undefined
+        ? (await control(env).operatorBackupTenants()).find((t) => t.tenantId === body.tenant)
+        : undefined;
+      const placement: TenantPlacement = {
+        region: explicitRegion ?? found?.region ?? null,
+        locationHint: explicitHint ?? found?.locationHint ?? null,
+      };
+      return json(await restoreObject(tenant(env, body.tenant, placement), prefix));
+    }
     return json({ error: "object must be control, or tenant with a tenant id" }, 400);
   }
   return new Response(null, { status: 404 });

@@ -1,7 +1,7 @@
 // K19's release builder runs outside the 128 MiB Worker isolate, in a Container.
 import { DurableObject } from "cloudflare:workers";
-import { resident, residentHandler, stackJurisdiction } from "./residency";
-interface Env {
+import { allowedRegions, resident, residentHandler, stackJurisdiction, type ResidencyEnv } from "./residency";
+interface Env extends ResidencyEnv {
   BUILDER: DurableObjectNamespace<Builder>;
   GONVEX_RELEASE_BUILDER_TOKEN: string;
   GONVEX_KERNEL_URL: string;
@@ -24,8 +24,8 @@ export function containerRequest(request: Request): Request {
 class Builder extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     if (!this.env.GONVEX_KERNEL_SCRIPT.startsWith("gonvex-cf-dev-")) return new Response("development target required", { status: 503 });
-    // Data residency: an image that predates GONVEX_STACK_OPTIONS would redeploy the runtime without the jurisdiction.
-    if (stackJurisdiction(this.env) && this.env.GONVEX_BUILDER_RESIDENCY !== "1") {
+    // Data residency: an image that predates GONVEX_STACK_OPTIONS would redeploy the runtime without residency settings.
+    if ((stackJurisdiction(this.env) || allowedRegions(this.env)) && this.env.GONVEX_BUILDER_RESIDENCY !== "1") {
       return new Response("this stack has a jurisdiction and its release builder image cannot keep it; publish with a residency-aware builder image", { status: 503 });
     }
     const container = this.ctx.container;

@@ -1,5 +1,6 @@
 // Files configuration, read from Worker vars and secrets.
 import type { S3Credentials } from "./sigv4";
+import { filesBucketName, type FilesBucketEnv } from "../assembly/residency";
 
 export interface FilesConfig {
   /** `GONVEX_PUBLIC_URL`: the origin that serves `/storage/*` (the router). */
@@ -31,10 +32,10 @@ export const DEFAULT_DOWNLOAD_SECONDS = 10 * 60;
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 
 /** The configuration, or `undefined` when storage is not configured (Rust: "storage is not configured"). */
-export function filesConfigFromEnv(env: Record<string, unknown>): FilesConfig | undefined {
+export function filesConfigFromEnv(env: Record<string, unknown>, region?: string | null): FilesConfig | undefined {
   const publicUrl = text(env["GONVEX_PUBLIC_URL"]);
   const secret = text(env["GONVEX_STORAGE_SECRET"]);
-  const bucket = text(env["GONVEX_STORAGE_BUCKET"]);
+  const bucket = region !== undefined ? filesBucketName(env as FilesBucketEnv, region) : text(env["GONVEX_STORAGE_BUCKET"]);
   if (!publicUrl || !secret || !bucket) return undefined;
   const limit = Number(text(env["GONVEX_STORAGE_PROXY_MAX_BYTES"]) || DEFAULT_PROXY_MAX_BYTES);
   const endpoint = text(env["GONVEX_S3_ENDPOINT"]);

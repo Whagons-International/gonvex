@@ -2,7 +2,7 @@
  * Operator configuration, read from the Worker's vars and secrets with the
  * reference's names (rust/crates/runtime/src/config.rs).
  */
-import { stackRegion } from "./regions";
+import { allowedRegions, stackRegion, type AllowedRegion } from "./regions";
 
 export interface OperatorEnv {
   GONVEX_ADMIN_KEY?: string;
@@ -33,6 +33,8 @@ export interface OperatorEnv {
   GONVEX_DEV_TRANSFER_TENANTS?: string;
   /** Data residency: the jurisdiction every object of the stack is placed in (regions.ts, kernel/assembly/residency.ts). */
   GONVEX_JURISDICTION?: string;
+  /** Opt-in multi-region shared-stack allowlist, e.g. `"default,eu"`. */
+  GONVEX_ALLOWED_REGIONS?: string;
   [binding: string]: unknown;
 }
 
@@ -54,6 +56,8 @@ export interface OperatorConfig {
   devTransferTenants: string;
   /** The stack's jurisdiction (`null`: none); new tenants are recorded in it (regions.ts). */
   jurisdiction?: string | null;
+  /** Opt-in multi-region allowed regions (`null`: single-jurisdiction / default mode). */
+  allowedRegions?: readonly AllowedRegion[] | null;
 }
 
 /**
@@ -97,5 +101,6 @@ export function operatorConfig(env: OperatorEnv): OperatorConfig {
     devTransferTarget: typeof env.GONVEX_DEV_TRANSFER_TARGET === "string" ? env.GONVEX_DEV_TRANSFER_TARGET : "",
     devTransferTenants: typeof env.GONVEX_DEV_TRANSFER_TENANTS === "string" ? env.GONVEX_DEV_TRANSFER_TENANTS : "",
     jurisdiction: stackRegion(env),
+    allowedRegions: allowedRegions(env),
   };
 }

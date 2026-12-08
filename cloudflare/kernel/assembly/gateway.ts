@@ -1,7 +1,8 @@
 // Production session ports. No fixture handlers or K05 stand-ins enter this graph.
 import { tenantDispatchWithDeadline } from "./deadline";
+import { tenantStub, type ResidencyEnv } from "./residency";
 import { GatewayObjectBase, type GatewayBindings, type GatewayEnv } from "../session/placement/gateway";
-import type { Ports } from "../session/ports";
+import type { Ports, TenantRoute } from "../session/ports";
 import { rpc, type TenantRpc } from "../session/rpc";
 import { publicGuard, type PublicGuardEnv } from "../public/guard";
 import { controlTelemetryPort, type TelemetryControlRpc } from "../telemetry/port";
@@ -17,7 +18,7 @@ type Control = Pick<SessionControlObject,
   "sessionPublicTenant" | "sessionRevalidate" | "sessionDispatch" | "serviceAuthenticate" |
   "serviceControl" | "moduleInfo" | "moduleEpoch" | "connectionState" | "watch" | "watchModule" | "runtimeInstance"> & TelemetryControlRpc;
 
-export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv {
+export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv, ResidencyEnv {
   GATEWAY: DurableObjectNamespace<any>;
   CONTROL: DurableObjectNamespace<any>;
   TENANT: DurableObjectNamespace<any>;
@@ -27,7 +28,7 @@ export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv {
 
 export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
   const control = () => rpc<Control>(env.CONTROL, "control");
-  const tenant = (id: string) => rpc<Required<TenantRpc>>(env.TENANT, id);
+  const tenant = (route: TenantRoute) => tenantStub<Required<TenantRpc>>(env, route.tenantId, route);
   const leases = leasesFor(env);
   const controlReads = controlReadsFor(env);
   return {
@@ -45,7 +46,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
         const leased = id ? leases.session(token, project, id) : undefined;
         if (leased) {
           try {
-            const admitted = admittedMember(await tenant(leased.route.tenantId).admit(leased.identity.account.id, { prewarm: true }));
+            const admitted = admittedMember(await tenant(leased.route).admit(leased.identity.account.id, { prewarm: true }));
             if (admitted) return { ok: true, value: { ...leased, member: admitted.member, admissionRevision: admitted.admissionRevision } };
           } catch { /* Control answers below */ }
           leases.drop(token, project, id!);
@@ -103,12 +104,12 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
     tenants: {
       dispatch: async (socket, frame) => {
         const route = socket.tenant!.route;
-        return tenantDispatchWithDeadline(route.projectId, frame, () => tenant(route.tenantId).dispatch(socket, frame),
-          (id, path) => rpc<{ recordOverrun(id: string, path: string): Promise<"quarantined" | "committed" | "unrelated"> }>(env.TENANT, route.tenantId).recordOverrun(id, path));
+        return tenantDispatchWithDeadline(route.projectId, frame, () => tenant(route).dispatch(socket, frame),
+          (id, path) => tenantStub<{ recordOverrun(id: string, path: string): Promise<"quarantined" | "committed" | "unrelated"> }>(env, route.tenantId, route).recordOverrun(id, path));
       },
-      serviceCall: (grant, call) => tenant(grant.route.tenantId).serviceCall(grant, call),
-      presenceLeave: (route, id, host, previous) => tenant(route.tenantId).presenceLeave(id, host, previous ?? null),
-      connectionReset: (route, id, epoch) => tenant(route.tenantId).connectionReset(id, epoch),
+      serviceCall: (grant, call) => tenant(grant.route).serviceCall(grant, call),
+      presenceLeave: (route, id, host, previous) => tenant(route).presenceLeave(id, host, previous ?? null),
+      connectionReset: (route, id, epoch) => tenant(route).connectionReset(id, epoch),
     },
     telemetry: controlTelemetryPort(control),
   };
@@ -129,7 +130,7 @@ const bindings: GatewayBindings = {
       return control().moduleInfo(project);
     }
   },
-  tenantLink: (env, route) => rpc<Pick<TenantRpc, "attachGateway" | "detachGateway">>((env as AssemblyGatewayEnv).TENANT, route.tenantId),
+  tenantLink: (env, route) => tenantStub<Pick<TenantRpc, "attachGateway" | "detachGateway">>(env as AssemblyGatewayEnv, route.tenantId, route),
   publicGuard: (env) => publicGuard(env as AssemblyGatewayEnv),
 };
 

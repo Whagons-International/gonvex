@@ -9,7 +9,7 @@ import { handleStorageRequest, STORAGE_PREFIX } from "../router/storage/index";
 import { filesConfigFromEnv } from "../kernel/files/config";
 import type { FilesTenantRpc } from "../kernel/files/rpc";
 import { handleIngressRequest } from "../router/ingress/routes";
-import { resident, residentHandler } from "../kernel/assembly/residency";
+import { filesBucket, filesBucketByName, isMultiRegionEnv, resident, residentHandler, stackJurisdiction, tenantStub, type FilesBucketEnv, type TenantPlacement } from "../kernel/assembly/residency";
 import { handleBackupRequest, runBackup, type BackupEnv } from "../kernel/assembly/backups";
 import { SessionControlObject as Control } from "../kernel/assembly/control";
 import { AssemblyGateway as Gateway } from "../kernel/assembly/gateway";
@@ -30,7 +30,39 @@ export type PublicLimiterObject = PublicLimiter;
 export const IngressObject = resident(Ingress);
 export type IngressObject = Ingress;
 
-interface ServingEnv extends Env, TransferEnv { GONVEX_ASSEMBLY_FIXTURE_KEY?: string; GONVEX_STACK_NAME?: string; GONVEX_MAINTENANCE?: string }
+interface ServingEnv extends Env, TransferEnv, Omit<FilesBucketEnv, "FILES"> { GONVEX_ASSEMBLY_FIXTURE_KEY?: string; GONVEX_STACK_NAME?: string; GONVEX_MAINTENANCE?: string }
+
+/** Bounded in-isolate placement cache for multi-region `/storage/*` (region/hint are immutable after creation). */
+const STORAGE_PLACEMENT_CACHE_MAX = 4_096;
+const storagePlacements = new Map<string, TenantPlacement>();
+
+async function resolveStorageTenant(env: ServingEnv, projectId: string, tenantId: string): Promise<{
+  tenant: FilesTenantRpc;
+  bucket: R2Bucket | undefined;
+  bucketFor: (bucketName: string) => R2Bucket | undefined;
+} | null> {
+  const key = `${projectId}\u0000${tenantId}`;
+  let placement = storagePlacements.get(key);
+  if (!placement) {
+    const control = env.CONTROL.getByName("control") as unknown as {
+      tenantPlacement(p: string, t: string): Promise<{ region: string | null; locationHint: string | null } | null>;
+    };
+    const found = await control.tenantPlacement(projectId, tenantId);
+    if (!found) return null;
+    placement = found;
+    if (storagePlacements.size >= STORAGE_PLACEMENT_CACHE_MAX) {
+      const oldest = storagePlacements.keys().next().value;
+      if (oldest !== undefined) storagePlacements.delete(oldest);
+    }
+    storagePlacements.set(key, placement);
+  }
+  const region = placement.region ?? null;
+  return {
+    tenant: tenantStub<FilesTenantRpc>(env, tenantId, placement),
+    bucket: filesBucket(env, region),
+    bucketFor: (bucketName) => filesBucketByName(env, bucketName, region),
+  };
+}
 
 export default residentHandler({
   async fetch(request, env, ctx): Promise<Response> {
@@ -57,9 +89,16 @@ export default residentHandler({
     const dev = await handleDevRequest(request, env, ctx);
     if (dev) return dev;
     if (url.pathname.startsWith("/auth/")) return env.CONTROL.getByName("control").fetch(request);
-    if (url.pathname.startsWith(STORAGE_PREFIX)) return handleStorageRequest(request, {
-      bucket: env.FILES, config: filesConfigFromEnv(env as unknown as Record<string, unknown>), tenant: (id) => env.TENANT.getByName(id) as unknown as FilesTenantRpc,
-    });
+    if (url.pathname.startsWith(STORAGE_PREFIX)) {
+      const multi = isMultiRegionEnv(env);
+      const envRecord = env as unknown as Record<string, unknown>;
+      return handleStorageRequest(request, {
+        bucket: env.FILES,
+        config: filesConfigFromEnv(envRecord) ?? filesConfigFromEnv(envRecord, stackJurisdiction(env)),
+        tenant: (id) => tenantStub<FilesTenantRpc>(env, id),
+        ...(multi ? { resolve: (project, tenantId) => resolveStorageTenant(env, project, tenantId) } : {}),
+      });
+    }
     const ingress = await handleIngressRequest(request, env);
     return ingress ?? Response.json({ error: "not found" }, { status: 404 });
   },

@@ -23,7 +23,7 @@ import type { OperatorTenantPort, PortResult, RowsQuery } from "./tenant/port";
 import { internalTable, validIdent } from "./tenant/rows";
 import { findPrincipal } from "../src/auth";
 import { manifestAccess } from "../../kernel/principals/manifest";
-import { admitRegion, recordRegion, regionsOf, tenantRegion } from "./regions";
+import { admitPlacement, deletePlacement, deleteProjectPlacements, placementOfTenant, placementsOf, recordPlacement, tenantPlacementFromMap } from "./regions";
 
 export interface Op {
   ctx: Ctx;
@@ -31,7 +31,7 @@ export interface Op {
   config: OperatorConfig;
   sync: SyncCoordinator;
   releases: R2Bucket | undefined;
-  tenant(tenantId: string): OperatorTenantPort;
+  tenant(tenantId: string, projectId?: string): OperatorTenantPort;
   /** `RuntimeEvent::ControlChanged`. */
   controlChanged(projectId: string): void;
   /** Live authenticated sockets per tenant of a project, as socket owners report them (K06 `connectionState`). */
@@ -39,7 +39,7 @@ export interface Op {
   /** Applies the active release to a new tenant object and waits for it. */
   provisionTenant(projectId: string, tenantId: string, planId: string): Promise<void>;
   /** Deletes a tenant object's storage. */
-  deleteTenantStorage(tenantId: string): Promise<void>;
+  deleteTenantStorage(tenantId: string, projectId?: string): Promise<void>;
 }
 
 type Handler = (op: Op, request: Request, url: URL, params: string[]) => Promise<Response>;
@@ -525,8 +525,9 @@ const deleteProject: Handler = async (op, request, _url, [project]) => {
   // A publication still in flight would re-activate the project's release after it is retired below.
   if (!beginProjectDeletion(op, project!, true, () => op.ctx.sql.run(`UPDATE gonvex_runtime_projects SET status='deleting',updated_at=${NOW} WHERE id=$1`, project))) return error(409, SYNC_IN_FLIGHT);
   const tenants = op.ctx.sql.all("SELECT tenant_id FROM gonvex_runtime_tenants WHERE project_id=$1 AND runtime_created=1 AND database_url<>''", project).map((t) => str(t.tenant_id));
-  for (const tenant of tenants) await op.deleteTenantStorage(tenant);
+  for (const tenant of tenants) await op.deleteTenantStorage(tenant, project);
   op.ctx.sql.tx(() => {
+    deleteProjectPlacements(op.ctx.sql, project!);
     op.ctx.sql.run("DELETE FROM gonvex_runtime_projects WHERE id=$1 AND status='deleting'", project);
     retireProjectRelease(op, project!);
     // Deletion committed: the id is free again, as in Rust (a later sync or create of it proceeds normally).
@@ -1088,17 +1089,20 @@ const listTenants: Handler = async (op, request, url) => {
        AND status NOT IN('deleted','disabled') ORDER BY project_id,name,tenant_id`,
     (project ?? "").trim(),
   );
-  const regions = regionsOf(op.ctx.sql, (project ?? "").trim());
-  // `region` only where there is one: a stack without a jurisdiction keeps the reference's exact tenant shape.
+  const placements = placementsOf(op.ctx.sql, (project ?? "").trim());
+  // `region` / `locationHint` only where set: a stack without them keeps the reference's exact tenant shape.
   return json({ tenants: rows.map((row) => {
-    const region = tenantRegion(regions, op.config.jurisdiction ?? null, str(row.project_id), str(row.tenant_id));
-    return region === null ? tenantJson(row) : { ...tenantJson(row), region };
+    const placement = tenantPlacementFromMap(placements, op.config.jurisdiction ?? null, str(row.project_id), str(row.tenant_id));
+    const item = tenantJson(row);
+    if (placement.region !== null) item.region = placement.region;
+    if (placement.locationHint !== null) item.locationHint = placement.locationHint;
+    return item;
   }) });
 };
 
 /** lib.rs `provision_runtime_tenant` with store `create_runtime_tenant`. */
-async function provisionRuntimeTenant(op: Op, projectRaw: string, requested: string | undefined, nameRaw: string, regionRaw?: unknown): Promise<Record<string, unknown>> {
-  const admitted = admitRegion(op.config.jurisdiction ?? null, regionRaw);
+async function provisionRuntimeTenant(op: Op, projectRaw: string, requested: string | undefined, nameRaw: string, regionRaw?: unknown, locationHintRaw?: unknown): Promise<Record<string, unknown>> {
+  const admitted = admitPlacement(op.config.jurisdiction ?? null, regionRaw, locationHintRaw, op.config.allowedRegions);
   if ("error" in admitted) throw new Error(dbError.protocol(admitted.error));
   const release = op.sync.activeRelease(projectRaw);
   if (!release) throw new Error("install the TypeScript module before creating the first tenant shard");
@@ -1137,10 +1141,11 @@ async function provisionRuntimeTenant(op: Op, projectRaw: string, requested: str
     );
     tenant = { id: tenantId, projectId, name, database: databaseName, databaseAlias, status: "active" };
   }
-  // The region is fixed when the tenant is first created; data residency never changes silently.
-  op.ctx.sql.tx(() => recordRegion(op.ctx.sql, projectId, tenantId, admitted.region));
-  const region = tenantRegion(regionsOf(op.ctx.sql, projectId), op.config.jurisdiction ?? null, projectId, tenantId);
-  if (region !== null) tenant.region = region;
+  // Placement is fixed when the tenant is first created; data residency and hint never change silently.
+  op.ctx.sql.tx(() => recordPlacement(op.ctx.sql, projectId, tenantId, admitted.region, admitted.locationHint));
+  const placement = placementOfTenant(op.ctx.sql, op.config.jurisdiction ?? null, projectId, tenantId);
+  if (placement.region !== null) tenant.region = placement.region;
+  if (placement.locationHint !== null) tenant.locationHint = placement.locationHint;
   await op.provisionTenant(projectId, tenantId, release.planId);
   op.ctx.sql.tx(() => op.ctx.sql.run(`UPDATE gonvex_runtime_tenants SET provisioned=1,updated_at=${NOW} WHERE project_id=$1 AND tenant_id=$2`, projectId, tenantId));
   return tenant;
@@ -1155,7 +1160,7 @@ const createTenantShard: Handler = async (op, request) => {
   const name = (typeof payload.name === "string" ? payload.name : "").trim();
   await op.auth.authorizeProjectResource(request.headers, projectId, "projects:update", true);
   try {
-    return json(await provisionRuntimeTenant(op, projectId, requested, name, payload.region), 201);
+    return json(await provisionRuntimeTenant(op, projectId, requested, name, payload.region, payload.locationHint), 201);
   } catch (cause) {
     return error(422, cause instanceof Error ? cause.message : String(cause));
   }
@@ -1177,8 +1182,11 @@ const deleteTenantShard: Handler = async (op, request, url, [tenantRaw]) => {
   if (!bool(row.runtime_created) || str(row.database_mode) !== "multiTenant") return error(422, dbError.protocol("only runtime-created multi-tenant shards may be deleted through this operation"));
   op.ctx.sql.tx(() => op.ctx.sql.run(`UPDATE gonvex_runtime_tenants SET status='deleting',updated_at=${NOW} WHERE project_id=$1 AND tenant_id=$2`, project, tenant));
   op.controlChanged(project!); // X17j: the tenant is rejected from now on; gateways drop leases that skip resolveTenant
-  await op.deleteTenantStorage(tenant);
-  op.ctx.sql.tx(() => op.ctx.sql.run("DELETE FROM gonvex_runtime_tenants WHERE project_id=$1 AND tenant_id=$2 AND status='deleting'", project, tenant));
+  await op.deleteTenantStorage(tenant, project);
+  op.ctx.sql.tx(() => {
+    deletePlacement(op.ctx.sql, project, tenant);
+    op.ctx.sql.run("DELETE FROM gonvex_runtime_tenants WHERE project_id=$1 AND tenant_id=$2 AND status='deleting'", project, tenant);
+  });
   return json({ ok: true });
 };
 

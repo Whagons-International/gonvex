@@ -12,9 +12,10 @@
  */
 import { rustTenantError, waitForRelease, type OperatorTenantPort } from "../../control/operator/tenant/port.ts";
 import type { RolloutMessage, RolloutReport } from "../../control/operator/release.ts";
+import { tenantStub, type ResidencyEnv } from "../../kernel/assembly/residency.ts";
 import { CONTROL_NAME, type DevRouterEnv } from "./routes.ts";
 
-export interface RolloutEnv extends DevRouterEnv {
+export interface RolloutEnv extends DevRouterEnv, ResidencyEnv {
   TENANT: DurableObjectNamespace;
 }
 
@@ -22,7 +23,7 @@ const CONSUMER_BUDGET_MS = 12 * 60 * 1000;
 const POLL_MS = 250;
 
 export async function runRolloutStep(message: RolloutMessage, env: RolloutEnv, budgetMs = CONSUMER_BUDGET_MS): Promise<RolloutReport | "retry"> {
-  const tenant = env.TENANT.getByName(message.tenant) as unknown as OperatorTenantPort;
+  const tenant = tenantStub<OperatorTenantPort>(env, message.tenant, { region: message.region ?? null, locationHint: message.locationHint ?? null });
   let status;
   try {
     status = await waitForRelease(tenant, message.planId, message.project, Date.now() + budgetMs, POLL_MS);

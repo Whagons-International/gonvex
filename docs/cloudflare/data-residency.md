@@ -24,28 +24,59 @@ Local workerd does not implement jurisdictions ("Jurisdiction restrictions are n
 tests (`kernel/assembly/residency-test`) therefore use fake namespaces. Real placement is proven on a deployed stack
 through the route above.
 
-## Tenant regions in the control catalog
+## Tenant regions and location hints in the control catalog
 
-`gonvex_cf_tenant_regions` (`control/operator/regions.ts`) records the region a tenant was created for:
+`gonvex_cf_tenant_regions` (`control/operator/regions.ts`) records the hard region (`eu`, `fedramp`, or `null` for default)
+and optional best-effort Cloudflare Durable Object `location_hint` each tenant was created for. Existing Control DOs
+upgrade idempotently (`installRegionSchema` adds `location_hint` when absent without touching existing rows).
 
-- `POST /dev/tenants` accepts `region`. When `region` is absent, the tenant gets the stack's region.
-- A region the stack cannot place is refused (422) before anything is written: any region on a stack without a
-  jurisdiction, or a region that differs from the stack's.
-- `GET /dev/tenants` reports `region` when there is one. A stack without a jurisdiction keeps the exact reference
-  tenant shape.
+- `POST /dev/tenants` accepts optional `region` and `locationHint`.
+  - When `region` is absent, the tenant inherits the stack's home jurisdiction (or default when unset).
+  - Official `locationHint` values (`LOCATION_HINTS` in `kernel/assembly/residency.ts`): `wnam`, `enam`, `sam`,
+    `weur`, `eeur`, `apac`, `oc`, `afr`, `me`.
+  - `locationHint` is validated for compatibility with any hard jurisdiction: `eu` admits only absent, `weur`, or
+    `eeur`; `fedramp` admits only absent, `wnam`, or `enam`. Unknown or conflicting values are refused (422) before
+    anything is written.
+  - A region the stack cannot place is refused (422) before anything is written: on a single-jurisdiction or default
+    stack, any region that differs from the stack's is refused; on a multi-region stack, any region outside
+    `GONVEX_ALLOWED_REGIONS` is refused.
+- `GET /dev/tenants` reports `region` and `locationHint` only when set. A tenant with neither keeps the exact
+  reference tenant shape.
+- Control includes `region` and `locationHint` on `TenantRoute` (omitted when unset) so Gateway, Ingress, Actions,
+  Sandbox, Rollout, Prewarm, and Backups all address the tenant Durable Object through one centralized helper
+  (`tenantStub(env, tenantId, placement)` in `kernel/assembly/residency.ts`), passing `{ locationHint }` into
+  `namespace.getByName` / `namespace.get`.
 
-### Next step: several regions on one stack (designed, not built)
+### Preserving placement during P03 tenant transfer and staging migration
 
-1. **Routing.** Resolve the tenant route's `region` along with the route itself (Control already returns
-   `TenantRoute`), and pick the namespace as `tenantNamespace(env, region)`, which is `env.TENANT.jurisdiction(region)`
-   or the stack default. Do this in the same places `rpc(env.TENANT, …)` is used today, behind one helper. The region
-   is immutable after creation, so a cached route never goes stale.
-2. **Files.** Add one files binding per region (`FILES_EU` …), chosen by the same helper. `_gonvex_files.bucket`
-   already records the bucket of each file.
-3. **Control stays home.** Accounts and memberships are global, so Control itself stays in the stack's home
-   jurisdiction. A stack that hosts EU tenants keeps the EU home if any of its accounts belong to EU customers.
-4. **Moving a tenant between regions** is a snapshot and restore (below) into the other namespace, followed by a
-   region update in the same Control write that repoints the route.
+Cloudflare pins a Durable Object's location on its first instantiation. To avoid pinning migrated LATAM/EU/APAC
+tenants to the operator machine's region (e.g. US-West), P03 transfer and the staging migration orchestrator propagate
+placement on every request (starting with `wipe`):
+
+- `POST /__tenant-transfer/t/<tenantId>/<op>` (`kernel/assembly/tenant-transfer.ts`) reads `region` / `locationHint`
+  from query parameters or headers (`x-gonvex-region`, `x-gonvex-location-hint`), fails closed (422) on unknown,
+  disallowed, or conflicting values, and routes via `tenantStub`.
+- `ObjectClient` (`tools/tenant-transfer/src/transfer.mjs`) accepts optional `region` and `locationHint` and sends
+  them as headers.
+- `scripts/migrate-staging.mjs` accepts per-tenant `region` / `locationHint` (plus manifest-level `defaultRegion` /
+  `defaultLocationHint`), validates them during `plan` and `run` (fail closed before touching remote objects or
+  routing), persists them in the migration state file, and passes them to both `ObjectClient` and the routing flip.
+
+## Multi-region shared stacks (`GONVEX_ALLOWED_REGIONS`)
+
+Existing single-jurisdiction stacks (`GONVEX_JURISDICTION=eu|fedramp`) remain 100% fail-closed and unchanged by
+default. To host tenants from more than one region on one stack, opt in explicitly with `stack: { regions: ['default', 'eu'] }`
+(`deployAssembly` / `servingConfigs`) or `GONVEX_ALLOWED_REGIONS=default,eu`:
+
+| Piece | Effect |
+| --- | --- |
+| Allowed regions | `GONVEX_ALLOWED_REGIONS` (comma-separated subset of `default`, `eu`, `fedramp`) is set on all five Workers. `admitRegion` / `admitPlacement` admit any region in the set (`region: "default"` explicitly selects a non-jurisdiction tenant even when the stack has a home jurisdiction) and refuse anything outside it (422). |
+| Per-tenant DO routing | `residentEnv` keeps Control, Gateway, Ingress, and other stack-level namespaces in the stack's home jurisdiction (`GONVEX_JURISDICTION`, if set), while leaving `TENANT` and `ACTION_HOST` dynamic. `tenantNamespace(env, region)` and `tenantStub(env, tenantId, placement)` select `env.TENANT.jurisdiction(region)` for `eu`/`fedramp` and `env.TENANT` for default tenants. |
+| Strict `assertResidentObject` | On a single-jurisdiction stack, asserts `id.jurisdiction === GONVEX_JURISDICTION`. On a multi-region stack, asserts `(id.jurisdiction ?? "default")` is in `GONVEX_ALLOWED_REGIONS`, refusing any object outside the allowed set (including unrestricted objects when `"default"` is not allowed). |
+| Per-region R2 files buckets | `servingConfigs` emits `FILES_EU` (`<name>-files-eu`, `jurisdiction: "eu"`) and/or `FILES_FEDRAMP` (`<name>-files-fedramp`, `jurisdiction: "fedramp"`) plus `GONVEX_STORAGE_BUCKET_<REGION>` on `kernel`, `runtime`, `actions`, and `sandbox`. `filesBucket(env, region)` selects the matching regional bucket and fails closed (throws) if a required regional binding is missing. Existing `_gonvex_files.bucket` rows remain readable via `filesBucketByName`. |
+| Observability & telemetry | Workers Logs and Analytics Engine default off whenever `regions` includes any jurisdiction (`eu` or `fedramp`), unless explicitly opted back in with `observability: true` / `telemetry: true`. |
+| Control stays home | Accounts and memberships are global, so Control itself stays in the stack's home jurisdiction (`GONVEX_JURISDICTION`, or default if unset). A multi-region stack that hosts EU tenants whose accounts must remain in the EU should set `stack: { jurisdiction: 'eu', regions: ['default', 'eu'] }` so Control stays in `eu` while non-EU tenants can still be placed in `default` with a per-tenant `locationHint`. |
+| Moving a tenant between regions | Snapshot and restore (`/_gonvex/backups/restore` accepts optional `region` and `locationHint`) into the target namespace, followed by updating the tenant's placement record in Control. |
 
 ## Snapshots, backups and restore
 

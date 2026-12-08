@@ -41,6 +41,8 @@ export function filesRpc(files: TenantFiles): FilesTenantRpc {
 export interface ActionFilesOptions {
   tenant: FilesTenantRpc;
   bucket: R2Bucket | undefined;
+  /** Optional resolver for a row's recorded `_gonvex_files.bucket` (multi-region backward compatibility). */
+  bucketFor?: (bucketName: string) => R2Bucket | undefined;
   config: FilesConfig | undefined;
 }
 
@@ -76,7 +78,8 @@ export class ActionFiles {
   async readFile(session: FilesSession, fileId: string, maxBytes: number): Promise<{ bytes: Uint8Array; metadata: FileMetadata }> {
     if (!this.options.config || !this.options.bucket) throw new Error(NOT_CONFIGURED);
     const target = await this.options.tenant.filesReadTarget(session, fileId);
-    const object = await this.options.bucket.get(target.objectKey);
+    const readBucket = this.options.bucketFor?.(target.metadata.bucket) ?? this.options.bucket;
+    const object = await readBucket.get(target.objectKey);
     if (!object) throw new Error("object storage returned 404 Not Found");
     if (object.size > maxBytes) {
       await object.body.cancel();

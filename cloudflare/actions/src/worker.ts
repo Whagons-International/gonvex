@@ -26,8 +26,9 @@ import { runCall, runClaimed, type RunnerDeps, type RunOutcome } from "./runner.
 import { ActionRuntime, profileOf, type ActionReport } from "./runtime.js";
 import type { ActionSession } from "./session.js";
 import { publicLimits, type PublicLimitsEnv } from "../../kernel/public/config";
+import { tenantStub as resolveTenantStub, type ResidencyEnv, type TenantPlacement } from "../../kernel/assembly/residency";
 
-export interface ActionEnv extends PublicLimitsEnv {
+export interface ActionEnv extends PublicLimitsEnv, ResidencyEnv {
   /** Tenant objects, `getByName(tenantId)`; they expose `TenantActions`' methods by RPC (tenant.ts). */
   TENANT: DurableObjectNamespace;
   /** Workflow step timeout for a run (default "24 hours"; agent Actions have no other deadline). */
@@ -41,9 +42,9 @@ export interface ActionWorkerConfig<Env extends ActionEnv = ActionEnv> {
   registry(env: Env, projectId: string): ModuleRegistry;
   control?(env: Env): ControlPort | undefined;
   /** `ctx.scheduler` from an Action. Default: the tenant's `schedule` RPC (K11's `Scheduler.enqueue`). */
-  scheduler?(env: Env, tenantId: string): SchedulerPort | undefined;
-  storage?(env: Env, tenantId: string): StoragePort | undefined;
-  sandbox?(env: Env, tenantId: string): SandboxPort | undefined;
+  scheduler?(env: Env, tenantId: string, placement?: TenantPlacement): SchedulerPort | undefined;
+  storage?(env: Env, tenantId: string, placement?: TenantPlacement): StoragePort | undefined;
+  sandbox?(env: Env, tenantId: string, placement?: TenantPlacement): SandboxPort | undefined;
   fetcher?(env: Env): Fetcher | undefined;
   /** Renewal interval override (tests). */
   renewMs?: number;
@@ -62,22 +63,22 @@ type TenantStub = TenantActionPort & HandoffTenantPort & {
   schedule(request: ScheduleRequest): Promise<string>;
 };
 
-function tenantStub(env: ActionEnv, tenantId: string): TenantStub {
-  return (env.TENANT as unknown as { getByName(name: string): TenantStub }).getByName(tenantId);
+function tenantStub(env: ActionEnv, tenantId: string, placement?: TenantPlacement | null): TenantStub {
+  return resolveTenantStub<TenantStub>(env, tenantId, placement);
 }
 
-function runtimeFor(env: ActionEnv, tenantId: string, projectId: string): { runtime: ActionRuntime; tenant: TenantStub; control: ControlPort | undefined } {
+function runtimeFor(env: ActionEnv, tenantId: string, projectId: string, placement?: TenantPlacement | null): { runtime: ActionRuntime; tenant: TenantStub; control: ControlPort | undefined } {
   if (!config) throw new Error("the Action Worker has no module: configureActions was not called");
   const c = config as unknown as ActionWorkerConfig<ActionEnv>;
-  const tenant = tenantStub(env, tenantId);
+  const tenant = tenantStub(env, tenantId, placement);
   const control = c.control?.(env);
   const runtime = new ActionRuntime({
     registry: c.registry(env, projectId),
     tenant,
     control,
-    scheduler: c.scheduler ? c.scheduler(env, tenantId) : { enqueue: (request) => tenantRpc("schedule", () => tenant.schedule(request)) },
-    storage: c.storage?.(env, tenantId),
-    sandbox: c.sandbox?.(env, tenantId),
+    scheduler: c.scheduler ? c.scheduler(env, tenantId, placement ?? undefined) : { enqueue: (request) => tenantRpc("schedule", () => tenant.schedule(request)) },
+    storage: c.storage?.(env, tenantId, placement ?? undefined),
+    sandbox: c.sandbox?.(env, tenantId, placement ?? undefined),
     fetcher: c.fetcher?.(env),
     // K16 (0042): GONVEX_PUBLIC_ACTION_TIMEOUT_SECONDS is read in one place; the 60 s rule itself is this runtime's.
     publicActionTimeoutMs: publicLimits(env).actionTimeoutMs,
@@ -107,7 +108,7 @@ export class ActionWorkflow extends WorkflowEntrypoint<ActionEnv, CallJob | Hand
     const timeout = (this.env.ACTION_STEP_TIMEOUT ?? "24 hours") as "24 hours";
     const delay = (this.env.ACTION_STEP_RETRY_DELAY ?? "5 seconds") as "5 seconds";
     const outcome = (await step.do("run action", { retries: { limit: 10, delay, backoff: "exponential" }, timeout }, async (): Promise<StepOutcome> => {
-      const { runtime, tenant } = runtimeFor(this.env, job.tenantId, job.projectId);
+      const { runtime, tenant } = runtimeFor(this.env, job.tenantId, job.projectId, job);
       const c = config as unknown as ActionWorkerConfig<ActionEnv>;
       const outcome = await runCall({ runtime, tenant, renewMs: c.renewMs }, job, owner);
       switch (outcome.kind) {
@@ -134,7 +135,7 @@ export class ActionWorkflow extends WorkflowEntrypoint<ActionEnv, CallJob | Hand
     })) as StepOutcome;
     if (outcome.kind !== "done" || outcome.completion) return outcome;
     const completion = await step.do("apply result", { retries: { limit: 20, delay: "2 seconds", backoff: "exponential" }, timeout: "5 minutes" }, async () =>
-      tenantRpc("completeCall", () => tenantStub(this.env, job.tenantId).completeCall({ v: 1, id: job.id, attempt: outcome.attempt, value: outcome.value, error: outcome.error, committedRevision: outcome.committedRevision })));
+      tenantRpc("completeCall", () => tenantStub(this.env, job.tenantId, job).completeCall({ v: 1, id: job.id, attempt: outcome.attempt, value: outcome.value, error: outcome.error, committedRevision: outcome.committedRevision })));
     return { ...outcome, value: undefined, completion };
   }
 
@@ -148,14 +149,14 @@ export class ActionWorkflow extends WorkflowEntrypoint<ActionEnv, CallJob | Hand
     const timeout = (this.env.ACTION_STEP_TIMEOUT ?? "24 hours") as "24 hours";
     const delay = (this.env.ACTION_STEP_RETRY_DELAY ?? "5 seconds") as "5 seconds";
     const result = await step.do("run action", { retries: { limit: 10, delay, backoff: "exponential" }, timeout }, async () => {
-      const { runtime, tenant, control } = runtimeFor(this.env, job.tenantId, job.projectId);
+      const { runtime, tenant, control } = runtimeFor(this.env, job.tenantId, job.projectId, job);
       const c = config as unknown as ActionWorkerConfig<ActionEnv>;
       const outcome = await runHandoff({ runtime, tenant, control, renewMs: c.renewMs }, job);
       return outcome.kind === "done" && !outcome.outcome.ok ? { ...outcome, outcome: { ok: false as const, error: outcome.outcome.error.slice(0, 8_000) } } : outcome;
     });
     if (result.kind === "lost") return result;
     const reported = await step.do("report outcome", { retries: { limit: 20, delay: "2 seconds", backoff: "exponential" }, timeout: "5 minutes" }, async () =>
-      tenantRpc("completeRun", () => tenantStub(this.env, job.tenantId).completeRun({ v: 1, claim: job.run.claim, outcome: result.outcome })));
+      tenantRpc("completeRun", () => tenantStub(this.env, job.tenantId, job).completeRun({ v: 1, claim: job.run.claim, outcome: result.outcome })));
     return { ...result, reported };
   }
 }
@@ -189,7 +190,7 @@ export class ActionWorker extends WorkerEntrypoint<ActionEnv> {
  * completion that is recorded after the answer (X13b) alive.
  */
 export async function serveCall(env: ActionEnv, waitUntil: (work: Promise<unknown>) => void, input: DirectCall): Promise<ActionReport | { pending: true; id: string }> {
-  const { runtime, tenant } = runtimeFor(env, input.session.tenantId, input.session.projectId);
+  const { runtime, tenant } = runtimeFor(env, input.session.tenantId, input.session.projectId, input.session);
   const active = runtime.options.registry.activeGeneration;
   const contract = active?.engine.functions.get(input.path);
   if (contract?.kind === "action" && profileOf(contract) === "agent" && input.session.account.id !== "" && input.inline !== true) {
@@ -223,8 +224,8 @@ export async function serveCall(env: ActionEnv, waitUntil: (work: Promise<unknow
 }
 
 /** X13g: evaluates the project's active module in this isolate now (the ActionHost's prewarm). */
-export function prewarm(env: ActionEnv, tenantId: string, projectId: string): boolean {
-  const { runtime } = runtimeFor(env, tenantId, projectId);
+export function prewarm(env: ActionEnv, tenantId: string, projectId: string, placement?: TenantPlacement | null): boolean {
+  const { runtime } = runtimeFor(env, tenantId, projectId, placement);
   const engine = runtime.options.registry.activeGeneration?.engine;
   if (!engine) return false;
   engine.load();

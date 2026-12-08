@@ -20,6 +20,14 @@ export interface StorageRouteOptions {
   config: FilesConfig | undefined;
   /** The tenant object for a tenant id (`idFromName(tenantId)`). */
   tenant: (tenantId: string) => FilesTenantRpc;
+  /** Optional multi-region per-tenant resolver returning the tenant stub, regional bucket, and per-row bucket resolver. */
+  resolve?: (project: string, tenantId: string) => Promise<{
+    tenant: FilesTenantRpc;
+    bucket: R2Bucket | undefined;
+    bucketFor?: (bucketName: string) => R2Bucket | undefined;
+  } | null>;
+  /** Optional resolver for an existing row's recorded `_gonvex_files.bucket`. */
+  bucketFor?: (bucketName: string, fallback: R2Bucket | undefined) => R2Bucket | undefined;
   /** Unix seconds (tests pin it). */
   nowSeconds?: () => number;
 }
@@ -106,7 +114,7 @@ export async function handleStorageRequest(request: Request, options: StorageRou
   const query = parseQuery(url);
   if (query instanceof Response) return query;
   const now = options.nowSeconds?.() ?? Math.floor(Date.now() / 1000);
-  if (!options.config || !options.bucket) {
+  if (!options.config || (!options.bucket && !options.resolve)) {
     // Rust signs with an empty secret when storage is unconfigured and then fails at S3; nothing verifies here.
     return text(403, INVALID_SIGNATURE);
   }
@@ -122,12 +130,23 @@ export async function handleStorageRequest(request: Request, options: StorageRou
   return download(request, key, query, now, options.bucket, config, options, method === "HEAD");
 }
 
-async function download(request: Request, key: string, query: ProxyQuery, now: number, bucket: R2Bucket, config: FilesConfig, options: StorageRouteOptions, head: boolean): Promise<Response> {
+async function download(request: Request, key: string, query: ProxyQuery, now: number, defaultBucket: R2Bucket | undefined, config: FilesConfig, options: StorageRouteOptions, head: boolean): Promise<Response> {
   if (query.upload !== undefined || query.exp <= now || query.sig.length === 0) return text(403, INVALID_SIGNATURE);
   const parsed = parseObjectKey(key);
   let target = null;
+  let bucket = defaultBucket;
+  let rowBucketFor: ((bucketName: string) => R2Bucket | undefined) | undefined;
   try {
-    target = parsed ? await options.tenant(parsed.tenant).filesDownloadTarget(key) : null;
+    if (parsed && options.resolve) {
+      const resolved = await options.resolve(parsed.project, parsed.tenant);
+      if (resolved) {
+        bucket = resolved.bucket;
+        rowBucketFor = resolved.bucketFor;
+        target = await resolved.tenant.filesDownloadTarget(key);
+      }
+    } else if (parsed) {
+      target = await options.tenant(parsed.tenant).filesDownloadTarget(key);
+    }
   } catch (error) {
     return text(502, String((error as Error)?.message ?? error));
   }
@@ -136,11 +155,15 @@ async function download(request: Request, key: string, query: ProxyQuery, now: n
   if (!await verifyProxy(config.secret, key, query.exp, query.sig, scope, now)) return text(403, INVALID_SIGNATURE);
   // A deleted file: Rust's S3 GET is a 404 for it.
   if (!target) return text(404, "object not found");
+  const readBucket = target.bucket
+    ? (rowBucketFor ? rowBucketFor(target.bucket) : options.bucketFor ? options.bucketFor(target.bucket, bucket) : bucket)
+    : bucket;
+  if (!readBucket) return text(502, "storage is not configured");
   const range = request.headers.get("range");
   let object: R2ObjectBody | R2Object | null;
   try {
     const ranged = Boolean(range && range.trim());
-    object = head && !ranged ? await bucket.head(key) : await bucket.get(key, ranged ? { range: request.headers } : {});
+    object = head && !ranged ? await readBucket.head(key) : await readBucket.get(key, ranged ? { range: request.headers } : {});
   } catch (error) {
     // An unsatisfiable range: S3 answers 416, which Rust does not forward (lib.rs:717).
     if (/range/i.test(String((error as Error)?.message))) return text(404, "object not found");
@@ -172,13 +195,28 @@ async function download(request: Request, key: string, query: ProxyQuery, now: n
   return new Response((object as R2ObjectBody).body, { status, headers });
 }
 
-async function upload(request: Request, key: string, query: ProxyQuery, now: number, bucket: R2Bucket, config: FilesConfig, options: StorageRouteOptions): Promise<Response> {
+async function upload(request: Request, key: string, query: ProxyQuery, now: number, defaultBucket: R2Bucket | undefined, config: FilesConfig, options: StorageRouteOptions): Promise<Response> {
   if (query.upload !== 1 || !await verifyProxy(config.secret, key, query.exp, query.sig, { kind: "upload" }, now)) return text(403, INVALID_SIGNATURE);
   const declared = request.headers.get("content-length");
   const length = declared !== null && /^\d+$/.test(declared) ? Number(declared) : undefined;
   const parsed = parseObjectKey(key);
   if (!parsed) return json(409, { error: UPLOAD_CONSUMED });
-  const tenant = options.tenant(parsed.tenant);
+  let tenant: FilesTenantRpc;
+  let bucket = defaultBucket;
+  if (options.resolve) {
+    let resolved: { tenant: FilesTenantRpc; bucket: R2Bucket | undefined } | null;
+    try {
+      resolved = await options.resolve(parsed.project, parsed.tenant);
+    } catch (error) {
+      return json(502, { error: String((error as Error)?.message ?? error) });
+    }
+    if (!resolved) return json(409, { error: UPLOAD_CONSUMED });
+    tenant = resolved.tenant;
+    bucket = resolved.bucket;
+  } else {
+    tenant = options.tenant(parsed.tenant);
+  }
+  if (!bucket) return json(502, { error: "storage is not configured" });
   const contentType = request.headers.get("content-type") ?? "";
   let claim;
   try {

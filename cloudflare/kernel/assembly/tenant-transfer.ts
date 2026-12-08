@@ -1,13 +1,14 @@
 // Development-only P03 transport into the serving tenant's SQLite, never a second object.
-import { rpc } from '../session/rpc';
 import { devTransferAllowed } from '../../control/operator/config';
+import { admitPlacement } from '../../control/operator/regions';
+import { allowedRegions, stackJurisdiction, tenantStub, type ResidencyEnv } from './residency';
 import { timingSafeEqual } from 'node:crypto';
 import { TenantTransfer } from '../../tools/tenant-transfer/src/transport.mjs';
 
 export const IMPORT_KEY = 'assembly/tenant-import';
 /** `_gonvex_files` and `_gonvex_storage_uploads` (files/schema.ts), the ticket table, local workerd's name table. */
 const SELF_CREATED = new Set(['_gonvex_files', '_gonvex_storage_uploads', '_gonvex_storage_tickets', '__miniflare_do_name']);
-export interface TransferEnv {
+export interface TransferEnv extends ResidencyEnv {
   GONVEX_DEV_TRANSFER_TARGET?: string;
   GONVEX_DEV_TRANSFER_TOKEN?: string;
   /** Explicit fresh object names only; no existing customer tenant can match by default. */
@@ -17,8 +18,17 @@ export function transferAllowed(env: TransferEnv, tenant: string): boolean {
   return devTransferAllowed({ target: env.GONVEX_DEV_TRANSFER_TARGET, tenants: env.GONVEX_DEV_TRANSFER_TENANTS }, tenant);
 }
 const operations = new Set(['status', 'schema', 'insert', 'sequence', 'catalog', 'read', 'checksum', 'check', 'pragma', 'wipe', 'verify', 'complete']);
+function pickPlacementParam(url: URL, headers: Headers, queryKey: string, headerKey: string): { value: string | null } | { error: string } {
+  const fromQuery = url.searchParams.get(queryKey)?.trim() || null;
+  const fromHeader = headers.get(headerKey)?.trim() || null;
+  if (fromQuery && fromHeader && fromQuery !== fromHeader) {
+    return { error: `conflicting ${queryKey} between query (${fromQuery}) and header (${fromHeader})` };
+  }
+  return { value: fromQuery ?? fromHeader };
+}
 export async function handleTenantTransfer(request: Request, env: TransferEnv & { TENANT: DurableObjectNamespace<any> }): Promise<Response | null> {
-  const path = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const path = url.pathname;
   if (!path.startsWith('/__tenant-transfer/')) return null;
   const match = /^\/__tenant-transfer\/t\/([A-Za-z0-9_-]+)\/([a-z]+)$/.exec(path);
   const expected = env.GONVEX_DEV_TRANSFER_TOKEN;
@@ -28,9 +38,15 @@ export async function handleTenantTransfer(request: Request, env: TransferEnv & 
   if (!expected || !match || !transferAllowed(env, match[1]!) || given.length !== wanted.length ||
       !timingSafeEqual(given, wanted)) return new Response(null, { status: 404 });
   if (request.method !== 'POST' || !operations.has(match[2]!)) return new Response(null, { status: 405 });
+  const rawRegion = pickPlacementParam(url, request.headers, 'region', 'x-gonvex-region');
+  if ('error' in rawRegion) return Response.json({ error: rawRegion.error }, { status: 422 });
+  const rawHint = pickPlacementParam(url, request.headers, 'locationHint', 'x-gonvex-location-hint');
+  if ('error' in rawHint) return Response.json({ error: rawHint.error }, { status: 422 });
+  const placement = admitPlacement(stackJurisdiction(env), rawRegion.value, rawHint.value, allowedRegions(env));
+  if ('error' in placement) return Response.json({ error: placement.error }, { status: 422 });
   const bytes = await request.arrayBuffer();
   if (bytes.byteLength > 4 * 1024 * 1024) return new Response(null, { status: 413 });
-  return rpc<{ assemblyTransfer(request: Request): Promise<Response> }>(env.TENANT, match[1]!).assemblyTransfer(new Request(request, { body: bytes }));
+  return tenantStub<{ assemblyTransfer(request: Request): Promise<Response> }>(env, match[1]!, placement).assemblyTransfer(new Request(request, { body: bytes }));
 }
 
 type Checksum = { rows: number; sha256: string };

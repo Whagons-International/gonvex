@@ -59,6 +59,7 @@ import { retryable } from "../reducer/errors";
 import { IMPORT_KEY, transferAllowed, transferIntoTenant, type TransferEnv } from "./tenant-transfer";
 import { discardRestore, finishRestore, restoreStep, snapshotObject } from "./snapshot";
 import { fixtureSpans, setSpanTiming, span, spanTimingFromEnv, spanTimingOn } from "../delivery/spans";
+import { filesBucket, filesBucketByName, idJurisdiction, isMultiRegionEnv, objectNamespace, stackJurisdiction, type FilesBucketEnv, type StackJurisdiction } from "./residency";
 
 // Match projectModuleFromManifest: an omitted/null artifact format becomes 0.
 const artifactFormat = (generation: unknown): number => typeof generation === "number" ? generation : 0;
@@ -78,7 +79,7 @@ const PRESENCE_ALARM_KEY = "assembly/presence-alarm";
 /** The tenant plan Control built with this release (builder `module.release.planId`). */
 const bakedPlanId = (release: BakedRelease): string | undefined =>
   ((release.manifest.module as Record<string, unknown> | undefined)?.release as { planId?: string } | undefined)?.planId;
-export interface AssemblyTenantEnv extends AssemblyGatewayEnv, TransferEnv {
+export interface AssemblyTenantEnv extends AssemblyGatewayEnv, TransferEnv, FilesBucketEnv {
   RELEASES: R2Bucket;
   FILES: R2Bucket;
   ACTIONS: { call(input: DirectCall): Promise<ActionReport | { pending: true; id: string }> };
@@ -90,7 +91,7 @@ export interface AssemblyTenantEnv extends AssemblyGatewayEnv, TransferEnv {
 
 interface ActionHostStub {
   call(input: DirectCall): Promise<ActionReport | { pending: true; id: string }>;
-  hold(request: { v: 1; projectId: string; tenantId: string; generation: number }): Promise<unknown>;
+  hold(request: { v: 1; projectId: string; tenantId: string; region?: string | null; locationHint?: string | null; generation: number }): Promise<unknown>;
   release(request: { v: 1; generation: number }): Promise<unknown>;
 }
 
@@ -108,6 +109,7 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   private calls: ActionCalls | undefined;
   private alarms: TenantAlarm | undefined;
   readonly files: TenantFiles;
+  private readonly selfRegion: StackJurisdiction | null;
   private readonly filePort: FilesTenantRpc;
   private readonly presence: TenantPresence;
   private readonly operator: TenantOperator;
@@ -143,7 +145,11 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
         await this.ctx.storage.sync();
       },
       afterInvoke: (call: TenantCall) => { if (call.kind === "reducer") this.ctx.storage.kv.delete(overrunMarkerKey(this.kernel.module?.artifactHash, call.invocation.commandId, call.function)); },
-      files: () => reducerFiles({ bucket: this.env.FILES, configured: this.files.configured }),
+      files: () => reducerFiles({
+        bucket: filesBucket(this.env, this.selfRegion),
+        bucketFor: (name) => filesBucketByName(this.env, name, this.selfRegion),
+        configured: this.files.configured,
+      }),
       restoreManifest: (stored: StoredModule): StoredModule => {
         // Maintenance must not adopt the capture before Control can freeze and
         // validate it. The constructor has verified this exact retained pin.
@@ -191,7 +197,15 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
         return report.ok ? { ok: true, text: report.value ?? "null" } : { ok: false, error: report.error?.message ?? "query failed" };
       },
     });
-    this.files = new TenantFiles({ sql: ctx.storage.sql, transactionSync: (f) => ctx.storage.transactionSync(f), bucket: env.FILES, config: filesConfigFromEnv(env) });
+    this.selfRegion = (idJurisdiction(ctx.id) as StackJurisdiction | null | undefined)
+      ?? (!isMultiRegionEnv(env) ? stackJurisdiction(env) : null);
+    this.files = new TenantFiles({
+      sql: ctx.storage.sql,
+      transactionSync: (f) => ctx.storage.transactionSync(f),
+      bucket: filesBucket(env, this.selfRegion),
+      bucketFor: (name) => filesBucketByName(env, name, this.selfRegion),
+      config: filesConfigFromEnv(env, this.selfRegion),
+    });
     if (!transferAllowed(env, ctx.id.name ?? "") || ctx.storage.kv.get<{phase:string}>(IMPORT_KEY)?.phase === "ready") this.files.ensureSchema();
     this.filePort = filesRpc(this.files);
     this.presence = new TenantPresence({
@@ -386,7 +400,9 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   private hostGeneration = 0;
   private actionHost(): ActionHostStub | undefined {
     const namespace = this.env.ACTION_HOST;
-    return namespace ? (namespace as unknown as { getByName(name: string): ActionHostStub }).getByName(this.ctx.id.name ?? "") : undefined;
+    if (!namespace) return undefined;
+    const target = objectNamespace(this.env, namespace, this.selfRegion);
+    return (target as unknown as { getByName(name: string): ActionHostStub }).getByName(this.ctx.id.name ?? "");
   }
   /** X13g: hold the ActionHost while this tenant has live subscribers; evaluate its module at the first one. */
   protected override subscribersChanged(holding: boolean): void {
@@ -394,7 +410,9 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     if (!host || !projectId) return;
     this.hostGeneration = Math.max(Date.now(), this.hostGeneration + 1);
     const generation = this.hostGeneration;
-    const work = holding ? host.hold({ v: 1, projectId, tenantId: this.ctx.id.name ?? "", generation }) : host.release({ v: 1, generation });
+    const work = holding
+      ? host.hold({ v: 1, projectId, tenantId: this.ctx.id.name ?? "", ...(this.selfRegion ? { region: this.selfRegion } : {}), generation })
+      : host.release({ v: 1, generation });
     this.ctx.waitUntil(Promise.resolve(work).then(() => undefined, (error) => console.error("action host: hold/release failed", { holding, error: String((error as Error)?.message ?? error).slice(0, 200) })));
   }
   /** X13g: the ActionHost's periodic check: still wanted while this tenant holds subscribers. */
@@ -421,11 +439,11 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     this.alarms = new TenantAlarm(storageAlarm(this.ctx.storage));
     this.scheduler = new Scheduler({ storage: this.ctx.storage, project: module.projectId, tenant: tenantId, module: active,
       reducers: { runReducer: (run) => this.runScheduledReducer(run) },
-      actions: new WorkflowHandoff(this.env.ACTION_WORKFLOW as Workflow<HandoffJob>, module.projectId, tenantId),
+      actions: new WorkflowHandoff(this.env.ACTION_WORKFLOW as Workflow<HandoffJob>, module.projectId, tenantId, { region: this.selfRegion }),
       dueWhen: { evaluate: (sql, now) => this.kernel.reducers.serial(() => storageDueWhen(this.kernel.storage).evaluate(sql, now)) },
     });
     this.scheduler.attach(this.alarms);
-    this.calls = new ActionCalls({ storage: this.ctx.storage, projectId: module.projectId, tenantId,
+    this.calls = new ActionCalls({ storage: this.ctx.storage, projectId: module.projectId, tenantId, region: this.selfRegion,
       dispatcher: new WorkflowDispatcher(this.env.ACTION_WORKFLOW as Workflow<CallJob>),
       wake: () => this.alarms!.arm().then(() => undefined), onFinished: (finished) => this.finished(finished),
     });

@@ -59,12 +59,56 @@ test('backups bind BACKUPS to the kernel and runtime only, in the jurisdiction, 
   assert.ok(out.kernel.config.r2_buckets.filter((b) => b.binding !== 'BACKUPS').every((b) => b.jurisdiction === undefined));
 });
 
+test('multi-region shared-stack config emits GONVEX_ALLOWED_REGIONS and regional R2 bindings', async () => {
+  const c = await configs({ regions: ['default', 'eu'] });
+  for (const kind of KINDS) {
+    assert.equal(c[kind].config.vars.GONVEX_JURISDICTION, undefined, kind);
+    assert.equal(c[kind].config.vars.GONVEX_ALLOWED_REGIONS, 'default,eu', kind);
+    assert.equal(c[kind].config.vars.GONVEX_STORAGE_BUCKET_EU, 'gonvex-cf-dev-residency-files-eu', kind);
+    assert.deepEqual(c[kind].config.observability, { enabled: false, logs: { enabled: false, invocation_logs: false } }, kind);
+    assert.equal(c[kind].config.analytics_engine_datasets, undefined, kind);
+  }
+  for (const kind of ['kernel', 'runtime', 'actions', 'sandbox']) {
+    const filesDefault = c[kind].config.r2_buckets.find((b) => b.binding === 'FILES');
+    const filesEu = c[kind].config.r2_buckets.find((b) => b.binding === 'FILES_EU');
+    assert.equal(filesDefault.jurisdiction, undefined, `${kind} FILES stays default`);
+    assert.deepEqual(filesEu, { binding: 'FILES_EU', bucket_name: 'gonvex-cf-dev-residency-files-eu', jurisdiction: 'eu' }, kind);
+  }
+  assert.ok(!(c.builder.config.r2_buckets ?? []).some((b) => b.binding === 'FILES_EU'));
+  assert.deepEqual(JSON.parse(c.builder.config.vars.GONVEX_STACK_OPTIONS), stackOptions({ regions: ['default', 'eu'] }));
+
+  // Multi-region stack with an EU home jurisdiction: Control/RELEASES stay in EU, FILES stays default, FILES_EU is EU.
+  const euHome = await configs({ jurisdiction: 'eu', regions: ['default', 'eu'] });
+  assert.equal(euHome.kernel.config.vars.GONVEX_JURISDICTION, 'eu');
+  assert.equal(euHome.kernel.config.vars.GONVEX_ALLOWED_REGIONS, 'default,eu');
+  assert.equal(euHome.kernel.config.r2_buckets.find((b) => b.binding === 'RELEASES').jurisdiction, 'eu');
+  assert.equal(euHome.kernel.config.r2_buckets.find((b) => b.binding === 'FILES').jurisdiction, undefined);
+  assert.deepEqual(euHome.kernel.config.r2_buckets.find((b) => b.binding === 'FILES_EU'), {
+    binding: 'FILES_EU', bucket_name: 'gonvex-cf-dev-residency-files-eu', jurisdiction: 'eu',
+  });
+
+  // Multi-region stack without default: emits both EU and FedRAMP files buckets and keeps RELEASES/FILES in home EU.
+  const strict = await configs({ jurisdiction: 'eu', regions: ['eu', 'fedramp'] });
+  assert.equal(strict.kernel.config.r2_buckets.find((b) => b.binding === 'FILES').jurisdiction, 'eu');
+  assert.deepEqual(strict.kernel.config.r2_buckets.find((b) => b.binding === 'FILES_EU'), {
+    binding: 'FILES_EU', bucket_name: 'gonvex-cf-dev-residency-files-eu', jurisdiction: 'eu',
+  });
+  assert.deepEqual(strict.kernel.config.r2_buckets.find((b) => b.binding === 'FILES_FEDRAMP'), {
+    binding: 'FILES_FEDRAMP', bucket_name: 'gonvex-cf-dev-residency-files-fedramp', jurisdiction: 'fedramp',
+  });
+});
+
 test('stack options refuse what cannot be honoured', () => {
   assert.throws(() => stackOptions({ jurisdiction: 'us' }), /jurisdiction must be one of/);
   assert.throws(() => stackOptions({ jurisdiction: 'EU' }), /jurisdiction must be one of/);
+  assert.throws(() => stackOptions({ regions: ['default', 'mars'] }), /must be one of/);
+  assert.throws(() => stackOptions({ regions: [] }), /at least one/);
+  assert.throws(() => stackOptions({ jurisdiction: 'eu', regions: ['default', 'fedramp'] }), /must be included in regions/);
+  assert.throws(() => stackOptions({ regions: ['eu', 'fedramp'] }), /require a home jurisdiction/);
   assert.throws(() => stackOptions({ jurisdiction: 'eu', backups: { jurisdiction: 'fedramp' } }), /keeps its backups in eu/);
   assert.throws(() => stackOptions({ backups: { cron: '* *' } }), /five fields/);
   assert.throws(() => stackOptions({ backups: { bucket: 'Bad_Name' } }), /bucket name/);
   assert.deepEqual(stackOptionsFromEnv(''), stackOptions());
   assert.deepEqual(stackOptionsFromEnv(JSON.stringify(stackOptions({ jurisdiction: 'eu', backups: true }))), stackOptions({ jurisdiction: 'eu', backups: true }));
+  assert.deepEqual(stackOptionsFromEnv(JSON.stringify(stackOptions({ regions: ['default', 'eu'] }))), stackOptions({ regions: ['default', 'eu'] }));
 });

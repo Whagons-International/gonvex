@@ -34,6 +34,10 @@ export interface TenantRoute {
   tenantId: string;
   /** For a tenant object: `do://tenant/<tenantId>` (the object is `idFromName(tenantId)`). */
   databaseUrl: string;
+  /** Data residency jurisdiction (`eu` | `fedramp`) when pinned to one; omitted/null for default. */
+  region?: string | null;
+  /** Best-effort Cloudflare Durable Object location hint (`wnam`, `sam`, `weur`, ...); omitted/null when unset. */
+  locationHint?: string | null;
 }
 
 export interface DelegationActor {

@@ -12,6 +12,8 @@ import { NOT_CONFIGURED } from "./tenant-files";
 export interface ReducerFilesOptions {
   /** `undefined`: storage is not configured (Rust's `require_configured`). */
   bucket: R2Bucket | undefined;
+  /** Optional resolver for a row's recorded `_gonvex_files.bucket` (multi-region backward compatibility). */
+  bucketFor?: (bucketName: string) => R2Bucket | undefined;
   configured: boolean;
 }
 
@@ -41,7 +43,8 @@ export function reducerFiles(options: ReducerFilesOptions): FileMetadataSource {
       let row = rows(session.run(`SELECT ${FILE_COLUMNS} FROM _gonvex_files WHERE id=?1 AND tenant_id=?2`, [fileId, caller.tenantId]))[0];
       if (!row || row.deleted_at !== null || !mayAccess(row, caller)) throw new Error(FILE_NOT_FOUND);
       if (row.status === "pending") {
-        const head = await options.bucket.head(row.object_key);
+        const bucket = options.bucketFor?.(row.bucket) ?? options.bucket;
+        const head = await bucket.head(row.object_key);
         if (head) {
           row = rows(session.run(
             `UPDATE _gonvex_files SET status='uploaded',size_bytes=?1,content_type=COALESCE(NULLIF(?2,''),content_type),checksum=?3,uploaded_at=${NOW_MS_SQL}

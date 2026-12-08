@@ -7,10 +7,11 @@ import { ActionFiles, type FilesTenantRpc } from "../files/rpc";
 import { filesConfigFromEnv } from "../files/config";
 import type { SandboxPort } from "../../actions/src/ports";
 import type { ModuleExports } from "../host/src/index";
+import { filesBucket, filesBucketByName, resident, residentHandler, tenantStub, type FilesBucketEnv } from "./residency";
 // @ts-expect-error K19 generates the Action-only entry of the same release version.
 import * as generated from "gonvex:action-releases";
 
-interface Env extends ActionEnv {
+interface Env extends ActionEnv, FilesBucketEnv {
   CONTROL: DurableObjectNamespace;
   FILES: R2Bucket;
   SANDBOX: SandboxPort;
@@ -33,8 +34,14 @@ configureActions<Env>({
     return registry;
   },
   control: (env) => env.CONTROL.getByName("control") as unknown as ControlPort,
-  storage: (env, tenantId) => {
-    const files = new ActionFiles({ tenant: env.TENANT.getByName(tenantId) as unknown as FilesTenantRpc, bucket: env.FILES, config: filesConfigFromEnv(env) });
+  storage: (env, tenantId, placement) => {
+    const region = placement?.region ?? null;
+    const files = new ActionFiles({
+      tenant: tenantStub<FilesTenantRpc>(env, tenantId, placement),
+      bucket: filesBucket(env, region),
+      bucketFor: (name) => filesBucketByName(env, name, region),
+      config: filesConfigFromEnv(env, region),
+    });
     return { call: (operation, payload, session) => files.call({ projectId: session.projectId, tenantId: session.tenantId, accountId: session.account.id, memberId: session.member.id, system: session.member.status === "system" }, operation, payload) };
   },
   sandbox: (env) => env.SANDBOX,
@@ -42,7 +49,6 @@ configureActions<Env>({
 import { ActionWorker as Worker, ActionWorkflow as Workflow } from "../../actions/src/worker";
 import { ActionHost as Host } from "../../actions/src/host";
 import { ActionCatalog as Catalog } from "./action-catalog";
-import { resident, residentHandler } from "./residency";
 // Data residency: every export receives namespaces restricted to GONVEX_JURISDICTION (residency.ts).
 export const ActionWorker = resident(Worker);
 export type ActionWorker = Worker;

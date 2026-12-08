@@ -17,6 +17,8 @@ import { rememberBounded } from "../session/prewarm";
 import type { ServiceControlOutcome } from "../principals/frames";
 import type { ServiceGrant } from "../principals/grant";
 import { discardRestore, finishRestore, restoreStep, snapshotObject } from "./snapshot";
+import { tenantStub } from "./residency";
+import { placementOfTenant } from "../../control/operator/regions";
 
 /** `prewarmTenant`: one wake per tenant per interval per Control instance, a bounded map. */
 export const PREWARM_TENANT_INTERVAL_MS = 10_000;
@@ -96,11 +98,30 @@ export class SessionControlObject extends OperatorControlObject {
     await discardRestore(this.ctx);
     this.ctx.abort("restore discarded");
   }
-  /** Every live tenant of every project: what a backup covers. */
-  async operatorBackupTenants(): Promise<Array<{ projectId: string; tenantId: string }>> {
-    return this.sql.all<{ project_id: string; tenant_id: string }>(
-      "SELECT project_id,tenant_id FROM gonvex_runtime_tenants WHERE deleted_at IS NULL AND status NOT IN('deleted','disabled') ORDER BY project_id,tenant_id",
-    ).map((row) => ({ projectId: row.project_id, tenantId: row.tenant_id }));
+  /** Every live tenant of every project (with recorded placement): what a backup and residency probe cover. */
+  async operatorBackupTenants(): Promise<Array<{ projectId: string; tenantId: string; region: string | null; locationHint: string | null }>> {
+    const stack = this.operatorConfig.jurisdiction ?? null;
+    return this.sql.all<{ project_id: string; tenant_id: string; region: string | null; location_hint: string | null }>(
+      `SELECT t.project_id, t.tenant_id,
+              CASE WHEN r.tenant_id IS NULL THEN $1 ELSE r.region END AS region,
+              r.location_hint
+       FROM gonvex_runtime_tenants t
+       LEFT JOIN gonvex_cf_tenant_regions r ON r.project_id = t.project_id AND r.tenant_id = t.tenant_id
+       WHERE t.deleted_at IS NULL AND t.status NOT IN('deleted','disabled')
+       ORDER BY t.project_id, t.tenant_id`,
+      stack,
+    ).map((row) => ({ projectId: row.project_id, tenantId: row.tenant_id, region: row.region ?? null, locationHint: row.location_hint ?? null }));
+  }
+  /** Multi-region `/storage/*` placement lookup for an active tenant (immutable after creation). */
+  async tenantPlacement(projectId: string, tenantId: string): Promise<{ region: string | null; locationHint: string | null } | null> {
+    const exists = this.sql.value(
+      `SELECT 1 FROM gonvex_runtime_tenants
+       WHERE project_id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status NOT IN('deleted','disabled')`,
+      projectId,
+      tenantId,
+    );
+    if (exists === undefined) return null;
+    return placementOfTenant(this.sql, this.operatorConfig.jurisdiction ?? null, projectId, tenantId);
   }
   private backups(): R2Bucket {
     const bucket = (this.env as unknown as { BACKUPS?: R2Bucket }).BACKUPS;
@@ -111,13 +132,14 @@ export class SessionControlObject extends OperatorControlObject {
     if (typeof projectId !== "string" || typeof selector !== "string" || !projectId || !selector || projectId.length > 128 || selector.length > 63) return "unknown";
     // The same resolution as every tenant auth (`resolveTenant`): its refusals (unknown, deleted, disabled, no
     // database) all mean "nothing to wake".
-    let tenantId: string;
-    try { tenantId = resolveTenant(this.context(), projectId, selector).tenantId; } catch { return "unknown"; }
+    let route: TenantRoute;
+    try { route = resolveTenant(this.context(), projectId, selector); } catch { return "unknown"; }
+    const tenantId = route.tenantId;
     const now = Date.now(), last = this.prewarmed.get(tenantId);
     if (last !== undefined && now - last < PREWARM_TENANT_INTERVAL_MS) return "recent";
     rememberBounded(this.prewarmed, tenantId, now, this.prewarmMax);
     const started = Date.now();
-    this.ctx.waitUntil(rpc<{ ping(): Promise<number> }>(this.env.TENANT, tenantId).ping()
+    this.ctx.waitUntil(tenantStub<{ ping(): Promise<number> }>(this.env, tenantId, route).ping()
       .then(() => span("control.prewarm", { ms: Date.now() - started }), () => span("control.prewarm", { ms: Date.now() - started, failed: true })));
     return "warming";
   }

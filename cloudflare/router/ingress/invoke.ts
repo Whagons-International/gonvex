@@ -15,6 +15,7 @@
  */
 import type { ServiceTenantCall, ServiceTenantOutcome } from "../../kernel/principals/frames.ts";
 import type { ServiceGrant } from "../../control/src/types.ts";
+import { tenantStub, type ResidencyEnv } from "../../kernel/assembly/residency.ts";
 
 export interface ServiceTenantPort {
   serviceCall(grant: ServiceGrant, call: ServiceTenantCall): Promise<ServiceTenantOutcome>;
@@ -31,10 +32,10 @@ export const serviceMemberId = (principalId: string): string => `_gonvex_service
 /** The call's frame id, which is its command id (`ingress_<uuid>`). */
 export const commandId = (): string => `ingress_${crypto.randomUUID().replaceAll("-", "")}`;
 
-/** The tenant object of a grant's tenant, from the `TENANT` namespace. */
-export function tenantPort(namespace: DurableObjectNamespace | undefined, grant: ServiceGrant): ServiceTenantPort | null {
+/** The tenant object of a grant's tenant, routed through the centralized residency/placement helper. */
+export function tenantPort(namespace: DurableObjectNamespace | undefined, grant: ServiceGrant, env?: ResidencyEnv): ServiceTenantPort | null {
   if (!namespace) return null;
-  return namespace.getByName(grant.route.tenantId) as unknown as ServiceTenantPort;
+  return tenantStub<ServiceTenantPort>({ ...(env ?? {}), TENANT: namespace }, grant.route.tenantId, grant.route);
 }
 
 /** K17's outcome as the ingress reads it: the result text parsed once. */

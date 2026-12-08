@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { openFile } from "../tools/tenant-transfer/src/file.mjs";
-import { fileChecksums } from "../tools/tenant-transfer/src/transfer.mjs";
+import { ObjectClient, fileChecksums } from "../tools/tenant-transfer/src/transfer.mjs";
 import {
   inspectTenantFile,
   loadState,
   planMigration,
   rollbackTenants,
   runMigrationWave,
+  validateTenantPlacement,
 } from "./migrate-staging.mjs";
 
 function makeTempTenantDb(dir, name, rows) {
@@ -27,8 +28,10 @@ function makeTempTenantDb(dir, name, rows) {
   return dbPath;
 }
 
-function makeFakeClient(calls, { failVerify = false } = {}) {
-  return ({ tenant }) => {
+function makeFakeClient(calls, { failVerify = false, created = [] } = {}) {
+  return (opts) => {
+    created.push(opts);
+    const { tenant } = opts;
     const client = {
       requests: 0,
       async call(op, body) {
@@ -156,6 +159,105 @@ describe("staging-to-serverless migration orchestrator", () => {
       assert.equal(loadState(statePath).tenants["stg-corrupt"].backend, "legacy");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates per-tenant locationHint and region through plan, transfer client, state, and routing flip", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gonvex-mig-hint-"));
+    try {
+      const dbLatam = makeTempTenantDb(dir, "stg-latam", 4);
+      const dbEu = makeTempTenantDb(dir, "stg-eu", 3);
+      const statePath = join(dir, "state.json");
+      const manifest = {
+        transferUrl: "https://example.invalid/__tenant-transfer",
+        defaultLocationHint: "sam",
+        tenants: [
+          { tenantId: "stg-latam", ring: 1, dbPath: dbLatam },
+          { tenantId: "stg-eu", ring: 1, dbPath: dbEu, region: "eu", locationHint: "weur" },
+        ],
+      };
+
+      const plan = planMigration(manifest, { ring: 1 });
+      assert.equal(plan.ready, 2);
+      assert.equal(plan.blocked, 0);
+      assert.equal(plan.entries[0].locationHint, "sam");
+      assert.equal(plan.entries[0].region, undefined);
+      assert.equal(plan.entries[1].region, "eu");
+      assert.equal(plan.entries[1].locationHint, "weur");
+
+      const calls = [];
+      const created = [];
+      const flips = [];
+      const router = {
+        async setBackend(payload) {
+          flips.push(payload);
+          return { ok: true };
+        },
+      };
+
+      const res = await runMigrationWave(manifest, {
+        ring: 1,
+        concurrency: 1,
+        statePath,
+        router,
+        log: () => {},
+        clientFactory: makeFakeClient(calls, { created }),
+      });
+      assert.equal(res.failed, 0);
+      assert.equal(created[0].locationHint, "sam");
+      assert.equal(created[0].region, undefined);
+      assert.equal(created[1].region, "eu");
+      assert.equal(created[1].locationHint, "weur");
+      assert.equal(flips[0].locationHint, "sam");
+      assert.equal(flips[1].region, "eu");
+      assert.equal(flips[1].locationHint, "weur");
+      const saved = loadState(statePath);
+      assert.equal(saved.tenants["stg-latam"].locationHint, "sam");
+      assert.equal(saved.tenants["stg-eu"].region, "eu");
+      assert.equal(saved.tenants["stg-eu"].locationHint, "weur");
+
+      // Fail closed on invalid or conflicting placement before touching remote DOs or routing
+      assert.ok(validateTenantPlacement({ locationHint: "mars" }).error);
+      assert.ok(validateTenantPlacement({ region: "eu", locationHint: "sam" }).error);
+      const badManifest = {
+        transferUrl: "https://example.invalid/__tenant-transfer",
+        tenants: [{ tenantId: "stg-bad", ring: 1, dbPath: dbLatam, region: "eu", locationHint: "sam" }],
+      };
+      const badPlan = planMigration(badManifest);
+      assert.equal(badPlan.blocked, 1);
+      assert.match(badPlan.entries[0].error, /conflicts with region eu/);
+
+      const badFlips = [];
+      const badRun = await runMigrationWave(badManifest, {
+        router: { async setBackend(p) { badFlips.push(p); return { ok: true }; } },
+        log: () => {},
+        clientFactory: makeFakeClient([]),
+      });
+      assert.equal(badRun.failed, 1);
+      assert.equal(badFlips.length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ObjectClient sends x-gonvex-location-hint and x-gonvex-region headers only when set", async () => {
+    const seen = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url, headers: init.headers });
+      return new Response(JSON.stringify({ wiped: true }), { status: 200 });
+    };
+    try {
+      const hinted = new ObjectClient({ url: "https://k.example/__tenant-transfer", token: "tok", tenant: "devcopy-a", region: "eu", locationHint: "weur" });
+      await hinted.call("wipe");
+      const plain = new ObjectClient({ url: "https://k.example/__tenant-transfer", token: "tok", tenant: "devcopy-b" });
+      await plain.call("wipe");
+      assert.equal(seen[0].headers["x-gonvex-region"], "eu");
+      assert.equal(seen[0].headers["x-gonvex-location-hint"], "weur");
+      assert.equal("x-gonvex-region" in seen[1].headers, false);
+      assert.equal("x-gonvex-location-hint" in seen[1].headers, false);
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });
