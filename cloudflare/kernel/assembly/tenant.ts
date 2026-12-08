@@ -61,7 +61,20 @@ import { discardRestore, finishRestore, restoreStep, snapshotObject } from "./sn
 import { fixtureSpans, setSpanTiming, span, spanTimingFromEnv, spanTimingOn } from "../delivery/spans";
 import { filesBucket, filesBucketByName, idJurisdiction, isMultiRegionEnv, objectNamespace, stackJurisdiction, type FilesBucketEnv, type StackJurisdiction } from "./residency";
 import { CheckpointCompactor, type CheckpointTableSpec } from "../checkpoint/index";
-import { ensureTxLogSchema, readTxSeq } from "../tx-log/index";
+import {
+  TxLogController,
+  ensureTxLogSchema,
+  listLegacySyncTriggers,
+  readTxSeq,
+  type FanoutTableSpec,
+  type TxChange,
+} from "../tx-log/index";
+import {
+  buildWlp1DeliveryBatches,
+  type Wlp1BatchFanoutResult,
+  type Wlp1DeliveryReceipt,
+  type Wlp1Subscriber,
+} from "../delivery/wlp1-delivery";
 import {
   CHECKPOINT_ALARM_KEY,
   checkpointIntervalMs,
@@ -72,6 +85,13 @@ import {
   type TenantCompactOptions,
   type TenantCompactReport,
 } from "./checkpoints";
+import type {
+  TxLogModeRequest,
+  TxLogModeResult,
+  TxLogStatus,
+  TxLogVerifyRequest,
+  TxLogVerifyResult,
+} from "./tx-log-admin";
 
 // Match projectModuleFromManifest: an omitted/null artifact format becomes 0.
 const artifactFormat = (generation: unknown): number => typeof generation === "number" ? generation : 0;
@@ -138,6 +158,7 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   private logRetry: number | null = null;
   private checkpointCompactor: CheckpointCompactor | undefined;
   private checkpointNextRunAt: number | null = null;
+  private readonly txLogController: TxLogController;
   private queryModule: { hash: string; module: QueryModule } | undefined;
   private fixtureRecoveryFailure=false;
 
@@ -236,6 +257,8 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     });
     this.operator = new TenantOperator({ storage: ctx.storage, tenantStorage: this.kernel.storage, capture: this.kernel.capture.state, wake: this.kernel.capture.wake, migrator: this.kernel.migrator });
     this.memberships = new TenantMemberships(this.kernel, ctx.storage);
+    this.txLogController = new TxLogController(ctx.storage.sql, ctx.storage.kv);
+    this.kernel.storage.txLogMode = () => this.txLogController.getMode();
     this.kernel.capture.wake.subscribe(() => {
       // Clear any backoff delay so pending outbox rows are picked up immediately without arming an alarm when empty.
       this.membershipRetry = null;
@@ -811,6 +834,114 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
       bucketBound: Boolean(this.env.CHECKPOINTS),
       state: await this.compactor().loadState(),
     };
+  }
+  private readTxSeqIfPresent(): number {
+    const sql = this.ctx.storage.sql;
+    const exists = sql
+      .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_gonvex_tx_seq'")
+      .raw<[number]>()
+      .next();
+    return exists.done ? 0 : readTxSeq(sql);
+  }
+  /** Phase 2d: read-only TxLog status (`GET /_gonvex/tx-log/status`). Writes 0 SQL rows. */
+  async operatorTxLogStatus(): Promise<TxLogStatus> {
+    const mode = this.txLogController.getMode();
+    return {
+      mode,
+      txSeq: this.readTxSeqIfPresent(),
+      legacyTriggerCount: listLegacySyncTriggers(this.ctx.storage.sql).length,
+      txLogEnabled: mode !== "triggers",
+    };
+  }
+  /** Phase 2d: parity check between `_gonvex_tx_changes` and `_gonvex_sync_changes` without changing mode. */
+  async operatorTxLogVerify(options?: TxLogVerifyRequest): Promise<TxLogVerifyResult> {
+    return this.kernel.reducers.serial(async () => {
+      const parity = this.txLogController.verifyParity(options?.sinceTxSeq ?? 0, options?.sinceSyncRevision ?? 0);
+      return {
+        ...parity,
+        mode: this.txLogController.getMode(),
+        legacyTriggerCount: listLegacySyncTriggers(this.ctx.storage.sql).length,
+      };
+    });
+  }
+  /** Phase 2d: serialized mode transition (`triggers` <-> `dual` <-> `triggerless`) with parity guard. */
+  async operatorTxLogMode(options: TxLogModeRequest): Promise<TxLogModeResult> {
+    return this.kernel.reducers.serial(async () => {
+      const sql = this.ctx.storage.sql;
+      if (options.mode === "dual") {
+        const mode = this.txLogController.enableDualMode();
+        return {
+          ok: true,
+          status: 200,
+          mode,
+          txSeq: this.readTxSeqIfPresent(),
+          legacyTriggerCount: listLegacySyncTriggers(sql).length,
+          txLogEnabled: true,
+        };
+      }
+      if (options.mode === "triggerless") {
+        const parity = this.txLogController.verifyParity(options.sinceTxSeq ?? 0, options.sinceSyncRevision ?? 0);
+        if (!parity.ok && options.force !== true) {
+          const currentMode = this.txLogController.getMode();
+          return {
+            ok: false,
+            status: 409,
+            error: `tx-log parity check failed (txLogCount=${parity.txLogCount}, syncLogCount=${parity.syncLogCount}); pass force=true to override`,
+            mode: currentMode,
+            txSeq: parity.txSeq,
+            legacyTriggerCount: listLegacySyncTriggers(sql).length,
+            txLogEnabled: currentMode !== "triggers",
+            parity,
+          };
+        }
+        const cut = this.txLogController.cutoverToTriggerless();
+        this.kernel.capture.state.invalidate();
+        this.kernel.storage.invalidateSchema();
+        return {
+          ok: true,
+          status: 200,
+          mode: cut.mode,
+          txSeq: this.readTxSeqIfPresent(),
+          legacyTriggerCount: listLegacySyncTriggers(sql).length,
+          txLogEnabled: true,
+          triggersDropped: cut.triggersDropped,
+          parity,
+        };
+      }
+      const mode = this.txLogController.rollbackToTriggers();
+      this.kernel.capture.state.invalidate();
+      this.kernel.storage.invalidateSchema();
+      return {
+        ok: true,
+        status: 200,
+        mode,
+        txSeq: this.readTxSeqIfPresent(),
+        legacyTriggerCount: listLegacySyncTriggers(sql).length,
+        txLogEnabled: false,
+      };
+    });
+  }
+  /**
+   * Phase 2b: hoisted O(tables) WLP1 binary commit fan-out to gateways holding `packedPages` sockets.
+   * Reads each touched table once, encodes each visibility class once, and sends 1 RPC per gateway.
+   */
+  async deliverWlp1Commit(
+    specs: ReadonlyMap<number, FanoutTableSpec>,
+    changes: readonly TxChange[],
+    subscribers: readonly Wlp1Subscriber[],
+    seq: number,
+  ): Promise<{ readonly fanout: Wlp1BatchFanoutResult; readonly receipts: readonly Wlp1DeliveryReceipt[] }> {
+    const tenantId = this.ctx.id.name ?? "";
+    const fanout = buildWlp1DeliveryBatches(this.ctx.storage.sql, tenantId, seq, specs, changes, subscribers);
+    const deliveries: Promise<Wlp1DeliveryReceipt>[] = [];
+    for (const [host, batch] of fanout.byHost) {
+      const gw = rpc<GatewayRpc>(this.env.GATEWAY, host);
+      if (typeof gw.deliverWlp1 === "function") {
+        deliveries.push(gw.deliverWlp1(batch));
+      }
+    }
+    const receipts = await Promise.all(deliveries);
+    return { fanout, receipts };
   }
   async operatorDeleteAll() {
     await this.ctx.storage.deleteAlarm();

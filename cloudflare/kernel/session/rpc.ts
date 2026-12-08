@@ -10,6 +10,7 @@ import type { PresenceDelivery, PresenceReceipt } from "../presence/tenant";
 import type { ServiceTenantCall, ServiceTenantOutcome } from "../principals/frames";
 import type { ServiceGrant } from "../principals/grant";
 import type { ReplicaDelivery, ReplicaReceipt } from "../delivery/protocol";
+import type { Wlp1DeliveryBatch, Wlp1DeliveryReceipt } from "../delivery/wlp1-delivery";
 import type { ReplicaBatchResult } from "../delivery/outlet";
 import type {
   Impersonation, Member, ModuleInfo, Outcome, RevalidationItem, SessionIdentity, SocketView, TenantRoute, TenantSession,
@@ -24,6 +25,7 @@ export interface GatewayRpc {
   presenceConnections(tenantId: string): Promise<ConnectionReport[]>;
   deliverReplica(tenantId: string, payload: ReplicaDelivery): Promise<ReplicaReceipt>;
   deliverReplicaBatch(tenantId: string, payloads: ReplicaDelivery[]): Promise<ReplicaBatchResult[]>;
+  deliverWlp1?(batch: Wlp1DeliveryBatch): Promise<Wlp1DeliveryReceipt>;
   liveConnections(connectionIds: string[]): Promise<string[]>;
 }
 

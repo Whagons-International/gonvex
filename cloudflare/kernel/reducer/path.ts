@@ -334,9 +334,10 @@ export class ReducerPath {
     });
     const commit = this.options.storage.takeReport();
     const stats = report.stats;
+    const txLogRowsWritten = commit?.txLog?.rowsWritten ?? 0;
     this.lastNumbers = {
-      path, statements: stats.statements, rowsRead: stats.rowsRead, rowsWritten: stats.rowsWritten,
-      captureRowsWritten: commit?.capture.rowsWritten ?? 0, catalogRowsRead: stats.catalogRowsRead, schemaRowsRead: stats.schemaRowsRead, hostCalls: stats.hostCalls,
+      path, statements: stats.statements, rowsRead: stats.rowsRead, rowsWritten: stats.rowsWritten + txLogRowsWritten,
+      captureRowsWritten: (commit?.capture.rowsWritten ?? 0) + txLogRowsWritten, catalogRowsRead: stats.catalogRowsRead, schemaRowsRead: stats.schemaRowsRead, hostCalls: stats.hostCalls,
     };
     if (!report.ok) return fail({ message: report.error!.message, class: report.error!.class });
     const notice = commit?.notice;

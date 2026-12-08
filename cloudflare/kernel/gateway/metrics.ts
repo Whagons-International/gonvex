@@ -49,6 +49,12 @@ export class GatewayMetrics {
     }
     this.bytes += this.lastBytes;
   }
+  /** Records one outbound binary WLP1 WebSocket frame without UTF-8 scanning. */
+  sentBytes(byteLength: number): void {
+    this.advance(Date.now());
+    this.frames++;
+    this.bytes += byteLength;
+  }
   delivery(ms: number, queueAgeMs = 0, rpcMs = 0): void {
     this.advance(Date.now());
     this.deliveryMs = Math.max(this.deliveryMs, ms);

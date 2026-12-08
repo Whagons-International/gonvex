@@ -213,6 +213,23 @@ export function decodeFrame(frame: Uint8Array, layoutFor: (tableId: number) => P
   return failFrame();
 }
 
+const EMPTY_META = new Uint8Array(0);
+
+/** Encodes a single `F_PAGE` binary frame wrapping a WLP1 PackedPage payload. */
+export function encodePageFrame(tableId: number, pageBytes: Uint8Array, flags = 0): Uint8Array {
+  return encodeFrame({ k: F_PAGE, t: tableId, flags, bytes: pageBytes });
+}
+
+/** Encodes a single `F_DELETE` binary frame for deleted row IDs of `tableId`. */
+export function encodeDeleteFrame(tableId: number, rids: Int32Array): Uint8Array {
+  return encodeFrame({ k: F_DELETE, t: tableId, rids });
+}
+
+/** Encodes a single `F_COMMIT` binary frame marking committed sequence `seq`. */
+export function encodeCommitFrame(seq: number, flags = 0, metaBytes: Uint8Array = EMPTY_META): Uint8Array {
+  return encodeFrame({ k: F_COMMIT, seq, flags, metaBytes });
+}
+
 /** Packages a visibility class's pages + deletes + commit sequence into one binary WS message. */
 export function encodeClassDelivery(
   seq: number,
@@ -223,12 +240,12 @@ export function encodeClassDelivery(
   for (let i = 0; i < tables.length; i++) {
     const entry = tables[i]!;
     for (let p = 0; p < entry.upsertPages.length; p++) {
-      parts.push(encodeFrame({ k: F_PAGE, t: entry.tbl, flags: 0, bytes: entry.upsertPages[p]! }));
+      parts.push(encodePageFrame(entry.tbl, entry.upsertPages[p]!, 0));
     }
     if (entry.deletedRids.length > 0) {
-      parts.push(encodeFrame({ k: F_DELETE, t: entry.tbl, rids: entry.deletedRids }));
+      parts.push(encodeDeleteFrame(entry.tbl, entry.deletedRids));
     }
   }
-  parts.push(encodeFrame({ k: F_COMMIT, seq, flags, metaBytes: new Uint8Array(0) }));
+  parts.push(encodeCommitFrame(seq, flags));
   return concatFrames(parts);
 }

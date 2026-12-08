@@ -58,6 +58,39 @@ interface TableBucket {
   readonly seenDelete: Set<number>;
 }
 
+function createTableBucket(): TableBucket {
+  return { upsertRids: [], deleteRids: [], seenUpsert: new Set(), seenDelete: new Set() };
+}
+
+/** Fetches one <=100-bind chunk of rows for a single touched table via `.raw()`. */
+function fetchRidBatch(
+  storageSql: SqlStorage,
+  spec: FanoutTableSpec,
+  rids: readonly number[],
+  offset: number,
+  chunkLen: number,
+  outRows: (readonly SqlStorageValue[])[],
+): number {
+  let marks = "";
+  const binds = new Array<SqlStorageValue>(chunkLen);
+  for (let i = 0; i < chunkLen; i++) {
+    if (i > 0) marks += ",";
+    marks += "?";
+    binds[i] = rids[offset + i]!;
+  }
+  const cur = storageSql.exec(
+    `SELECT ${spec.selectColumnsSql} FROM "${spec.tableName}" WHERE rid IN (${marks}) ORDER BY rid`,
+    ...binds,
+  );
+  const iter = cur.raw();
+  for (;;) {
+    const next = iter.next();
+    if (next.done) break;
+    outRows.push(next.value);
+  }
+  return cur.rowsRead;
+}
+
 /**
  * Builds shared `WLP1` PackedPage deliveries for a committed batch of `TxChange`s across `members`.
  * SQL statement count and `rowsRead` are O(touched tables), completely invariant to `members.length`.
@@ -76,7 +109,7 @@ export function buildBatchFanout(
     if (!specs.has(ch.tbl)) continue;
     let bucket = buckets.get(ch.tbl);
     if (bucket === undefined) {
-      bucket = { upsertRids: [], deleteRids: [], seenUpsert: new Set(), seenDelete: new Set() };
+      bucket = createTableBucket();
       buckets.set(ch.tbl, bucket);
       touchedTbls.push(ch.tbl);
     }
@@ -121,25 +154,8 @@ export function buildBatchFanout(
     let offset = 0;
     while (offset < rids.length) {
       const chunkLen = rids.length - offset < MAX_IN_BINDS ? rids.length - offset : MAX_IN_BINDS;
-      let marks = "";
-      const binds = new Array<SqlStorageValue>(chunkLen);
-      for (let i = 0; i < chunkLen; i++) {
-        if (i > 0) marks += ",";
-        marks += "?";
-        binds[i] = rids[offset + i]!;
-      }
-      const cur = sql.exec(
-        `SELECT ${spec.selectColumnsSql} FROM "${spec.tableName}" WHERE rid IN (${marks}) ORDER BY rid`,
-        ...binds,
-      );
+      rowsRead += fetchRidBatch(sql, spec, rids, offset, chunkLen, rows);
       sqlStatements++;
-      const iter = cur.raw();
-      for (;;) {
-        const next = iter.next();
-        if (next.done) break;
-        rows.push(next.value);
-      }
-      rowsRead += cur.rowsRead;
       offset += chunkLen;
     }
     fetchedRows.set(tbl, rows);

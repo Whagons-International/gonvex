@@ -980,10 +980,23 @@ const projectAuthMemberships: Handler = async (op, request, url, [project]) => {
   const resolved = resolveTenant(op, project!, tenant);
   if (!resolved) return error(404, dbError.tenantDatabaseMissing(tenant));
   const rows = unwrap(await op.tenant(resolved).operatorActiveMembers());
+  const accountsById = new Map<string, { email: string; name: string }>();
+  if (rows.length > 0) {
+    const accountIds = rows.map((row) => row.accountId);
+    const accountRows = op.ctx.sql.all(
+      "SELECT id,email,name FROM accounts WHERE auth_realm_id=$1 AND id IN (SELECT value FROM json_each($2))",
+      project,
+      JSON.stringify(accountIds),
+    );
+    for (let i = 0; i < accountRows.length; i++) {
+      const acc = accountRows[i]!;
+      accountsById.set(str(acc.id), { email: str(acc.email), name: str(acc.name) });
+    }
+  }
   const members = rows.map((row) => {
-    const account = op.ctx.sql.get("SELECT email,name FROM accounts WHERE auth_realm_id=$1 AND id=$2", project, row.accountId);
-    const accountName = account ? str(account.name) : "";
-    return { memberId: row.id, email: account ? str(account.email) : "", name: accountName !== "" ? accountName : row.displayName, role: row.role, permissions: row.permissions };
+    const account = accountsById.get(row.accountId);
+    const accountName = account ? account.name : "";
+    return { memberId: row.id, email: account ? account.email : "", name: accountName !== "" ? accountName : row.displayName, role: row.role, permissions: row.permissions, status: "active" };
   });
   const invitations = op.ctx.sql
     .all(
