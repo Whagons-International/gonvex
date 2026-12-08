@@ -1666,19 +1666,13 @@ impl Runtime {
             ControlError::InvalidArguments("invitation provider policy is invalid".to_owned())
         })?;
         if !allowed.is_empty() {
-            let linked = sqlx::query_scalar::<_, String>(
-                "SELECT DISTINCT provider FROM account_identities WHERE account_id=$1",
+            let linked = sqlx::query_as::<_, (String, String)>(
+                "SELECT DISTINCT provider, sign_in_provider FROM account_identities WHERE account_id=$1",
             )
             .bind(&identity.account.id)
             .fetch_all(&mut **claim_tx.transaction())
-            .await?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-            if !allowed
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|provider| linked.contains(provider))
-            {
+            .await?;
+            if !invitation_provider_allowed(allowed, &linked) {
                 return Err(ControlError::InvalidArguments(
                     "invitation requires a linked authentication provider".to_owned(),
                 ));
@@ -3502,6 +3496,40 @@ fn reported_auth_provider<'a>(provider: &'a str, sign_in_provider: &'a str) -> &
     } else {
         sign_in_provider
     }
+}
+
+fn normalize_auth_provider(provider: &str) -> Option<String> {
+    let normalized = provider.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    let canonical = match normalized.as_str() {
+        "microsoft" | "microsoft.com" => "microsoft",
+        "google" | "google.com" => "google",
+        "apple" | "apple.com" => "apple",
+        "password" => "password",
+        "firebase" => "firebase",
+        "external-oidc" => "external-oidc",
+        other => other,
+    };
+    Some(canonical.to_owned())
+}
+
+fn invitation_provider_allowed(allowed: &[Value], identities: &[(String, String)]) -> bool {
+    let mut linked = BTreeSet::new();
+    for (provider, sign_in_provider) in identities {
+        if let Some(normalized) = normalize_auth_provider(provider) {
+            linked.insert(normalized);
+        }
+        if let Some(normalized) = normalize_auth_provider(sign_in_provider) {
+            linked.insert(normalized);
+        }
+    }
+    allowed
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(normalize_auth_provider)
+        .any(|provider| linked.contains(&provider))
 }
 
 async fn claim_control_idempotency(
@@ -5345,6 +5373,499 @@ mod tests {
         );
         assert_eq!(reported_auth_provider("firebase", ""), "firebase");
         assert_eq!(reported_auth_provider("password", ""), "password");
+    }
+
+    #[test]
+    fn invitation_provider_matching_normalizes_firebase_sign_in_providers() {
+        let firebase_microsoft = vec![("firebase".to_owned(), "microsoft.com".to_owned())];
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("microsoft")],
+            &firebase_microsoft
+        ));
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("Microsoft")],
+            &firebase_microsoft
+        ));
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("firebase")],
+            &firebase_microsoft
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("google")],
+            &firebase_microsoft
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("apple")],
+            &firebase_microsoft
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("password")],
+            &firebase_microsoft
+        ));
+
+        let firebase_google = vec![("firebase".to_owned(), "GOOGLE.COM".to_owned())];
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("google")],
+            &firebase_google
+        ));
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("firebase")],
+            &firebase_google
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("microsoft")],
+            &firebase_google
+        ));
+
+        let firebase_apple = vec![("firebase".to_owned(), "apple.com".to_owned())];
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("apple")],
+            &firebase_apple
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("microsoft")],
+            &firebase_apple
+        ));
+
+        let firebase_password = vec![("firebase".to_owned(), "password".to_owned())];
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("password")],
+            &firebase_password
+        ));
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("firebase")],
+            &firebase_password
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("microsoft")],
+            &firebase_password
+        ));
+
+        let firebase_legacy = vec![("firebase".to_owned(), String::new())];
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("firebase")],
+            &firebase_legacy
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("microsoft")],
+            &firebase_legacy
+        ));
+
+        let direct_microsoft = vec![("microsoft".to_owned(), String::new())];
+        assert!(invitation_provider_allowed(
+            &[serde_json::json!("microsoft")],
+            &direct_microsoft
+        ));
+        assert!(!invitation_provider_allowed(
+            &[serde_json::json!("firebase")],
+            &direct_microsoft
+        ));
+    }
+
+    #[tokio::test]
+    async fn returning_firebase_account_updates_sign_in_provider() {
+        let (_data, control, pools) = microsoft_resolution_fixture().await;
+        let pool = pools.pool(control.database_url()).await.unwrap();
+        sqlx::query(
+            "UPDATE gonvex_auth_providers SET provider='firebase' WHERE project_id='project'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut identity = VerifiedExternalIdentity {
+            provider: "firebase".into(),
+            issuer: "https://securetoken.google.com/demo".into(),
+            subject: "firebase-uid-1".into(),
+            email: "returning@example.test".into(),
+            email_verified: true,
+            name: "Returning User".into(),
+            sign_in_provider: "password".into(),
+            auth_time: Utc::now().timestamp(),
+            ..Default::default()
+        };
+
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let first = resolve_external_account(&mut transaction, "project", &identity)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        identity.sign_in_provider = "microsoft.com".into();
+        let mut transaction = control.begin_control_transaction(false).await.unwrap();
+        let second = resolve_external_account(&mut transaction, "project", &identity)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert_eq!(first.id, second.id);
+        let stored: (String, String) = sqlx::query_as(
+            "SELECT provider, sign_in_provider FROM account_identities WHERE account_id=$1",
+        )
+        .bind(&first.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, ("firebase".to_owned(), "microsoft.com".to_owned()));
+        pools.close().await;
+    }
+
+    #[tokio::test]
+    async fn invitation_accept_matches_normalized_firebase_sign_in_provider() {
+        let data = tempfile::tempdir().unwrap();
+        let control_url = gonvex_store::database_url(&data.path().join("control.db"));
+        let tenant_url = gonvex_store::database_url(&data.path().join("tenant-a.db"));
+        let pools = gonvex_store::PoolRegistry::new(gonvex_store::PoolLimits::default());
+        let control =
+            gonvex_store::ControlPlane::connect(&control_url, pools.clone(), BTreeMap::new())
+                .await
+                .unwrap();
+        control
+            .clone()
+            .provision_tenant_database(
+                gonvex_store::TenantRoute {
+                    project_id: "project".into(),
+                    tenant_id: "tenant-a".into(),
+                    database_url: tenant_url.clone(),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let fixture = pools.pool(&control_url).await.unwrap();
+        let tenant = pools.pool(&tenant_url).await.unwrap();
+        sqlx::query("INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','firebase')")
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES('project','firebase',TRUE,'personal')")
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO gonvex_runtime_tenants(relationship_id,project_id,tenant_id,name,database_url,status) VALUES('tenant-a','project','tenant-a','Tenant A',$1,'active')")
+            .bind(&tenant_url)
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('owner','project','owner@example.test','Owner')")
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO members(id,account_id,status,role) VALUES('owner','owner','active','owner')",
+        )
+        .execute(&tenant)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO account_tenant_index(account_id,tenant_id,member_id,status) VALUES('owner','tenant-a','owner','active')")
+            .execute(&fixture)
+            .await
+            .unwrap();
+
+        let owner_identity = SessionIdentity {
+            project_id: "project".into(),
+            account: gonvex_store::Account {
+                id: "owner".into(),
+                email: "owner@example.test".into(),
+                email_verified: true,
+                name: "Owner".into(),
+                avatar_url: String::new(),
+                provider: "firebase".into(),
+            },
+        };
+        let owner_connection = ControlConnection {
+            project_id: "project".into(),
+            identity: Some(owner_identity.clone()),
+            tenant: Some(TenantSession {
+                identity: owner_identity,
+                route: gonvex_store::TenantRoute {
+                    project_id: "project".into(),
+                    tenant_id: "tenant-a".into(),
+                    database_url: tenant_url.clone(),
+                },
+                member: Member {
+                    id: "owner".into(),
+                    account_id: "owner".into(),
+                    status: "active".into(),
+                    display_name: "Owner".into(),
+                    avatar_url: String::new(),
+                    role: "owner".into(),
+                    permissions: serde_json::json!({}),
+                    membership_revision: 1,
+                },
+                admission_revision: 0,
+                delegation: None,
+                developer_session: None,
+            }),
+            ..ControlConnection::default()
+        };
+
+        let data_dir = gonvex_store::DataDir::parse(&control_url);
+        let mut config = crate::config::Config::from_env().expect("default config");
+        config.control_plane_database_url = Some(control_url.clone());
+        config.default_database_url = Some(gonvex_store::database_url(data_dir.root()));
+        config.module_host.enabled = false;
+        config.control_secret = Some("test-control-secret-that-is-long-enough".to_owned());
+        config.admin_key = Some("test-admin-key".to_owned());
+        let runtime = Runtime::new(config);
+        runtime.start().await.unwrap();
+        runtime
+            .inner
+            .modules
+            .insert_for_test(crate::modules::ProjectModule {
+                project_id: "project".to_owned(),
+                generation: 1,
+                artifact_hash: "artifact".to_owned(),
+                client_contract: None,
+                functions: Default::default(),
+                manifest_functions: serde_json::json!({}),
+                replica_epochs: Default::default(),
+                schema: serde_json::json!({}),
+                visibility: Default::default(),
+                permission_grants: None,
+                invitation_acceptance_reducer: String::new(),
+                migrations: Vec::new(),
+                crons: Vec::new(),
+            })
+            .await;
+
+        let cases = [
+            (
+                "fb-ms-allow",
+                "firebase",
+                "microsoft.com",
+                "microsoft",
+                true,
+            ),
+            ("fb-ms-case", "firebase", "Microsoft.com", "microsoft", true),
+            (
+                "fb-ms-firebase",
+                "firebase",
+                "microsoft.com",
+                "firebase",
+                true,
+            ),
+            ("fb-google-allow", "firebase", "google.com", "google", true),
+            (
+                "fb-google-reject-ms",
+                "firebase",
+                "google.com",
+                "microsoft",
+                false,
+            ),
+            ("fb-apple-allow", "firebase", "apple.com", "apple", true),
+            (
+                "fb-apple-reject-ms",
+                "firebase",
+                "apple.com",
+                "microsoft",
+                false,
+            ),
+            (
+                "fb-password-allow",
+                "firebase",
+                "password",
+                "password",
+                true,
+            ),
+            (
+                "fb-password-reject-ms",
+                "firebase",
+                "password",
+                "microsoft",
+                false,
+            ),
+            ("fb-empty-reject-ms", "firebase", "", "microsoft", false),
+            ("fb-empty-allow-fb", "firebase", "", "firebase", true),
+            ("direct-ms-allow", "microsoft", "", "microsoft", true),
+            ("direct-ms-reject-fb", "microsoft", "", "firebase", false),
+        ];
+
+        for (slug, provider, sign_in_provider, allowed_provider, should_succeed) in cases {
+            let email = format!("{slug}@example.test");
+            sqlx::query(
+                "INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,$1)",
+            )
+            .bind(slug)
+            .bind(&email)
+            .execute(&fixture)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO account_identities(project_id,account_id,provider,issuer,subject,email,verified_email,sign_in_provider) VALUES('project',$1,$2,'https://securetoken.google.com/demo',$1,$3,TRUE,$4)",
+            )
+            .bind(slug)
+            .bind(provider)
+            .bind(&email)
+            .bind(sign_in_provider)
+            .execute(&fixture)
+            .await
+            .unwrap();
+
+            let created = runtime
+                .execute_control_reducer(
+                    &owner_connection,
+                    "control.invitations.create",
+                    &serde_json::json!({
+                        "email": email,
+                        "role": "member",
+                        "permissions": {},
+                        "teamIds": [],
+                        "allowedAuthProviders": [allowed_provider],
+                        "payload": {},
+                    }),
+                    &format!("create-{slug}"),
+                )
+                .await
+                .unwrap();
+            let token = created["token"].as_str().unwrap().to_owned();
+
+            let invitee_connection = ControlConnection {
+                project_id: "project".into(),
+                identity: Some(SessionIdentity {
+                    project_id: "project".into(),
+                    account: gonvex_store::Account {
+                        id: slug.into(),
+                        email: email.clone(),
+                        email_verified: true,
+                        name: slug.into(),
+                        avatar_url: String::new(),
+                        provider: provider.into(),
+                    },
+                }),
+                ..ControlConnection::default()
+            };
+
+            let result = runtime
+                .execute_control_reducer(
+                    &invitee_connection,
+                    "control.invitations.accept",
+                    &serde_json::json!({ "token": token }),
+                    &format!("accept-{slug}"),
+                )
+                .await;
+
+            if should_succeed {
+                let accepted = result.unwrap_or_else(|error| {
+                    panic!(
+                        "case {slug} ({provider}/{sign_in_provider} vs [{allowed_provider}]) should succeed, got: {error}"
+                    )
+                });
+                assert_eq!(accepted["tenantId"], "tenant-a", "case {slug}");
+                assert!(
+                    accepted["memberId"]
+                        .as_str()
+                        .is_some_and(|member_id| !member_id.is_empty()),
+                    "case {slug}: {accepted}"
+                );
+            } else {
+                let error = result.expect_err(&format!(
+                    "case {slug} ({provider}/{sign_in_provider} vs [{allowed_provider}]) must be rejected"
+                ));
+                match error {
+                    ControlError::InvalidArguments(message) => assert_eq!(
+                        message, "invitation requires a linked authentication provider",
+                        "case {slug}"
+                    ),
+                    other => panic!("case {slug} unexpected error: {other}"),
+                }
+            }
+        }
+
+        // Returning Firebase account initially authenticated with password is rejected
+        // for a Microsoft-only invite until it re-authenticates via Firebase Microsoft.
+        let returning_email = "returning-invitee@example.test";
+        let mut returning_identity = VerifiedExternalIdentity {
+            provider: "firebase".into(),
+            issuer: "https://securetoken.google.com/demo".into(),
+            subject: "returning-invitee-uid".into(),
+            email: returning_email.into(),
+            email_verified: true,
+            name: "Returning Invitee".into(),
+            sign_in_provider: "password".into(),
+            auth_time: Utc::now().timestamp(),
+            ..Default::default()
+        };
+        let mut tx = control.begin_control_transaction(false).await.unwrap();
+        let returning_account = resolve_external_account(&mut tx, "project", &returning_identity)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let created = runtime
+            .execute_control_reducer(
+                &owner_connection,
+                "control.invitations.create",
+                &serde_json::json!({
+                    "email": returning_email,
+                    "role": "member",
+                    "permissions": {},
+                    "teamIds": [],
+                    "allowedAuthProviders": ["microsoft"],
+                    "payload": {},
+                }),
+                "create-returning-invitee",
+            )
+            .await
+            .unwrap();
+        let token = created["token"].as_str().unwrap().to_owned();
+        let returning_connection = ControlConnection {
+            project_id: "project".into(),
+            identity: Some(SessionIdentity {
+                project_id: "project".into(),
+                account: gonvex_store::Account {
+                    id: returning_account.id.clone(),
+                    email: returning_email.into(),
+                    email_verified: true,
+                    name: "Returning Invitee".into(),
+                    avatar_url: String::new(),
+                    provider: "firebase".into(),
+                },
+            }),
+            ..ControlConnection::default()
+        };
+
+        let rejected = runtime
+            .execute_control_reducer(
+                &returning_connection,
+                "control.invitations.accept",
+                &serde_json::json!({ "token": token }),
+                "accept-returning-before-microsoft",
+            )
+            .await
+            .unwrap_err();
+        match rejected {
+            ControlError::InvalidArguments(message) => {
+                assert_eq!(
+                    message,
+                    "invitation requires a linked authentication provider"
+                );
+            }
+            other => panic!("unexpected error before Microsoft sign-in: {other}"),
+        }
+
+        returning_identity.sign_in_provider = "microsoft.com".into();
+        let mut tx = control.begin_control_transaction(false).await.unwrap();
+        let updated_account = resolve_external_account(&mut tx, "project", &returning_identity)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(updated_account.id, returning_account.id);
+
+        let accepted = runtime
+            .execute_control_reducer(
+                &returning_connection,
+                "control.invitations.accept",
+                &serde_json::json!({ "token": token }),
+                "accept-returning-after-microsoft",
+            )
+            .await
+            .expect("returning Firebase account should accept after Microsoft sign-in");
+        assert_eq!(accepted["tenantId"], "tenant-a");
+
+        runtime.shutdown().await;
+        pools.close().await;
+        drop(data);
     }
 
     #[tokio::test]
