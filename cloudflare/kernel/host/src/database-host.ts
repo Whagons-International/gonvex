@@ -223,7 +223,7 @@ export class DatabaseHost implements ModuleHost {
     const key = this.tableKey(table, requestedKey);
     const quotedTable = quoteIdentifier(table);
     this.requireRowId(id);
-    const result = this.session.runTyped(`DELETE FROM ${quotedTable} WHERE ${key} = ?1 RETURNING 1`, [scalarParameter(id)]);
+    const result = this.session.runTyped(`DELETE FROM ${quotedTable} WHERE ${key} = ?1 RETURNING ${key}`, [scalarParameter(id)]);
     return { deleted: result.rows.length };
   }
 
@@ -236,7 +236,7 @@ export class DatabaseHost implements ModuleHost {
     const key = this.tableKey(table, requestedKey);
     const quotedTable = quoteIdentifier(table);
     // One JSON parameter instead of up to 10,000 placeholders (and DO's 100-parameter cap).
-    const result = this.session.runTyped(`DELETE FROM ${quotedTable} WHERE ${key} IN (SELECT value FROM json_each(?1)) RETURNING 1`, [{ kind: "text", value: JSON.stringify(ids) }]);
+    const result = this.session.runTyped(`DELETE FROM ${quotedTable} WHERE ${key} IN (SELECT value FROM json_each(?1)) RETURNING ${key}`, [{ kind: "text", value: JSON.stringify(ids) }]);
     return { deleted: result.rows.length };
   }
 

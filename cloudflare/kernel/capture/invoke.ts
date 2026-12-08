@@ -39,6 +39,10 @@ export interface CaptureContext {
   readonly wake: ChangeWake;
   /** Report written rows to K01 (`noteRows`) for the row-level FK check. */
   readonly reportRows?: boolean;
+  /** Skip legacy `_gonvex_sync_changes` finalize when operating in triggerless TxLog mode. */
+  readonly skipFinalize?: boolean;
+  /** Optional atomic post-finalize hook running inside the committing transaction (dual/triggerless TxLog). */
+  readonly afterFinalize?: (session: CapturedSession, notice: CommitNotice | undefined) => void;
 }
 
 export type CapturedResult<R> = R & { readonly notice: CommitNotice | undefined; readonly capture: FinalizeStats };
@@ -60,7 +64,10 @@ export async function invokeCaptured<S extends CapturedSession, R extends Result
     const value = await body(session);
     // An aborted or discarded invocation will not commit; finalizing it would only replace K01's error.
     if (kind === "reducer" && session.aborted === undefined && !session.discarded) {
-      notice = finalize(session, provenance, { state: context.state, stats, ...(context.reportRows ? { reporter: session } : {}) });
+      if (!context.skipFinalize) {
+        notice = finalize(session, provenance, { state: context.state, stats, ...(context.reportRows ? { reporter: session } : {}) });
+      }
+      context.afterFinalize?.(session, notice);
     }
     return value;
   });

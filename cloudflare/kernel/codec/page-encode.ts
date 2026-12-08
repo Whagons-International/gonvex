@@ -42,6 +42,7 @@ export function encodePage(
   if (n > PAGE_ROWS_MAX) throw new RangeError(`page rows ${n} > ${PAGE_ROWS_MAX}`);
 
   const outs = new Array<ColumnOut>(ncols);
+  const vals = new Array<unknown>(n);
   const colIds = new Uint32Array(cols.length);
   let kinds = "";
   for (let i = 0; i < cols.length; i++) {
@@ -51,7 +52,6 @@ export function encodePage(
 
   for (let c = 0; c < ncols; c++) {
     const k = c < 2 ? "i" : cols[c - 2]!.k;
-    const vals = new Array<unknown>(n);
     let presentCount = 0;
     for (let r = 0; r < n; r++) {
       const v = rows[r]![c];

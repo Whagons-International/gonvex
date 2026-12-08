@@ -44,6 +44,12 @@ export function layoutFromCols(tableId: number, cols: readonly PageCol[]): PageL
 
 type TypedCtor<A> = new (b: ArrayBufferLike, o: number, n: number) => A;
 
+function decodeStringTable(sb: Uint8Array, o: Uint32Array, n: number): string[] {
+  const decoded = new Array<string>(n);
+  for (let i = 0; i < n; i++) decoded[i] = utf8.decode(sb.subarray(o[i]!, o[i + 1]!));
+  return decoded;
+}
+
 /** Reads and strictly validates a WLP1 PackedPage. */
 export function readPage(table: number, flags: number, input: Uint8Array, layout: PageLayout): PageReader {
   // Typed lane views require 8-byte alignment.
@@ -136,8 +142,7 @@ export function readPage(table: number, flags: number, input: Uint8Array, layout
         const o = view(Uint32Array, offs + 4, n + 1, 4);
         const sb = view(Uint8Array, strs, o[n]!, 1);
         checkMono(o, n);
-        const decoded = new Array<string>(n);
-        for (let i = 0; i < n; i++) decoded[i] = utf8.decode(sb.subarray(o[i]!, o[i + 1]!));
+        const decoded = decodeStringTable(sb, o, n);
         let idx: (r: number) => number = (r) => r;
         if (enc === E_UTF8) {
           if (n !== rows) throw 0;

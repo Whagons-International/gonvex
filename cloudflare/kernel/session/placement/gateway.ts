@@ -28,6 +28,7 @@ import { type ConnectionReport, type PresenceEnv, presenceConfig } from "../../p
 import { type TelemetryEnv, telemetryHostFromEnv } from "../../telemetry/env";
 import { PRESENCE_PROTOCOL_VERSION, type PresenceDelivery, type PresenceReceipt } from "../../presence/tenant";
 import { validRecoveryInitialDelivery, initialDeliveryOnly, initialFailureOnly, validInitialCompletions, REPLICA_DELIVERY_VERSION, type InitialCompletionStatus, type ReplicaDelivery, type ReplicaReceipt, type SocketWork } from "../../delivery/protocol";
+import { WLP1_DELIVERY_VERSION, type Wlp1DeliveryBatch, type Wlp1DeliveryReceipt } from "../../delivery/wlp1-delivery";
 import type { ReplicaBatchResult } from "../../delivery/outlet";
 import { UNKNOWN_ADDRESS } from "../../public/address";
 import { type PublicGuard, admitUpgrade, publicGuard, LIMITER_UNAVAILABLE } from "../../public/guard";
@@ -205,6 +206,7 @@ export abstract class GatewayObjectBase<E extends GatewayEnv> extends DurableObj
       ...(publicGuard ? { publicGuard } : {}),
       presence,
       sent: (text) => this.metrics.sent(text),
+      sentBinary: (byteLength) => this.metrics.sentBytes(byteLength),
       placementWake: () => this.draining?.nextAt ?? null,
       telemetry: telemetryHostFromEnv(env, presence.enabled),
       ctx,
@@ -475,6 +477,45 @@ export abstract class GatewayObjectBase<E extends GatewayEnv> extends DurableObj
       if (report) out.push(report);
     }
     return out;
+  }
+
+  /**
+   * Phase 2b: fans out pre-encoded shared WLP1 binary frames (`F_PAGE` / `F_DELETE` / `F_COMMIT`)
+   * directly to every addressed socket on this gateway that negotiated `replicaPackedPages: 1`.
+   * Legacy JSON sockets are skipped and continue receiving their exact JSON frames untouched.
+   */
+  async deliverWlp1(batch: Wlp1DeliveryBatch): Promise<Wlp1DeliveryReceipt> {
+    const started = performance.now();
+    const sockets = this.byTenant.get(batch.tenantId);
+    if (!sockets || sockets.size === 0 || batch.targets.length === 0) {
+      return { v: WLP1_DELIVERY_VERSION, sockets: 0, skippedLegacy: 0 };
+    }
+    const byId = new Map<string, NonNullable<ReturnType<SocketHost["sessions"]["get"]>>>();
+    for (const ws of sockets) {
+      const session = this.host.sessions.get(ws);
+      if (!session || session.closed) continue;
+      byId.set(session.record.connectionId, session);
+    }
+    let delivered = 0;
+    let skippedLegacy = 0;
+    for (let t = 0; t < batch.targets.length; t++) {
+      const group = batch.targets[t]!;
+      const frameBytes = batch.shared[group.classIndex];
+      if (!frameBytes) continue;
+      for (let i = 0; i < group.connectionIds.length; i++) {
+        const session = byId.get(group.connectionIds[i]!);
+        if (!session) continue;
+        if (session.record.negotiated.packedPages !== true) {
+          skippedLegacy++;
+          continue;
+        }
+        if (session.deliverWlp1(frameBytes, batch.seq)) delivered++;
+      }
+    }
+    this.host.reschedule();
+    this.metrics.delivery(performance.now() - started);
+    this.reportCapacity();
+    return { v: WLP1_DELIVERY_VERSION, sockets: delivered, skippedLegacy };
   }
 
   /**

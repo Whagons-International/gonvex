@@ -30,6 +30,7 @@ import {
   savepointCommand,
   SavepointSyntaxError,
   writeTarget,
+  writtenTable,
   type AdmittedStatement,
   type WriteOperation,
 } from "./admission";
@@ -278,6 +279,14 @@ export class StorageSession {
   discarded = false;
   /** Module DDL ran: caches must be dropped again if it rolls back. */
   changedSchema = false;
+  /** Optional triggerless TxLog observer (active only in `"triggerless"` mode; undefined = 0 overhead). */
+  writeObserver?: ((
+    table: string,
+    verb: WriteOperation,
+    columnNames: readonly string[],
+    rows: readonly (readonly SqlStorageValue[])[],
+    rowsWritten: number,
+  ) => void) | undefined;
   private readonly savepoints: OpenSavepoint[] = [];
   private closed = false;
 
@@ -350,6 +359,7 @@ export class StorageSession {
     else if (result.rowsWritten > 0) {
       this.noteStatement(admitted.tokens);
       this.markReplaces(admitted.tokens);
+      if (this.writeObserver !== undefined) this.observeWrite(admitted.tokens, result);
     }
     if (recovers) this.aborted = undefined;
     const kinds = result.columnNames.map((name, index) => {
@@ -524,6 +534,7 @@ export class StorageSession {
     if (result.rowsWritten > 0) {
       this.noteStatement(tokens);
       this.markReplaces(tokens);
+      if (this.writeObserver !== undefined) this.observeWrite(tokens, result);
     }
     return { ...result, columnNames: result.columnNames.map((name) => restoreColumnName(name, writer.renames, sql)) };
   }
@@ -591,6 +602,17 @@ export class StorageSession {
   private markReplaces(tokens: readonly Token[]): void {
     const model = this.tenant.replaceModel((sql) => this.objects(this.execute(sql, [], this.stats.schema)));
     if (model.marks(tokens)) this.execute(REPLACED_MARKER_SQL, []);
+  }
+
+  private observeWrite(tokens: readonly Token[], result: RawResult): void {
+    const info = writtenTable(tokens);
+    if (!info) return;
+    const verb: WriteOperation = info.operations.has("insert")
+      ? "insert"
+      : info.operations.has("update")
+        ? "update"
+        : "delete";
+    this.writeObserver!(info.table, verb, result.columnNames, result.rows, result.rowsWritten);
   }
 
   /** Change capture (K03) or a writer reports the exact rows it wrote, for a row-level FK check. */

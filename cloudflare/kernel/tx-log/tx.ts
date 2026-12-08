@@ -24,6 +24,43 @@ const MAX_BINDS = 100;
 const BINDS_PER_CHANGE = 5;
 const CHANGES_PER_INSERT = Math.floor(MAX_BINDS / BINDS_PER_CHANGE); // 20
 
+/** Flushes one <=100-bind batch of compact change rows into `_gonvex_tx_changes`. */
+function flushChangeBatch(
+  storageSql: SqlStorage,
+  seq: number,
+  tbls: readonly number[],
+  rids: readonly number[],
+  ops: readonly TxOp[],
+  hints: readonly number[],
+  offset: number,
+  batchLen: number,
+  out: TxChange[],
+): number {
+  let placeholders = "";
+  const binds = new Array<SqlStorageValue>(batchLen * BINDS_PER_CHANGE);
+  for (let i = 0; i < batchLen; i++) {
+    if (i > 0) placeholders += ",";
+    placeholders += "(?,?,?,?,?)";
+    const idx = offset + i;
+    const tbl = tbls[idx]!;
+    const rid = rids[idx]!;
+    const op = ops[idx]!;
+    const scopeHint = hints[idx]!;
+    const b = i * BINDS_PER_CHANGE;
+    binds[b] = seq;
+    binds[b + 1] = tbl;
+    binds[b + 2] = rid;
+    binds[b + 3] = op;
+    binds[b + 4] = scopeHint;
+    out[idx] = { seq, tbl, rid, op, scopeHint };
+  }
+  const cur = storageSql.exec(
+    `INSERT OR REPLACE INTO _gonvex_tx_changes (seq, tbl, rid, op, scope_hint) VALUES ${placeholders}`,
+    ...binds,
+  );
+  return cur.rowsWritten;
+}
+
 /** Single-writer handle passed to transaction callbacks. */
 export class TxWriter {
   private readonly tbls: number[] = [];
@@ -90,29 +127,7 @@ export class TxWriter {
     let offset = 0;
     while (offset < n) {
       const batchLen = n - offset < CHANGES_PER_INSERT ? n - offset : CHANGES_PER_INSERT;
-      let placeholders = "";
-      const binds = new Array<SqlStorageValue>(batchLen * BINDS_PER_CHANGE);
-      for (let i = 0; i < batchLen; i++) {
-        if (i > 0) placeholders += ",";
-        placeholders += "(?,?,?,?,?)";
-        const idx = offset + i;
-        const tbl = this.tbls[idx]!;
-        const rid = this.rids[idx]!;
-        const op = this.ops[idx]!;
-        const scopeHint = this.hints[idx]!;
-        const b = i * BINDS_PER_CHANGE;
-        binds[b] = seq;
-        binds[b + 1] = tbl;
-        binds[b + 2] = rid;
-        binds[b + 3] = op;
-        binds[b + 4] = scopeHint;
-        out[idx] = { seq, tbl, rid, op, scopeHint };
-      }
-      const cur = this.sql.exec(
-        `INSERT OR REPLACE INTO _gonvex_tx_changes (seq, tbl, rid, op, scope_hint) VALUES ${placeholders}`,
-        ...binds,
-      );
-      this.written += cur.rowsWritten;
+      this.written += flushChangeBatch(this.sql, seq, this.tbls, this.rids, this.ops, this.hints, offset, batchLen, out);
       offset += batchLen;
     }
     return out;

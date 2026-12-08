@@ -109,6 +109,8 @@ export interface SessionRecord {
 /** Where frames go. The host maps it onto a hibernatable WebSocket. */
 export interface SocketSink {
   send(text: string): void;
+  /** Phase 2b: direct binary WLP1 WebSocket frame send (`ws.send(bytes)`), zero JSON decode/re-encode. */
+  sendBinary?(bytes: Uint8Array): void;
   close(frame: CloseFrame): void;
 }
 
@@ -1564,6 +1566,28 @@ export class Session {
       if (revision > this.record.sentRevision) this.record.sentRevision = revision;
       if (revision > (this.record.watermark ?? 0)) this.record.watermark = revision;
     }, "deliver");
+  }
+
+  /**
+   * Phase 2b: sends pre-encoded shared WLP1 binary frames (`F_PAGE` / `F_DELETE` / `F_COMMIT`)
+   * directly over the WebSocket (`ws.send(bytes)`) without JSON decode/re-encode.
+   * Returns `false` if this socket did not negotiate `replicaPackedPages: 1`, is closed, or has no binary sink.
+   */
+  deliverWlp1(bytes: Uint8Array, seq: number): boolean {
+    if (this.closed || this.record.negotiated.packedPages !== true || !this.sink.sendBinary) return false;
+    if (bytes.byteLength >= LIMITS.maxOutboundBytes) {
+      console.error(`session: refusing to send a ${bytes.byteLength}-byte binary frame over the platform's outbound limit`);
+      this.close({ code: 1011, reason: "frame exceeds the outbound limit" });
+      return false;
+    }
+    if (this.delivery?.batcher.hasOpen) this.delivery.batcher.flush();
+    this.lastOutboundAt = this.now();
+    this.sink.sendBinary(bytes);
+    this.sinkSequence++;
+    if (seq > this.record.sentRevision) this.record.sentRevision = seq;
+    if (seq > (this.record.watermark ?? 0)) this.record.watermark = seq;
+    this.record.livenessAt = this.lastOutboundAt;
+    return true;
   }
 
   /**

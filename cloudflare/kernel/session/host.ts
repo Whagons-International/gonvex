@@ -54,6 +54,8 @@ export interface HostOptions {
   telemetry?: TelemetryHostState;
   /** X01: aggregate actual outbound work at the common sink, including live-query/replica batches. */
   sent?(text: string): void;
+  /** Phase 2b: aggregate outbound binary WLP1 WebSocket frames at the common sink. */
+  sentBinary?(byteLength: number): void;
   /** Placement shares the host alarm; null when no reconnect work is due. */
   placementWake?(): number | null;
 }
@@ -277,6 +279,7 @@ export class SocketHost {
       telemetry: this.telemetry,
       sink: {
         send: (text: string) => { ws.send(text); this.options.sent?.(text); },
+        sendBinary: (bytes: Uint8Array) => { ws.send(bytes); this.options.sentBinary?.(bytes.byteLength); },
         close: (frame: { code: number; reason: string }) => {
           const session = this.sessions.get(ws);
           if (session) this.releaseSlots(ws, session, session.record.slots ?? []);

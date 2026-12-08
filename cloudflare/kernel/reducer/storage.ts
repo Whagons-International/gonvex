@@ -16,6 +16,12 @@ import { invokeCaptured, type CaptureContext } from "../capture/invoke.ts";
 import type { CommitNotice, FinalizeStats } from "../capture/finalize.ts";
 import type { Provenance } from "../capture/provenance.ts";
 import { TenantStorage, type InvocationKind, type InvocationResult, type StorageHandle, type StorageSession, type TenantStorageOptions } from "../storage/index";
+import {
+  TriggerlessCapture,
+  mirrorRevisionToTxLog,
+  type TxLogCommitSummary,
+  type TxLogMode,
+} from "../tx-log/index";
 
 /** What the Reducer path adds to one invocation's transaction. */
 export interface InvocationHooks {
@@ -36,6 +42,8 @@ export interface CommitReport {
   readonly notice: CommitNotice | undefined;
   readonly capture: FinalizeStats;
   readonly committed: boolean;
+  /** Present when TxLog dual or triggerless mode appended compact `_gonvex_tx_changes` entries. */
+  readonly txLog?: TxLogCommitSummary | undefined;
 }
 
 /** K04's invocation body result (`TenantModuleHost.run`): the engine's JSON text on success. */
@@ -50,6 +58,10 @@ function moduleValue(value: unknown): string | undefined {
 export class ReducerStorage extends TenantStorage {
   private armed: InvocationHooks | undefined;
   private report: CommitReport | undefined;
+  /** Optional per-tenant TxLog mode provider (unset = `"triggers"`, 100% backward compatible). */
+  txLogMode?: () => TxLogMode;
+  /** Optional table-name to dense table-id resolver for `_gonvex_tx_changes`. */
+  txLogTableId?: (tableName: string) => number;
 
   constructor(storage: StorageHandle, readonly capture: CaptureContext, options: TenantStorageOptions = {}) {
     super(storage, options);
@@ -78,14 +90,47 @@ export class ReducerStorage extends TenantStorage {
     this.armed = undefined;
     if (!hooks || kind !== "reducer") return super.invoke(kind, body);
     const invoker = { invoke: <U>(k: InvocationKind, b: (s: StorageSession) => Promise<U>) => super.invoke(k, b) };
+    const mode = this.txLogMode?.() ?? "triggers";
+    let txLog: TxLogCommitSummary | undefined;
+    const triggerless = mode === "triggerless"
+      ? new TriggerlessCapture(this.storage.sql, this.txLogTableId)
+      : undefined;
+    const captureContext: CaptureContext = mode === "triggers"
+      ? { ...this.capture, reportRows: this.writeTracking !== "statements" }
+      : {
+          ...this.capture,
+          reportRows: mode === "dual" && this.writeTracking !== "statements",
+          skipFinalize: mode === "triggerless",
+          afterFinalize: (_session, notice) => {
+            if (mode === "dual" && notice !== undefined) {
+              txLog = mirrorRevisionToTxLog(this.storage.sql, notice.revision, this.txLogTableId);
+            } else if (triggerless !== undefined) {
+              txLog = triggerless.flush();
+            }
+          },
+        };
     const result = await invokeCaptured(invoker, kind, hooks.provenance, async (session) => {
-      hooks.before?.(session);
-      const value = await body(session);
-      const text = moduleValue(value);
-      if (text !== undefined && session.aborted === undefined && !session.discarded) hooks.afterSuccess?.(session, text);
-      return value;
-    }, { ...this.capture, reportRows: this.writeTracking !== "statements" });
-    this.report = { notice: result.notice, capture: result.capture, committed: result.ok && result.committed };
+      if (triggerless !== undefined) {
+        session.writeObserver = (table, verb, columnNames, rows, rowsWritten) => {
+          triggerless.recordStatement(table, verb, columnNames, rows, rowsWritten);
+        };
+      }
+      try {
+        hooks.before?.(session);
+        const value = await body(session);
+        const text = moduleValue(value);
+        if (text !== undefined && session.aborted === undefined && !session.discarded) hooks.afterSuccess?.(session, text);
+        return value;
+      } finally {
+        if (triggerless !== undefined) session.writeObserver = undefined;
+      }
+    }, captureContext);
+    this.report = {
+      notice: result.notice,
+      capture: result.capture,
+      committed: result.ok && result.committed,
+      ...(txLog !== undefined && result.ok && result.committed ? { txLog } : {}),
+    };
     return result;
   }
 }

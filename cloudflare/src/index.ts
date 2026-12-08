@@ -12,6 +12,7 @@ import { handleIngressRequest } from "../router/ingress/routes";
 import { filesBucket, filesBucketByName, isMultiRegionEnv, resident, residentHandler, stackJurisdiction, tenantStub, type FilesBucketEnv, type TenantPlacement } from "../kernel/assembly/residency";
 import { handleBackupRequest, runBackup, type BackupEnv } from "../kernel/assembly/backups";
 import { handleCheckpointAdminRequest, handleCheckpointEdgeRequest, type CheckpointsEnv, type EdgeCheckpointEnv } from "../kernel/assembly/checkpoints";
+import { handleTxLogAdminRequest, type TxLogAdminEnv } from "../kernel/assembly/tx-log-admin";
 import { SessionControlObject as Control } from "../kernel/assembly/control";
 import { AssemblyGateway as Gateway } from "../kernel/assembly/gateway";
 import { GatewayControllerObject as GatewayController } from "../kernel/gateway/controller";
@@ -78,6 +79,8 @@ export default residentHandler({
     if (backups) return backups;
     const checkpointAdmin = await handleCheckpointAdminRequest(request, env as unknown as CheckpointsEnv);
     if (checkpointAdmin) return checkpointAdmin;
+    const txLogAdmin = await handleTxLogAdminRequest(request, env as unknown as TxLogAdminEnv);
+    if (txLogAdmin) return txLogAdmin;
     // Maintenance (e.g. while a stack's objects are copied elsewhere, or an app release migrates its tenants): client
     // traffic (sockets, ingress, /auth, storage) gets 503. Deploying the flag resets the gateways, so no client socket
     // stays open either. Operator routes still answer, each behind its own credential (admin key, project sync key,
