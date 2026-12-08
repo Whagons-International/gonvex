@@ -324,6 +324,8 @@ async fn identity_from_claims(
         sign_in_provider: firebase
             .and_then(|value| value.get("sign_in_provider"))
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .unwrap_or(&configuration.provider)
             .to_owned(),
         auth_time,
@@ -992,5 +994,39 @@ mod tests {
             decode_token_with_jwk(&wrong_aud, &es_token, Algorithm::ES256, es_jwk),
             Err(ExternalAuthError::WrongAudience)
         ));
+    }
+
+    #[tokio::test]
+    async fn firebase_sign_in_provider_is_trimmed_and_defaults_to_provider_when_blank() {
+        let config = emulator_configuration();
+        let now = chrono::Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": config.issuer,
+            "aud": config.audience,
+            "sub": "firebase-user",
+            "email": "user@example.test",
+            "email_verified": true,
+            "iat": now,
+            "auth_time": now,
+            "exp": now + 300,
+            "firebase": { "sign_in_provider": "  microsoft.com  " }
+        });
+        let identity = identity_from_claims(&config, claims).await.unwrap();
+        assert_eq!(identity.provider, "firebase");
+        assert_eq!(identity.sign_in_provider, "microsoft.com");
+
+        let blank_claims = serde_json::json!({
+            "iss": config.issuer,
+            "aud": config.audience,
+            "sub": "firebase-user",
+            "email": "user@example.test",
+            "email_verified": true,
+            "iat": now,
+            "auth_time": now,
+            "exp": now + 300,
+            "firebase": { "sign_in_provider": "   " }
+        });
+        let blank_identity = identity_from_claims(&config, blank_claims).await.unwrap();
+        assert_eq!(blank_identity.sign_in_provider, "firebase");
     }
 }
