@@ -17,9 +17,12 @@ import { ADMISSION_REASON_HEADER, DIRECT_REFUSAL_PREFIX, gatewayFor, type Gatewa
 import { clientAddress, FIXTURE_ADDRESS_HEADERS, UNKNOWN_ADDRESS } from "../public/address";
 import { admitUpgrade, type PublicGuardEnv, publicGuard } from "../public/guard";
 import { prewarmTenantForUpgrade, type PrewarmEnv } from "./prewarm";
+import { edgeAuthVerifyConfigured, edgeVerifierFor, serializeEdgeClaimsHeader, type EdgeAuthEnv } from "../assembly/edge-auth";
+import type { EdgeSessionClaims } from "../edge-auth/index";
 
-export interface WebSocketRouteEnv extends GatewayEnv, PublicGuardEnv, PrewarmEnv {
+export interface WebSocketRouteEnv extends GatewayEnv, PublicGuardEnv, PrewarmEnv, EdgeAuthEnv {
   GATEWAY: DurableObjectNamespace;
+  TENANT?: DurableObjectNamespace;
   /** Dev/test only: enables the fixture client-address override (public/address.ts). */
   GONVEX_ASSEMBLY_FIXTURE_KEY?: string;
 }
@@ -207,6 +210,27 @@ export async function handleWebSocketUpgrade(request: Request, env: WebSocketRou
   if (extensions !== null && !validExtensionsField(extensions)) return new Response(null, { status: 400 });
   const url = new URL(request.url);
   if (spanTimingFromEnv(env)) setSpanTiming(true);
+  // Phase 2c: Stateless Ed25519 verification at the Edge Worker (0 Control DO RPCs, 0 SQL rows).
+  // Reject invalid/expired/revoked `wlt1.` tokens immediately before touching any Durable Object.
+  let verifiedEdgeClaims: EdgeSessionClaims | null = null;
+  if (edgeAuthVerifyConfigured(env)) {
+    const verifier = await edgeVerifierFor(env);
+    if (verifier !== null) {
+      const edgeAuth = await verifier.verifyRequest(request);
+      if (edgeAuth.kind === "rejected") {
+        return new Response(edgeAuth.reason, {
+          status: 401,
+          headers: {
+            "WWW-Authenticate": 'Bearer realm="gonvex-ws"',
+            "cache-control": "no-store",
+          },
+        });
+      }
+      if (edgeAuth.kind === "edge") {
+        verifiedEdgeClaims = edgeAuth.claims;
+      }
+    }
+  }
   const placement = automaticPlacement(env);
   const publicTransport = url.searchParams.get("public") === "1";
   const address = clientAddress(request.headers, env.GONVEX_ASSEMBLY_FIXTURE_KEY);
@@ -216,10 +240,14 @@ export async function handleWebSocketUpgrade(request: Request, env: WebSocketRou
     headers.delete(DIRECT_HEADER);
     headers.delete(FIXTURE_ADDRESS_HEADERS.key);
     headers.delete(FIXTURE_ADDRESS_HEADERS.address);
+    headers.delete(UPGRADE_HEADERS.edgeClaims);
     headers.set(UPGRADE_HEADERS.connectionId, connectionId);
     headers.set(UPGRADE_HEADERS.publicTransport, publicTransport ? "1" : "0");
     headers.set(UPGRADE_HEADERS.address, address);
     headers.set(UPGRADE_HEADERS.slots, slots);
+    if (verifiedEdgeClaims !== null) {
+      headers.set(UPGRADE_HEADERS.edgeClaims, serializeEdgeClaimsHeader(verifiedEdgeClaims));
+    }
     return headers;
   };
   // X17g: connect in one hop. The isolate's last admitted holder takes the upgrade itself (one controller call and the
@@ -227,7 +255,19 @@ export async function handleWebSocketUpgrade(request: Request, env: WebSocketRou
   const waitUntil = ctx ? (work: Promise<unknown>) => ctx.waitUntil(work) : undefined;
   // The page's tenant, from its Origin: woken once the upgrade is admitted, so the sign-in's admission finds it warm
   // (./prewarm.ts). Never for a refused upgrade: those must not reach Control (#562 review).
-  const prewarm = () => { prewarmTenantForUpgrade(request, url, env, waitUntil); };
+  // When edge auth already verified `tenantId` statelessly, wake the Tenant DO directly with 0 Control DO RPCs.
+  const prewarm = () => {
+    if (verifiedEdgeClaims !== null) {
+      if (waitUntil && env.TENANT && verifiedEdgeClaims.tenantId) {
+        const tenantStub = env.TENANT.getByName(verifiedEdgeClaims.tenantId) as unknown as { ping?: () => Promise<number> };
+        if (typeof tenantStub.ping === "function") {
+          waitUntil(tenantStub.ping().catch(() => undefined));
+        }
+      }
+      return;
+    }
+    prewarmTenantForUpgrade(request, url, env, waitUntil);
+  };
   const id = sharedId(url, address);
   let shared: SharedRead | "refused" | undefined;
   let sharedMs: number | undefined;

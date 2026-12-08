@@ -86,6 +86,10 @@
   {
    "binding": "RELEASES",
    "bucket_name": "gonvex-cf-dev-k22-composition-releases"
+  },
+  {
+   "binding": "CHECKPOINTS",
+   "bucket_name": "gonvex-cf-dev-k22-composition-checkpoints"
   }
  ],
  "services": [

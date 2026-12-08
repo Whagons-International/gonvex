@@ -61,7 +61,7 @@ export const DEFAULT_BACKUP_CRON = '17 2 * * *';
  * - `builderResidency`: the builder image passes these settings on when it redeploys the runtime (built from source
  *   that has GONVEX_STACK_OPTIONS). A jurisdiction stack whose builder image lacks it refuses /dev/sync (builder.ts).
  */
-export function stackOptions({ jurisdiction = null, backups = null, observability, telemetry, builderResidency = false } = {}) {
+export function stackOptions({ jurisdiction = null, backups = null, checkpoints = null, observability, telemetry, builderResidency = false } = {}) {
   if (jurisdiction !== null && jurisdiction !== undefined && jurisdiction !== '' && !STACK_JURISDICTIONS.includes(jurisdiction)) {
     throw new Error(`jurisdiction must be one of ${STACK_JURISDICTIONS.join(', ')}`);
   }
@@ -76,7 +76,15 @@ export function stackOptions({ jurisdiction = null, backups = null, observabilit
     if (typeof cron !== 'string' || cron.trim().split(/\s+/).length !== 5) throw new Error('backup cron must have five fields');
     b = { bucket, jurisdiction: bj, cron, prefix };
   }
-  return { jurisdiction: j, backups: b, observability: observability ?? !j, telemetry: telemetry ?? !j, builderResidency: !!builderResidency };
+  let c = null;
+  if (checkpoints) {
+    const { bucket = null, jurisdiction: cj = j } = checkpoints === true ? {} : checkpoints;
+    if (cj !== null && !STACK_JURISDICTIONS.includes(cj)) throw new Error(`checkpoint jurisdiction must be one of ${STACK_JURISDICTIONS.join(', ')}`);
+    if (j && cj !== j) throw new Error(`a ${j} stack keeps its checkpoints in ${j}`);
+    if (bucket !== null && !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)) throw new Error('checkpoint bucket name is invalid');
+    c = { bucket, jurisdiction: cj };
+  }
+  return { jurisdiction: j, backups: b, ...(c ? { checkpoints: c } : {}), observability: observability ?? !j, telemetry: telemetry ?? !j, builderResidency: !!builderResidency };
 }
 
 /** GONVEX_STACK_OPTIONS (builder Container env) → the options its redeploys must keep. Absent: none. */
@@ -144,6 +152,12 @@ export function applyStack(kind, name, config, stack) {
       { binding: 'BACKUPS', bucket_name: bucket, ...(stack.backups.jurisdiction ? { jurisdiction: stack.backups.jurisdiction } : {}) }];
     config.vars.GONVEX_BACKUP_PREFIX = stack.backups.prefix;
     if (kind === 'kernel') config.triggers = { crons: [stack.backups.cron] };
+  }
+  if (stack.checkpoints && (kind === 'kernel' || kind === 'runtime')) {
+    const bucket = stack.checkpoints.bucket ?? `${name}-checkpoints`;
+    config.r2_buckets = [...(config.r2_buckets ?? []).filter((b) => b.binding !== 'CHECKPOINTS'),
+      { binding: 'CHECKPOINTS', bucket_name: bucket, ...(stack.checkpoints.jurisdiction ? { jurisdiction: stack.checkpoints.jurisdiction } : {}) }];
+    config.vars.GONVEX_CHECKPOINTS_ENABLED = '1';
   }
   if (kind === 'builder') {
     config.vars.GONVEX_STACK_OPTIONS = JSON.stringify(stack);
@@ -244,6 +258,11 @@ export async function deployAssembly({ name, directory, images, secrets = {}, pu
     const bucket = stack.backups.bucket ?? `${name}-backups`;
     await ensureBucket(api, bucket, stack.backups.jurisdiction);
     resources.push({ kind: 'r2', name: bucket, jurisdiction: stack.backups.jurisdiction });
+  }
+  if (stack.checkpoints) {
+    const bucket = stack.checkpoints.bucket ?? `${name}-checkpoints`;
+    await ensureBucket(api, bucket, stack.checkpoints.jurisdiction);
+    resources.push({ kind: 'r2', name: bucket, jurisdiction: stack.checkpoints.jurisdiction });
   }
   const queueName = `${name}-rollout`;
   const queues = await api(`/queues?name=${encodeURIComponent(queueName)}`);

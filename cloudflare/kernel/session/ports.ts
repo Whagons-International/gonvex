@@ -139,13 +139,22 @@ export interface SocketView {
 /** K17: a `gvx_svc_` credential's admission (`authenticate_service_principal`). */
 export type ServiceAuthOutcome = { ok: true; grant: ServiceGrant } | { ok: false; error: string };
 
+export type SessionAuthOutcome =
+  | { ok: true; value: TenantSession; expiresAt?: number; edgeToken?: string; edgeTokenExpiresAt?: number }
+  | Failure;
+
 export interface ControlPort {
   /** `ControlPlane::project`: Ok when the project exists and is active. */
   project(projectId: string): Promise<Outcome<null>>;
   /** `load_session_identity`: a `gvx_session_` token for a control-only socket. */
   loadSessionIdentity(token: string, projectId: string | undefined): Promise<Outcome<SessionIdentity>>;
   /** `authenticate_session`: identity, tenant (requested, else first admitted), admission. */
-  authenticateSession(token: string, projectId: string | undefined, tenant: string | undefined): Promise<Outcome<TenantSession>>;
+  authenticateSession(
+    token: string,
+    projectId: string | undefined,
+    tenant: string | undefined,
+    options?: { mintEdgeToken?: boolean },
+  ): Promise<SessionAuthOutcome>;
   /** `authenticate_impersonation`: `gvx_imp_` / `gvx_dev_` grants. */
   authenticateImpersonation(token: string, projectId: string | undefined, tenant: string | undefined, connectionId: string): Promise<Outcome<Impersonation>>;
   /** `resolve_public_tenant`. */

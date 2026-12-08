@@ -17,6 +17,7 @@ import { rememberBounded } from "../session/prewarm";
 import type { ServiceControlOutcome } from "../principals/frames";
 import type { ServiceGrant } from "../principals/grant";
 import { discardRestore, finishRestore, restoreStep, snapshotObject } from "./snapshot";
+import { edgeAuthSigningConfigured, mintEdgeTokenForSession, type EdgeAuthEnv, type MintedEdgeToken } from "./edge-auth";
 
 /** `prewarmTenant`: one wake per tenant per interval per Control instance, a bounded map. */
 export const PREWARM_TENANT_INTERVAL_MS = 10_000;
@@ -168,15 +169,167 @@ export class SessionControlObject extends OperatorControlObject {
     return typeof at === "number" && Number.isFinite(at) ? { expiresAt: at } : {};
   }
 
+  /** Opt-in Ed25519 edge session token minting for an already-admitted session (Phase 2c). */
+  async mintEdgeSessionToken(session: TenantSession, options?: { expiresAtMs?: number }): Promise<MintedEdgeToken | null> {
+    return mintEdgeTokenForSession(this.env as unknown as EdgeAuthEnv, session, options);
+  }
+
+  /**
+   * Extends `/auth/*` with opt-in `POST /auth/edge-token` (exchanges an active `gvx_session_`
+   * for a stateless Ed25519 `wlt1.` token) and augments `POST /auth/token` responses with
+   * `edgeToken` when signing keys are configured. Legacy stacks without signing keys see 0 change.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/auth/edge-token") {
+      return this.handleEdgeTokenExchange(request, url);
+    }
+    const response = await super.fetch(request);
+    if (
+      url.pathname === "/auth/token" &&
+      request.method === "POST" &&
+      response.status === 200 &&
+      edgeAuthSigningConfigured(this.env as unknown as EdgeAuthEnv)
+    ) {
+      return this.attachEdgeTokenToAuthResponse(response);
+    }
+    return response;
+  }
+
+  private async handleEdgeTokenExchange(request: Request, url: URL): Promise<Response> {
+    const edgeEnv = this.env as unknown as EdgeAuthEnv;
+    if (!edgeAuthSigningConfigured(edgeEnv)) {
+      return Response.json({ error: "edge session tokens are not enabled" }, { status: 404, headers: { "cache-control": "no-store" } });
+    }
+    if (request.method !== "POST") {
+      return new Response(null, { status: 405, headers: { allow: "POST", "cache-control": "no-store" } });
+    }
+    const authHeader = request.headers.get("authorization") ?? "";
+    const bearerToken = authHeader.slice(0, 7).toLowerCase() === "bearer " ? authHeader.slice(7).trim() : "";
+    if (!bearerToken) {
+      return Response.json({ error: "Bearer session token is required" }, { status: 401, headers: { "cache-control": "no-store" } });
+    }
+    const body: Record<string, unknown> = (await request.json<Record<string, unknown>>().catch(() => ({}))) ?? {};
+    const project = (typeof body.project === "string" ? body.project : url.searchParams.get("project") ?? "").trim() || undefined;
+    const tenant = (typeof body.tenant === "string" ? body.tenant : url.searchParams.get("tenant") ?? "").trim() || undefined;
+
+    const outcome = await this.sessionAuthenticate(bearerToken, project, tenant, { mintEdgeToken: true });
+    if (!outcome.ok) {
+      const status = outcome.kind === "MemberNotFound" || outcome.kind === "NoTenantMembership" ? 403 : 401;
+      return Response.json({ error: outcome.message }, { status, headers: { "cache-control": "no-store" } });
+    }
+    if (!outcome.edgeToken) {
+      return Response.json({ error: "session is not eligible for an edge token" }, { status: 403, headers: { "cache-control": "no-store" } });
+    }
+    const session = outcome.value;
+    const expiresAt = outcome.edgeTokenExpiresAt ?? Date.now();
+    const expiresIn = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
+    return Response.json(
+      {
+        edgeToken: outcome.edgeToken,
+        tokenType: "Bearer",
+        kid: edgeEnv.GONVEX_EDGE_AUTH_KID?.trim() ?? "",
+        expiresAt,
+        expiresIn,
+        projectId: session.identity.projectId,
+        tenantId: session.route.tenantId,
+        memberId: session.member.id,
+      },
+      { status: 200, headers: { "cache-control": "no-store" } },
+    );
+  }
+
+  private async attachEdgeTokenToAuthResponse(response: Response): Promise<Response> {
+    try {
+      const payload = (await response.clone().json()) as Record<string, unknown>;
+      const activeTenantId = typeof payload.activeTenantId === "string" ? payload.activeTenantId : "";
+      const account = payload.account as { id?: unknown } | undefined;
+      const tenants = Array.isArray(payload.tenants) ? (payload.tenants as Array<Record<string, unknown>>) : [];
+      if (!activeTenantId || typeof account?.id !== "string" || !account.id) return response;
+      let activeEntry: Record<string, unknown> | undefined;
+      for (let i = 0; i < tenants.length; i++) {
+        if (tenants[i]?.id === activeTenantId) {
+          activeEntry = tenants[i];
+          break;
+        }
+      }
+      if (!activeEntry || typeof activeEntry.memberId !== "string") return response;
+      const row = this.sql.get(
+        "SELECT project_id FROM gonvex_runtime_tenants WHERE tenant_id=$1 AND deleted_at IS NULL LIMIT 1",
+        activeTenantId,
+      );
+      const projectId = typeof row?.project_id === "string" ? row.project_id : "";
+      if (!projectId) return response;
+      const memberRev = this.sql.value<number>(
+        "SELECT tenant_membership_revision FROM account_tenant_index WHERE tenant_id=$1 AND account_id=$2 LIMIT 1",
+        activeTenantId,
+        account.id,
+      );
+      const synthetic: TenantSession = {
+        identity: {
+          projectId,
+          account: { id: account.id, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
+        },
+        route: { projectId, tenantId: activeTenantId, databaseUrl: "" },
+        member: {
+          id: activeEntry.memberId,
+          accountId: account.id,
+          status: "active",
+          displayName: "",
+          avatarUrl: "",
+          role: typeof activeEntry.role === "string" ? activeEntry.role : "",
+          permissions: (activeEntry.permissions ?? {}) as TenantSession["member"]["permissions"],
+          membershipRevision: typeof memberRev === "number" && Number.isFinite(memberRev) ? memberRev : 0,
+        },
+        admissionRevision: 0,
+        delegation: null,
+        developerSession: null,
+        anonymous: false,
+      };
+      const expiresAtMs = typeof payload.expiresAt === "number" ? payload.expiresAt : undefined;
+      const minted = await mintEdgeTokenForSession(
+        this.env as unknown as EdgeAuthEnv,
+        synthetic,
+        expiresAtMs !== undefined ? { expiresAtMs } : undefined,
+      );
+      if (!minted) return response;
+      const headers = new Headers(response.headers);
+      headers.set("cache-control", "no-store");
+      return Response.json(
+        { ...payload, edgeToken: minted.token, edgeTokenExpiresAt: minted.expiresAtMs },
+        { status: response.status, headers },
+      );
+    } catch {
+      return response;
+    }
+  }
+
   /** `options.liveOnly` (#540 x #539): admit the tenant live, not from a just-made sign-in admission. */
-  async sessionAuthenticate(token: string, projectId: string | undefined, tenant: string | undefined, options?: { liveOnly?: boolean }): Promise<Outcome<TenantSession>> {
+  async sessionAuthenticate(
+    token: string,
+    projectId: string | undefined,
+    tenant: string | undefined,
+    options?: { liveOnly?: boolean; mintEdgeToken?: boolean },
+  ): Promise<Outcome<TenantSession> & { expiresAt?: number; edgeToken?: string; edgeTokenExpiresAt?: number }> {
     // An empty tenant asks for the first admitted one (`first_admitted_tenant`), as in K06's own branch.
     const started = Date.now();
     const outcome = await this.auth({ token, ...(projectId !== undefined ? { project: projectId } : {}), ...(tenant !== undefined ? { tenant } : {}),
       ...(options?.liveOnly ? { liveOnly: true } : {}) });
     span("control.rpc", { method: "sessionAuthenticate", ms: Date.now() - started });
     if (outcome.message.type !== "auth.result" || !outcome.connection.tenant) return failed(outcome);
-    return { ok: true, value: sessionOf(outcome.connection.tenant), ...this.sessionExpiry(token) };
+    const session = sessionOf(outcome.connection.tenant);
+    const expiry = this.sessionExpiry(token);
+    if (options?.mintEdgeToken && edgeAuthSigningConfigured(this.env as unknown as EdgeAuthEnv)) {
+      const minted = await mintEdgeTokenForSession(
+        this.env as unknown as EdgeAuthEnv,
+        session,
+        expiry.expiresAt !== undefined ? { expiresAtMs: expiry.expiresAt } : undefined,
+      );
+      if (minted) {
+        return { ok: true, value: session, ...expiry, edgeToken: minted.token, edgeTokenExpiresAt: minted.expiresAtMs };
+      }
+    }
+    return { ok: true, value: session, ...expiry };
   }
 
   async sessionImpersonation(token: string, projectId: string | undefined, tenant: string | undefined, connectionId: string): Promise<Outcome<Impersonation>> {

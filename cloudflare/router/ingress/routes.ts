@@ -20,6 +20,7 @@
  * cache also draws from the project's lookup budget (directory.ts).
  */
 import { BodyTooLarge, exactUtf8, readRawBody } from "./body.ts";
+import { handleCheckpointEdgeRequest, type EdgeCheckpointEnv } from "../../kernel/assembly/checkpoints-edge.ts";
 import type { ServiceGrant } from "../../control/src/types.ts";
 import { ControlDirectory, IngressMisconfigured, LookupBudgetExceeded, type ControlAuthenticator, type IngressDirectory } from "./directory.ts";
 import { LOOKUP_RATE, Limiter, parseRate, SHARE_RATE, WEBHOOK_RATE } from "./limits.ts";
@@ -53,7 +54,7 @@ import {
 /** The control object's name (one per deployment; K19 `CONTROL_NAME`). */
 export const CONTROL_NAME = "control";
 
-export interface IngressEnv extends IngressObjectEnv {
+export interface IngressEnv extends IngressObjectEnv, EdgeCheckpointEnv {
   /** K06's control object; the ingress calls only `authenticate`. */
   CONTROL: DurableObjectNamespace;
   INGRESS: DurableObjectNamespace;
@@ -126,6 +127,8 @@ async function replayKey(provider: Provider, parts: string[], body: Uint8Array):
 
 /** Handles the ingress paths; `null` for any other path, so a router can try its other handlers. */
 export async function handleIngressRequest(request: Request, env: IngressEnv): Promise<Response | null> {
+  const checkpoint = await handleCheckpointEdgeRequest(request, env);
+  if (checkpoint) return checkpoint;
   const url = new URL(request.url);
   const provider = providerFor(url.pathname);
   if (provider) return webhook(provider, request, env, url);
