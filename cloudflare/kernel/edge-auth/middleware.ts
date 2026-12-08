@@ -4,6 +4,7 @@
 
 import {
   RevocationSet,
+  importPublicKeyBase64Url,
   importPublicKeyRaw,
   verifySessionToken,
   type EdgeSessionClaims,
@@ -52,6 +53,11 @@ export class EdgeAuthVerifier {
     this.keys.set(kid, imported);
   }
 
+  async addBase64UrlPublicKey(kid: string, encoded: string): Promise<void> {
+    const imported = await importPublicKeyBase64Url(kid, encoded);
+    this.keys.set(kid, imported);
+  }
+
   removeKey(kid: string): boolean {
     return this.keys.delete(kid);
   }
@@ -61,12 +67,11 @@ export class EdgeAuthVerifier {
   }
 
   /**
-   * Verifies a request at the edge:
+   * Verifies an already-extracted bearer/frame token directly without allocating a `Request`.
    * - If the token starts with `wlt1.`, verifies Ed25519 signature + expiry + revocations (0 DO hops).
    * - If absent or an opaque legacy token, returns `{ kind: "legacy" }` so callers fall back to Control DO.
    */
-  async verifyRequest(request: Request, nowSec?: number): Promise<EdgeRequestAuth> {
-    const token = extractRequestToken(request);
+  async verifyToken(token: string | null, nowSec?: number): Promise<EdgeRequestAuth> {
     if (token === null || !token.startsWith("wlt1.")) {
       return { kind: "legacy", token };
     }
@@ -78,5 +83,14 @@ export class EdgeAuthVerifier {
       return { kind: "rejected", status: 401, reason: result.reason };
     }
     return { kind: "edge", claims: result.claims };
+  }
+
+  /**
+   * Verifies a request at the edge:
+   * - If the token starts with `wlt1.`, verifies Ed25519 signature + expiry + revocations (0 DO hops).
+   * - If absent or an opaque legacy token, returns `{ kind: "legacy" }` so callers fall back to Control DO.
+   */
+  async verifyRequest(request: Request, nowSec?: number): Promise<EdgeRequestAuth> {
+    return this.verifyToken(extractRequestToken(request), nowSec);
   }
 }

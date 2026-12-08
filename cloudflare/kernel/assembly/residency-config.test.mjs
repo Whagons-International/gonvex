@@ -59,6 +59,27 @@ test('backups bind BACKUPS to the kernel and runtime only, in the jurisdiction, 
   assert.ok(out.kernel.config.r2_buckets.filter((b) => b.binding !== 'BACKUPS').every((b) => b.jurisdiction === undefined));
 });
 
+test('checkpoints bind CHECKPOINTS to kernel and runtime only, with jurisdiction and opt-in flag', async () => {
+  const plain = await configs({});
+  for (const kind of KINDS) {
+    assert.ok(!(plain[kind].config.r2_buckets ?? []).some((b) => b.binding === 'CHECKPOINTS'), kind);
+    assert.equal(plain[kind].config.vars.GONVEX_CHECKPOINTS_ENABLED, undefined, kind);
+  }
+  const c = await configs({ jurisdiction: 'eu', checkpoints: true });
+  for (const kind of ['kernel', 'runtime']) {
+    assert.deepEqual(
+      c[kind].config.r2_buckets.find((b) => b.binding === 'CHECKPOINTS'),
+      { binding: 'CHECKPOINTS', bucket_name: 'gonvex-cf-dev-residency-checkpoints', jurisdiction: 'eu' },
+    );
+    assert.equal(c[kind].config.vars.GONVEX_CHECKPOINTS_ENABLED, '1');
+  }
+  for (const kind of ['actions', 'sandbox', 'builder']) {
+    assert.ok(!(c[kind].config.r2_buckets ?? []).some((b) => b.binding === 'CHECKPOINTS'), kind);
+  }
+  assert.throws(() => stackOptions({ jurisdiction: 'eu', checkpoints: { jurisdiction: 'fedramp' } }), /checkpoints in eu/);
+  assert.throws(() => stackOptions({ checkpoints: { bucket: 'Bad_Bucket' } }), /checkpoint bucket name/);
+});
+
 test('stack options refuse what cannot be honoured', () => {
   assert.throws(() => stackOptions({ jurisdiction: 'us' }), /jurisdiction must be one of/);
   assert.throws(() => stackOptions({ jurisdiction: 'EU' }), /jurisdiction must be one of/);
