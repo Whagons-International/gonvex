@@ -11,6 +11,7 @@ import type { FilesTenantRpc } from "../kernel/files/rpc";
 import { handleIngressRequest } from "../router/ingress/routes";
 import { filesBucket, filesBucketByName, isMultiRegionEnv, resident, residentHandler, stackJurisdiction, tenantStub, type FilesBucketEnv, type TenantPlacement } from "../kernel/assembly/residency";
 import { handleBackupRequest, runBackup, type BackupEnv } from "../kernel/assembly/backups";
+import { handleCheckpointAdminRequest, handleCheckpointEdgeRequest, type CheckpointsEnv, type EdgeCheckpointEnv } from "../kernel/assembly/checkpoints";
 import { SessionControlObject as Control } from "../kernel/assembly/control";
 import { AssemblyGateway as Gateway } from "../kernel/assembly/gateway";
 import { GatewayControllerObject as GatewayController } from "../kernel/gateway/controller";
@@ -30,7 +31,12 @@ export type PublicLimiterObject = PublicLimiter;
 export const IngressObject = resident(Ingress);
 export type IngressObject = Ingress;
 
-interface ServingEnv extends Env, TransferEnv, Omit<FilesBucketEnv, "FILES"> { GONVEX_ASSEMBLY_FIXTURE_KEY?: string; GONVEX_STACK_NAME?: string; GONVEX_MAINTENANCE?: string }
+interface ServingEnv extends Env, TransferEnv, Omit<FilesBucketEnv, "FILES">, EdgeCheckpointEnv {
+  GONVEX_ASSEMBLY_FIXTURE_KEY?: string;
+  GONVEX_STACK_NAME?: string;
+  GONVEX_MAINTENANCE?: string;
+  GONVEX_ADMIN_KEY?: string;
+}
 
 /** Bounded in-isolate placement cache for multi-region `/storage/*` (region/hint are immutable after creation). */
 const STORAGE_PLACEMENT_CACHE_MAX = 4_096;
@@ -70,6 +76,8 @@ export default residentHandler({
     if (url.pathname === "/") return Response.json({ ok: true, service: "gonvex-cloudflare" });
     const backups = await handleBackupRequest(request, env as unknown as BackupEnv, env.GONVEX_STACK_NAME ?? null);
     if (backups) return backups;
+    const checkpointAdmin = await handleCheckpointAdminRequest(request, env as unknown as CheckpointsEnv);
+    if (checkpointAdmin) return checkpointAdmin;
     // Maintenance (e.g. while a stack's objects are copied elsewhere, or an app release migrates its tenants): client
     // traffic (sockets, ingress, /auth, storage) gets 503. Deploying the flag resets the gateways, so no client socket
     // stays open either. Operator routes still answer, each behind its own credential (admin key, project sync key,
@@ -82,6 +90,8 @@ export default residentHandler({
       return Response.json({ error: "maintenance", retryable: true }, { status: 503, headers: { "retry-after": "300", "cache-control": "no-store" } });
     }
     if (url.pathname === "/ws") return handleWebSocketUpgrade(request, env, ctx);
+    const checkpoint = await handleCheckpointEdgeRequest(request, env);
+    if (checkpoint) return checkpoint;
     const transfer = await handleTenantTransfer(request, env);
     if (transfer) return transfer;
     const fixture = await fixtureControl(request, env);

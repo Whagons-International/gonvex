@@ -59,6 +59,11 @@ export interface GatewayEnv extends PresenceEnv, TelemetryEnv, AutoscaleEnv {
   GONVEX_GATEWAY_SHARDS?: string;
   GONVEX_RUNTIME_VERSION?: string;
   GONVEX_PRESENCE?: string;
+  /** Serverless DOD Phase 2b/2c opt-in flags. */
+  GONVEX_PACKED_PAGES?: string;
+  GONVEX_EDGE_AUTH_PUBLIC_KEYS?: string;
+  GONVEX_EDGE_AUTH_PRIVATE_KEY?: string;
+  GONVEX_EDGE_AUTH_KID?: string;
 }
 
 /**
@@ -122,6 +127,8 @@ export const UPGRADE_HEADERS = {
   address: "x-gonvex-client-address",
   /** Slots the router reserved in the address limiter, comma-separated (`pending`, `public`). */
   slots: "x-gonvex-limiter-slots",
+  /** Stateless edge-auth claims verified by the Edge Router (stripped from client input). */
+  edgeClaims: "x-gonvex-edge-claims",
 } as const;
 
 /** Content-free, finite diagnostics. Never echo the assignment or its identifiers. */
@@ -189,6 +196,11 @@ export abstract class GatewayObjectBase<E extends GatewayEnv> extends DurableObj
     const presence = presenceConfig(env);
     const publicGuard = this.bindings().publicGuard?.(env);
     const gateway = this;
+    const packedPages = env.GONVEX_PACKED_PAGES === "1";
+    const edgeSessionToken = Boolean(
+      env.GONVEX_EDGE_AUTH_PUBLIC_KEYS?.trim() ||
+      (env.GONVEX_EDGE_AUTH_PRIVATE_KEY?.trim() && env.GONVEX_EDGE_AUTH_KID?.trim()),
+    );
     this.host = new SocketHost({
       ...(publicGuard ? { publicGuard } : {}),
       presence,
@@ -200,7 +212,12 @@ export abstract class GatewayObjectBase<E extends GatewayEnv> extends DurableObj
       // A fresh ID-only holder learns its name only after the controller claim,
       // before creating a Session. Restored sessions use the validated durable name.
       get name() { return gateway.gatewayName; },
-      ready: { runtimeVersion: env.GONVEX_RUNTIME_VERSION || "development", presence: presence.enabled },
+      ready: {
+        runtimeVersion: env.GONVEX_RUNTIME_VERSION || "development",
+        presence: presence.enabled,
+        ...(packedPages ? { packedPages: true } : {}),
+        ...(edgeSessionToken ? { edgeSessionToken: true } : {}),
+      },
       tenantChanged: (ws, previous, next) => this.tenantChanged(ws, previous, next),
       projectAuthenticated: (project) => this.bindings().projectAuthenticated?.(env, project, ctx.id.toString()) ?? Promise.resolve(),
       ...(this.bindings().projectAuthenticatedModule

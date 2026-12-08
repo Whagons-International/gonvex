@@ -42,9 +42,12 @@ export interface EdgeSessionClaims {
   readonly expSec: number;
 }
 
-export interface EdgeSigningKey {
+export interface EdgeMintKey {
   readonly kid: string;
   readonly privateKey: CryptoKey;
+}
+
+export interface EdgeSigningKey extends EdgeMintKey {
   readonly publicKey: CryptoKey;
 }
 
@@ -99,15 +102,106 @@ export async function generateEdgeSigningKey(kid: string): Promise<EdgeSigningKe
   return { kid, privateKey: pair.privateKey, publicKey: pair.publicKey };
 }
 
+/** RFC 8410 16-byte PKCS#8 header preceding a raw 32-byte Ed25519 private seed. */
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+
 /** Exports a public key as raw 32-byte Ed25519 bytes (for distributing to edge Workers / KV / env). */
 export async function exportPublicKeyRaw(publicKey: CryptoKey): Promise<Uint8Array> {
   return new Uint8Array((await crypto.subtle.exportKey("raw", publicKey)) as ArrayBuffer);
+}
+
+/** Exports a raw 32-byte Ed25519 public key encoded as unpadded base64url (for env vars). */
+export async function exportPublicKeyBase64Url(publicKey: CryptoKey): Promise<string> {
+  return toBase64Url(await exportPublicKeyRaw(publicKey));
+}
+
+/** Exports a private signing key as unpadded base64url PKCS#8 DER bytes (for secret env vars). */
+export async function exportPrivateKeyBase64Url(privateKey: CryptoKey): Promise<string> {
+  const der = new Uint8Array((await crypto.subtle.exportKey("pkcs8", privateKey)) as ArrayBuffer);
+  return toBase64Url(der);
 }
 
 /** Imports a raw 32-byte Ed25519 public key for stateless edge verification. */
 export async function importPublicKeyRaw(kid: string, raw: Uint8Array): Promise<EdgeVerifyKey> {
   const publicKey = await crypto.subtle.importKey("raw", raw, { name: "Ed25519" }, false, ["verify"]);
   return { kid, publicKey };
+}
+
+/** Imports an unpadded/padded base64url (or standard base64) 32-byte Ed25519 public key. */
+export async function importPublicKeyBase64Url(kid: string, encoded: string): Promise<EdgeVerifyKey> {
+  const raw = fromBase64Url(encoded.trim());
+  if (raw === null || raw.length !== 32) {
+    throw new RangeError("Ed25519 public key must decode to 32 bytes");
+  }
+  return importPublicKeyRaw(kid, raw);
+}
+
+/**
+ * Imports a base64url (or standard base64) Ed25519 private signing key.
+ * Accepts either 48-byte PKCS#8 DER or a raw 32-byte Ed25519 seed.
+ */
+export async function importPrivateKeyBase64Url(kid: string, encoded: string): Promise<EdgeMintKey> {
+  const raw = fromBase64Url(encoded.trim());
+  if (raw === null) {
+    throw new RangeError("invalid base64url Ed25519 private key");
+  }
+  let pkcs8: Uint8Array;
+  if (raw.length === 32) {
+    pkcs8 = new Uint8Array(ED25519_PKCS8_PREFIX.length + 32);
+    pkcs8.set(ED25519_PKCS8_PREFIX, 0);
+    pkcs8.set(raw, ED25519_PKCS8_PREFIX.length);
+  } else if (raw.length >= 48) {
+    pkcs8 = raw;
+  } else {
+    throw new RangeError("Ed25519 private key must be a 32-byte seed or PKCS#8 DER");
+  }
+  const privateKey = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
+  return { kid, privateKey };
+}
+
+export interface ParsedPublicKeyEntry {
+  readonly kid: string;
+  readonly encoded: string;
+}
+
+/**
+ * Parses comma/whitespace-separated `kid:base64url` public-key entries with zero JSON parsing.
+ */
+export function parsePublicKeyEntries(raw: string): ParsedPublicKeyEntry[] {
+  const out: ParsedPublicKeyEntry[] = [];
+  const len = raw.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len) {
+      const c = raw.charCodeAt(i);
+      if (c === 44 || c === 32 || c === 9 || c === 10 || c === 13) i++;
+      else break;
+    }
+    if (i >= len) break;
+    let end = i;
+    while (end < len) {
+      const c = raw.charCodeAt(end);
+      if (c === 44 || c === 10 || c === 13) break;
+      end++;
+    }
+    const seg = raw.slice(i, end).trim();
+    i = end + 1;
+    if (seg.length === 0) continue;
+    const colon = seg.indexOf(":");
+    if (colon <= 0 || colon === seg.length - 1) {
+      throw new RangeError("invalid edge-auth public key entry; expected kid:base64url");
+    }
+    const kid = seg.slice(0, colon).trim();
+    const encoded = seg.slice(colon + 1).trim();
+    if (kid.length === 0 || encoded.length === 0) {
+      throw new RangeError("invalid edge-auth public key entry; expected kid:base64url");
+    }
+    out.push({ kid, encoded });
+  }
+  return out;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -118,8 +212,13 @@ function toBase64Url(bytes: Uint8Array): string {
 
 function fromBase64Url(str: string): Uint8Array | null {
   if (str.length === 0) return null;
-  const padLen = (4 - (str.length & 3)) & 3;
-  const padded = str.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat(padLen);
+  let unpadded = str;
+  while (unpadded.length > 0 && unpadded.charCodeAt(unpadded.length - 1) === 61) {
+    unpadded = unpadded.slice(0, -1);
+  }
+  if (unpadded.length === 0) return null;
+  const padLen = (4 - (unpadded.length & 3)) & 3;
+  const padded = unpadded.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat(padLen);
   try {
     const bin = atob(padded);
     const out = new Uint8Array(bin.length);
@@ -132,7 +231,7 @@ function fromBase64Url(str: string): Uint8Array | null {
 
 /** Signs `claims` with `key` into a compact `wlt1.<base64url>` binary token. */
 export async function mintSessionToken(
-  key: EdgeSigningKey,
+  key: EdgeMintKey,
   claims: Omit<EdgeSessionClaims, "kid">,
 ): Promise<string> {
   const kidBytes = te.encode(key.kid);

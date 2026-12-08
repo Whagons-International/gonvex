@@ -60,6 +60,18 @@ import { IMPORT_KEY, transferAllowed, transferIntoTenant, type TransferEnv } fro
 import { discardRestore, finishRestore, restoreStep, snapshotObject } from "./snapshot";
 import { fixtureSpans, setSpanTiming, span, spanTimingFromEnv, spanTimingOn } from "../delivery/spans";
 import { filesBucket, filesBucketByName, idJurisdiction, isMultiRegionEnv, objectNamespace, stackJurisdiction, type FilesBucketEnv, type StackJurisdiction } from "./residency";
+import { CheckpointCompactor, type CheckpointTableSpec } from "../checkpoint/index";
+import { ensureTxLogSchema, readTxSeq } from "../tx-log/index";
+import {
+  CHECKPOINT_ALARM_KEY,
+  checkpointIntervalMs,
+  checkpointMinSeqDelta,
+  discoverCheckpointTables,
+  type CheckpointsEnv,
+  type TenantCheckpointStatus,
+  type TenantCompactOptions,
+  type TenantCompactReport,
+} from "./checkpoints";
 
 // Match projectModuleFromManifest: an omitted/null artifact format becomes 0.
 const artifactFormat = (generation: unknown): number => typeof generation === "number" ? generation : 0;
@@ -82,6 +94,12 @@ const bakedPlanId = (release: BakedRelease): string | undefined =>
 export interface AssemblyTenantEnv extends AssemblyGatewayEnv, TransferEnv, FilesBucketEnv {
   RELEASES: R2Bucket;
   FILES: R2Bucket;
+  /** Optional R2 bucket for Phase 3 immutable WLP1 base checkpoints. */
+  CHECKPOINTS?: R2Bucket;
+  /** Opt-in flag ("1") enabling periodic R2 checkpoint compaction alarms. */
+  GONVEX_CHECKPOINTS_ENABLED?: string;
+  GONVEX_CHECKPOINTS_INTERVAL_MS?: string;
+  GONVEX_CHECKPOINTS_MIN_SEQ_DELTA?: string;
   ACTIONS: { call(input: DirectCall): Promise<ActionReport | { pending: true; id: string }> };
   ACTION_WORKFLOW: Workflow<CallJob | HandoffJob>;
   /** X13g (0094 B): the per-tenant ActionHost in the Actions Worker script; absent on an older topology. */
@@ -118,6 +136,8 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   private membershipRetry: number | null = null;
   private receiptRetry: number | null = null;
   private logRetry: number | null = null;
+  private checkpointCompactor: CheckpointCompactor | undefined;
+  private checkpointNextRunAt: number | null = null;
   private queryModule: { hash: string; module: QueryModule } | undefined;
   private fixtureRecoveryFailure=false;
 
@@ -350,6 +370,14 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     if (due !== null && due <= Date.now()) await this.presenceAlarm();
     const next = this.presenceDue();
     if (next !== null) await this.armEarlier(next);
+    if (this.checkpointsAlarmEnabled()) {
+      const intervalMs = checkpointIntervalMs(this.env as CheckpointsEnv);
+      const cpDue = this.checkpointDue(intervalMs);
+      if (cpDue <= Date.now()) {
+        await this.runCheckpointAlarm(Date.now(), intervalMs, checkpointMinSeqDelta(this.env as CheckpointsEnv));
+      }
+      await this.armEarlier(this.checkpointDue(intervalMs));
+    }
   }
   /**
    * When presence needs the alarm: the hub's earliest pending grace end, or after a memory loss the one
@@ -457,6 +485,18 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     this.alarms.register({ name: "presence", nextAt: () => this.presenceDue(), run: async () => { await this.presenceAlarm(); return 1; } });
     this.alarms.register({ name: "memberships", nextAt: (now) => this.membershipRetry ?? (this.hasMemberships() ? now : null),
       run: async (now) => { const n = await this.projectMemberships(); this.membershipRetry = this.hasMemberships() ? now + 1000 : null; return n; } });
+    if (this.checkpointsAlarmEnabled()) {
+      const intervalMs = checkpointIntervalMs(this.env as CheckpointsEnv);
+      const minSeqDelta = checkpointMinSeqDelta(this.env as CheckpointsEnv);
+      this.alarms.register({
+        name: "checkpoints",
+        nextAt: () => this.checkpointDue(intervalMs),
+        run: async (now) => {
+          const report = await this.runCheckpointAlarm(now, intervalMs, minSeqDelta);
+          return report.skipped ? 0 : report.pagesUploaded;
+        },
+      });
+    }
 
     await this.scheduler.notify();
   }
@@ -688,6 +728,89 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     const bucket = (this.env as { BACKUPS?: R2Bucket }).BACKUPS;
     if (!bucket) throw new Error("no BACKUPS bucket is bound to the runtime");
     return bucket;
+  }
+  private checkpointsAlarmEnabled(): boolean {
+    return this.env.GONVEX_CHECKPOINTS_ENABLED === "1" && Boolean(this.env.CHECKPOINTS);
+  }
+  private checkpointDue(intervalMs: number): number {
+    if (this.checkpointNextRunAt !== null) return this.checkpointNextRunAt;
+    const stored = this.ctx.storage.kv.get<number>(CHECKPOINT_ALARM_KEY);
+    return stored ?? (this.openedAt + intervalMs);
+  }
+  private compactor(): CheckpointCompactor {
+    return (this.checkpointCompactor ??= new CheckpointCompactor(this.ctx.storage));
+  }
+  private syncCheckpointSeq(): { rowsRead: number; rowsWritten: number } {
+    const sql = this.ctx.storage.sql;
+    ensureTxLogSchema(sql);
+    let rowsRead = 0;
+    let rowsWritten = 0;
+    const currentSeq = readTxSeq(sql);
+    rowsRead += 1;
+    // Bridge legacy trigger-based `_gonvex_sync_clock` revisions into `_gonvex_tx_seq` when higher.
+    const hasClock = sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_gonvex_sync_clock'");
+    rowsRead += hasClock.rowsRead;
+    if (hasClock.toArray().length > 0) {
+      const clockCur = sql.exec("SELECT revision FROM _gonvex_sync_clock WHERE singleton=1");
+      rowsRead += clockCur.rowsRead;
+      const clockRow = clockCur.toArray()[0] as { revision?: number } | undefined;
+      const clockRev = typeof clockRow?.revision === "number" ? clockRow.revision : 0;
+      if (clockRev > currentSeq) {
+        const upd = sql.exec("UPDATE _gonvex_tx_seq SET seq=? WHERE singleton=1", clockRev);
+        rowsWritten += upd.rowsWritten;
+      }
+    }
+    return { rowsRead, rowsWritten };
+  }
+  private async runCheckpointAlarm(now: number, intervalMs: number, minSeqDelta: number): Promise<TenantCompactReport> {
+    const nextAt = now + intervalMs;
+    this.checkpointNextRunAt = nextAt;
+    this.ctx.storage.kv.put(CHECKPOINT_ALARM_KEY, nextAt);
+    return this.operatorCompactCheckpoints({ minSeqDelta, nowMs: now });
+  }
+  /**
+   * Phase 3: Compacts replicated tables via `SqlStorageCursor.raw()` directly into immutable R2
+   * `WLP1` pages + manifest (`latest.json` swapped last). Does not hold the reducer serial queue
+   * across R2 network I/O, so writers are never blocked across page uploads.
+   */
+  async operatorCompactCheckpoints(options?: TenantCompactOptions): Promise<TenantCompactReport> {
+    const bucket = this.env.CHECKPOINTS;
+    if (!bucket) throw new Error("no CHECKPOINTS bucket is bound to the runtime");
+    const syncStats = this.syncCheckpointSeq();
+    let tables: readonly CheckpointTableSpec[];
+    let discoverRowsRead = 0;
+    if (options?.tables && options.tables.length > 0) {
+      tables = options.tables;
+    } else {
+      const stored = this.ctx.storage.kv.get<StoredModule>(MODULE_KEY);
+      const discovered = discoverCheckpointTables(this.ctx.storage.sql, stored?.manifest ?? null);
+      tables = discovered.tables;
+      discoverRowsRead = discovered.rowsRead;
+    }
+    const tenantId = this.ctx.id.name ?? "";
+    const result = await this.compactor().compact({
+      tenantId,
+      bucket,
+      tables,
+      ...(options?.pageRows !== undefined ? { pageRows: options.pageRows } : {}),
+      ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+      ...(options?.minSeqDelta !== undefined ? { minSeqDelta: options.minSeqDelta } : {}),
+      ...(options?.force !== undefined ? { force: options.force } : {}),
+      ...(options?.retainCheckpoints !== undefined ? { retainCheckpoints: options.retainCheckpoints } : {}),
+    });
+    return {
+      ...result,
+      rowsRead: syncStats.rowsRead + discoverRowsRead + result.rowsRead,
+      rowsWritten: syncStats.rowsWritten,
+      tablesCompacted: tables.length,
+    };
+  }
+  async operatorCheckpointStatus(): Promise<TenantCheckpointStatus> {
+    return {
+      enabled: this.checkpointsAlarmEnabled(),
+      bucketBound: Boolean(this.env.CHECKPOINTS),
+      state: await this.compactor().loadState(),
+    };
   }
   async operatorDeleteAll() {
     await this.ctx.storage.deleteAlarm();

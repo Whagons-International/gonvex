@@ -1338,7 +1338,12 @@ export class Session {
       return { response: { ok: true, id, result }, connection: { projectId, identity: identity.value, tenant: null, impersonationId: "", authToken: token } };
     }
     const sessionStarted = this.now();
-    const authenticated = await control.authenticateSession(token, project, tenant);
+    const wantEdgeToken = this.ready.edgeSessionToken === true
+      && frame.capabilities?.edgeSessionToken === 1
+      && !token.startsWith("wlt1.");
+    const authenticated = wantEdgeToken
+      ? await control.authenticateSession(token, project, tenant, { mintEdgeToken: true })
+      : await control.authenticateSession(token, project, tenant);
     this.authTimes.sessionMs = this.now() - sessionStarted;
     if (!authenticated.ok) return failed(authenticated);
     const session = authenticated.value;
@@ -1351,6 +1356,8 @@ export class Session {
       artifactHash: await artifactHash(session.identity.projectId),
       replica: controlOnly ? null : await this.directive(session),
       localIdentity: localIdentity(session, false),
+      ...(authenticated.edgeToken ? { edgeToken: authenticated.edgeToken } : {}),
+      ...(authenticated.edgeTokenExpiresAt !== undefined ? { edgeTokenExpiresAt: authenticated.edgeTokenExpiresAt } : {}),
     };
     return {
       response: { ok: true, id, result },

@@ -2,9 +2,13 @@
 import { describe, expect, it } from "vitest";
 import {
   EdgeAuthVerifier,
+  exportPrivateKeyBase64Url,
+  exportPublicKeyBase64Url,
   exportPublicKeyRaw,
   generateEdgeSigningKey,
+  importPrivateKeyBase64Url,
   mintSessionToken,
+  parsePublicKeyEntries,
 } from "../index";
 
 describe("EdgeAuthVerifier request middleware", () => {
@@ -74,5 +78,47 @@ describe("EdgeAuthVerifier request middleware", () => {
       nowSec + 5,
     );
     expect(rotatedRes).toEqual({ kind: "rejected", status: 401, reason: "unknown_kid" });
+  });
+
+  it("round-trips Ed25519 signing & verification keys via base64url env encoding and verifyToken()", async () => {
+    const generated = await generateEdgeSigningKey("k-env-1");
+    const privB64 = await exportPrivateKeyBase64Url(generated.privateKey);
+    const pubB64 = await exportPublicKeyBase64Url(generated.publicKey);
+
+    const parsedEntries = parsePublicKeyEntries(`k-env-1:${pubB64}`);
+    expect(parsedEntries).toEqual([{ kid: "k-env-1", encoded: pubB64 }]);
+
+    const importedSigner = await importPrivateKeyBase64Url("k-env-1", privB64);
+    const nowSec = 1_795_200_000;
+    const token = await mintSessionToken(importedSigner, {
+      jti: "jti-env-1",
+      projectId: "proj-env",
+      tenantId: "tenant-env",
+      accountId: "acc-env",
+      memberId: "mem-env",
+      role: "member",
+      membershipRev: 2,
+      permsLo: 11,
+      permsHi: 22,
+      anonymous: false,
+      iatSec: nowSec,
+      expSec: nowSec + 600,
+    });
+
+    const verifier = new EdgeAuthVerifier();
+    await verifier.addBase64UrlPublicKey(parsedEntries[0]!.kid, parsedEntries[0]!.encoded);
+
+    const ok = await verifier.verifyToken(token, nowSec + 10);
+    expect(ok.kind).toBe("edge");
+    if (ok.kind === "edge") {
+      expect(ok.claims.kid).toBe("k-env-1");
+      expect(ok.claims.tenantId).toBe("tenant-env");
+      expect(ok.claims.memberId).toBe("mem-env");
+      expect(ok.claims.permsLo).toBe(11);
+      expect(ok.claims.permsHi).toBe(22);
+    }
+
+    const legacy = await verifier.verifyToken("gvx_session_opaque", nowSec + 10);
+    expect(legacy).toEqual({ kind: "legacy", token: "gvx_session_opaque" });
   });
 });

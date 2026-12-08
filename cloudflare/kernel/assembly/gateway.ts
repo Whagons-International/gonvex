@@ -1,6 +1,6 @@
 // Production session ports. No fixture handlers or K05 stand-ins enter this graph.
 import { tenantDispatchWithDeadline } from "./deadline";
-import { tenantStub, type ResidencyEnv } from "./residency";
+import { isMultiRegionEnv, tenantStub, type ResidencyEnv, type TenantPlacement } from "./residency";
 import { GatewayObjectBase, type GatewayBindings, type GatewayEnv } from "../session/placement/gateway";
 import type { Ports, TenantRoute } from "../session/ports";
 import { rpc, type TenantRpc } from "../session/rpc";
@@ -12,13 +12,15 @@ import { telemetrySubject } from "../telemetry/limiter";
 import { fixtureSpans } from "../delivery/spans";
 import { admittedMember, leasesFor } from "../session/identity-lease";
 import { controlReadKey, controlReadsFor, controlWrite } from "../session/control-read-cache";
+import { edgeVerifierFor, type EdgeAuthEnv } from "./edge-auth";
 
 type Control = Pick<SessionControlObject,
   "sessionProject" | "sessionIdentity" | "sessionAuthenticate" | "sessionImpersonation" |
   "sessionPublicTenant" | "sessionRevalidate" | "sessionDispatch" | "serviceAuthenticate" |
-  "serviceControl" | "moduleInfo" | "moduleEpoch" | "connectionState" | "watch" | "watchModule" | "runtimeInstance"> & TelemetryControlRpc;
+  "serviceControl" | "moduleInfo" | "moduleEpoch" | "connectionState" | "watch" | "watchModule" |
+  "runtimeInstance" | "mintEdgeSessionToken" | "tenantPlacement"> & TelemetryControlRpc;
 
-export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv, ResidencyEnv {
+export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv, ResidencyEnv, EdgeAuthEnv {
   GATEWAY: DurableObjectNamespace<any>;
   CONTROL: DurableObjectNamespace<any>;
   TENANT: DurableObjectNamespace<any>;
@@ -29,38 +31,169 @@ export interface AssemblyGatewayEnv extends GatewayEnv, PublicGuardEnv, Residenc
 export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
   const control = () => rpc<Control>(env.CONTROL, "control");
   const tenant = (route: TenantRoute) => tenantStub<Required<TenantRpc>>(env, route.tenantId, route);
+  const edgePlacements = new Map<string, TenantPlacement>();
+  const resolveEdgeRoute = async (projectId: string, tenantId: string): Promise<TenantRoute | null> => {
+    if (!isMultiRegionEnv(env)) {
+      return { projectId, tenantId, databaseUrl: `do://tenant/${tenantId}` };
+    }
+    const key = `${projectId}\u0000${tenantId}`;
+    let placement = edgePlacements.get(key);
+    if (!placement) {
+      const found = await control().tenantPlacement(projectId, tenantId);
+      if (!found) return null;
+      placement = found;
+      if (edgePlacements.size >= 4_096) {
+        const oldest = edgePlacements.keys().next().value;
+        if (oldest !== undefined) edgePlacements.delete(oldest);
+      }
+      edgePlacements.set(key, placement);
+    }
+    return {
+      projectId,
+      tenantId,
+      databaseUrl: `do://tenant/${tenantId}`,
+      ...(placement.region !== null && placement.region !== undefined ? { region: placement.region } : {}),
+      ...(placement.locationHint !== null && placement.locationHint !== undefined ? { locationHint: placement.locationHint } : {}),
+    };
+  };
   const leases = leasesFor(env);
   const controlReads = controlReadsFor(env);
   return {
     control: {
       project: (id) => control().sessionProject(id),
       // X17j: identity leases (kernel/session/identity-lease.ts), one store per gateway object.
+      // Phase 2c: stateless `wlt1.` Ed25519 verification skips Control DO completely (0 Control RPCs).
       loadSessionIdentity: async (token, project) => {
+        const trimmed = token.trim();
+        if (trimmed.startsWith("wlt1.")) {
+          const verifier = await edgeVerifierFor(env);
+          if (verifier === null) return { ok: false, kind: "InvalidSession", message: "edge session authentication is not enabled" };
+          const verified = await verifier.verifyToken(trimmed);
+          if (verified.kind !== "edge") return { ok: false, kind: "InvalidSession", message: verified.kind === "rejected" ? verified.reason : "invalid edge session token" };
+          if (project && verified.claims.projectId !== project) return { ok: false, kind: "SessionProjectMismatch", message: "session does not belong to this project" };
+          return {
+            ok: true,
+            value: {
+              projectId: verified.claims.projectId,
+              account: { id: verified.claims.accountId, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
+            },
+          };
+        }
         const leased = leases.identity(token, project);
         if (leased) return { ok: true, value: leased };
         const outcome = await control().sessionIdentity(token, project);
         if (outcome.ok) leases.putIdentity(token, project, outcome.value, (outcome as { expiresAt?: number }).expiresAt);
         return outcome;
       },
-      authenticateSession: async (token, project, id) => {
+      authenticateSession: async (token, project, id, options) => {
+        const trimmed = token.trim();
+        if (trimmed.startsWith("wlt1.")) {
+          const verifier = await edgeVerifierFor(env);
+          if (verifier === null) return { ok: false, kind: "InvalidSession", message: "edge session authentication is not enabled" };
+          const verified = await verifier.verifyToken(trimmed);
+          if (verified.kind !== "edge") return { ok: false, kind: "InvalidSession", message: verified.kind === "rejected" ? verified.reason : "invalid edge session token" };
+          const claims = verified.claims;
+          if (project && claims.projectId !== project) return { ok: false, kind: "SessionProjectMismatch", message: "session does not belong to this project" };
+          if (id && id !== claims.tenantId) return { ok: false, kind: "NoTenantMembership", message: "edge session token is scoped to a different tenant" };
+          const route = await resolveEdgeRoute(claims.projectId, claims.tenantId);
+          if (!route) return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
+          const admitted = admittedMember(await tenant(route).admit(claims.accountId, { prewarm: true }));
+          if (!admitted || admitted.member.id !== claims.memberId) {
+            return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
+          }
+          if (admitted.member.membershipRevision > claims.membershipRev) {
+            verifier.revocations.fenceMember(claims.memberId, admitted.member.membershipRevision);
+            return { ok: false, kind: "InvalidSession", message: "edge session token superseded by membership revision" };
+          }
+          return {
+            ok: true,
+            value: {
+              identity: {
+                projectId: claims.projectId,
+                account: { id: claims.accountId, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
+              },
+              route,
+              member: admitted.member,
+              admissionRevision: admitted.admissionRevision,
+              delegation: null,
+              developerSession: null,
+              anonymous: claims.anonymous,
+            },
+          };
+        }
         const leased = id ? leases.session(token, project, id) : undefined;
         if (leased) {
           try {
             const admitted = admittedMember(await tenant(leased.route).admit(leased.identity.account.id, { prewarm: true }));
-            if (admitted) return { ok: true, value: { ...leased, member: admitted.member, admissionRevision: admitted.admissionRevision } };
+            if (admitted) {
+              const session = { ...leased, member: admitted.member, admissionRevision: admitted.admissionRevision };
+              if (options?.mintEdgeToken) {
+                const minted = await control().mintEdgeSessionToken(session).catch(() => null);
+                if (minted) return { ok: true, value: session, edgeToken: minted.token, edgeTokenExpiresAt: minted.expiresAtMs };
+              }
+              return { ok: true, value: session };
+            }
           } catch { /* Control answers below */ }
           leases.drop(token, project, id!);
         }
         // #540 review: after the tenant refused a leased member, Control must admit live too (never a recent admission).
-        const outcome = leased
-          ? await (control() as unknown as { sessionAuthenticate(t: string, p: string | undefined, i: string | undefined, o: { liveOnly: true }): ReturnType<Control["sessionAuthenticate"]> }).sessionAuthenticate(token, project, id, { liveOnly: true })
+        const authOpts: { liveOnly?: boolean; mintEdgeToken?: boolean } = {};
+        if (leased) authOpts.liveOnly = true;
+        if (options?.mintEdgeToken) authOpts.mintEdgeToken = true;
+        const outcome = (authOpts.liveOnly || authOpts.mintEdgeToken)
+          ? await control().sessionAuthenticate(token, project, id, authOpts)
           : await control().sessionAuthenticate(token, project, id);
-        if (outcome.ok && id) leases.putSession(token, project, id, outcome.value, (outcome as { expiresAt?: number }).expiresAt);
+        if (outcome.ok && id) leases.putSession(token, project, id, outcome.value, outcome.expiresAt);
         return outcome;
       },
       authenticateImpersonation: (token, project, id, connection) => control().sessionImpersonation(token, project, id, connection),
       resolvePublicTenant: (project, id) => control().sessionPublicTenant(project, id),
-      revalidate: (items) => control().sessionRevalidate(items),
+      revalidate: async (items) => {
+        const edgeIndices: number[] = [];
+        const legacyIndices: number[] = [];
+        const legacyItems: typeof items = [];
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i]!;
+          if (item.token.trim().startsWith("wlt1.")) edgeIndices.push(i);
+          else {
+            legacyIndices.push(i);
+            legacyItems.push(item);
+          }
+        }
+        if (edgeIndices.length === 0) return control().sessionRevalidate(items);
+
+        const results = new Array<boolean>(items.length).fill(false);
+        const verifier = await edgeVerifierFor(env);
+        const edgeChecks = edgeIndices.map(async (idx) => {
+          if (verifier === null) { results[idx] = false; return; }
+          const item = items[idx]!;
+          const verified = await verifier.verifyToken(item.token.trim());
+          if (verified.kind !== "edge") { results[idx] = false; return; }
+          const claims = verified.claims;
+          if (claims.projectId !== item.projectId || claims.accountId !== item.accountId) { results[idx] = false; return; }
+          if (item.tenantId) {
+            if (claims.tenantId !== item.tenantId) { results[idx] = false; return; }
+            const route = await resolveEdgeRoute(claims.projectId, item.tenantId);
+            if (!route) { results[idx] = false; return; }
+            const admitted = admittedMember(await tenant(route).admit(item.accountId));
+            if (!admitted || admitted.member.id !== claims.memberId || admitted.member.membershipRevision > claims.membershipRev) {
+              if (admitted && admitted.member.membershipRevision > claims.membershipRev) {
+                verifier.revocations.fenceMember(claims.memberId, admitted.member.membershipRevision);
+              }
+              results[idx] = false;
+              return;
+            }
+          }
+          results[idx] = true;
+        });
+
+        const legacyPromise = legacyItems.length > 0 ? control().sessionRevalidate(legacyItems) : Promise.resolve<boolean[]>([]);
+        const [, legacyResults] = await Promise.all([Promise.all(edgeChecks), legacyPromise]);
+        for (let i = 0; i < legacyIndices.length; i++) {
+          results[legacyIndices[i]!] = legacyResults[i] ?? false;
+        }
+        return results;
+      },
       dispatch: async (socket, frame) => {
         // X17l: the Control reads a cold load repeats (kernel/session/control-read-cache.ts).
         const project = socket.connection.projectId;
@@ -210,6 +343,17 @@ export class AssemblyGateway extends GatewayObjectBase<AssemblyGatewayEnv> {
     // X17l: cached Control reads of the project go before the subscription refresh reads live.
     controlReadsFor(this.env).invalidate(projectId);
     this.ctx.waitUntil(refreshSessions([...this.host.sessions.values()], projectId, "control-change"));
+  }
+  /** Phase 2c: pushes instant edge-token JTI or member-revision revocations into this gateway's verifier. */
+  async revokeEdgeAuth(revocation: { jti?: string; expSec?: number; memberId?: string; minRev?: number }): Promise<void> {
+    const verifier = await edgeVerifierFor(this.env);
+    if (verifier === null) return;
+    if (typeof revocation.jti === "string" && revocation.jti.length > 0) {
+      verifier.revocations.revokeToken(revocation.jti, revocation.expSec ?? Number.MAX_SAFE_INTEGER);
+    }
+    if (typeof revocation.memberId === "string" && revocation.memberId.length > 0 && typeof revocation.minRev === "number") {
+      verifier.revocations.fenceMember(revocation.memberId, revocation.minRev);
+    }
   }
   async presenceChanged(projectId: string): Promise<void> {
     this.ctx.waitUntil(refreshSessions([...this.host.sessions.values()], projectId, "presence-change"));

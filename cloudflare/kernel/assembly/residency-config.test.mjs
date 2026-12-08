@@ -98,6 +98,43 @@ test('multi-region shared-stack config emits GONVEX_ALLOWED_REGIONS and regional
   });
 });
 
+test('checkpoints bind CHECKPOINTS to kernel and runtime only, with jurisdiction, multi-region, and opt-in flag', async () => {
+  const plain = await configs({});
+  for (const kind of KINDS) {
+    assert.ok(!(plain[kind].config.r2_buckets ?? []).some((b) => b.binding === 'CHECKPOINTS'), kind);
+    assert.equal(plain[kind].config.vars.GONVEX_CHECKPOINTS_ENABLED, undefined, kind);
+  }
+  const c = await configs({ jurisdiction: 'eu', checkpoints: true });
+  for (const kind of ['kernel', 'runtime']) {
+    assert.deepEqual(
+      c[kind].config.r2_buckets.find((b) => b.binding === 'CHECKPOINTS'),
+      { binding: 'CHECKPOINTS', bucket_name: 'gonvex-cf-dev-residency-checkpoints', jurisdiction: 'eu' },
+    );
+    assert.equal(c[kind].config.vars.GONVEX_CHECKPOINTS_ENABLED, '1');
+  }
+  for (const kind of ['actions', 'sandbox', 'builder']) {
+    assert.ok(!(c[kind].config.r2_buckets ?? []).some((b) => b.binding === 'CHECKPOINTS'), kind);
+  }
+  // Combining multi-region + checkpoints preserves both regional R2 files and CHECKPOINTS cleanly.
+  const combined = await configs({ jurisdiction: 'eu', regions: ['default', 'eu'], checkpoints: true });
+  assert.equal(combined.kernel.config.vars.GONVEX_ALLOWED_REGIONS, 'default,eu');
+  assert.equal(combined.kernel.config.vars.GONVEX_CHECKPOINTS_ENABLED, '1');
+  assert.deepEqual(
+    combined.kernel.config.r2_buckets.find((b) => b.binding === 'CHECKPOINTS'),
+    { binding: 'CHECKPOINTS', bucket_name: 'gonvex-cf-dev-residency-checkpoints', jurisdiction: 'eu' },
+  );
+  assert.deepEqual(
+    combined.kernel.config.r2_buckets.find((b) => b.binding === 'FILES_EU'),
+    { binding: 'FILES_EU', bucket_name: 'gonvex-cf-dev-residency-files-eu', jurisdiction: 'eu' },
+  );
+  assert.deepEqual(
+    stackOptionsFromEnv(combined.builder.config.vars.GONVEX_STACK_OPTIONS),
+    stackOptions({ jurisdiction: 'eu', regions: ['default', 'eu'], checkpoints: true }),
+  );
+  assert.throws(() => stackOptions({ jurisdiction: 'eu', checkpoints: { jurisdiction: 'fedramp' } }), /checkpoints in eu/);
+  assert.throws(() => stackOptions({ checkpoints: { bucket: 'Bad_Bucket' } }), /checkpoint bucket name/);
+});
+
 test('stack options refuse what cannot be honoured', () => {
   assert.throws(() => stackOptions({ jurisdiction: 'us' }), /jurisdiction must be one of/);
   assert.throws(() => stackOptions({ jurisdiction: 'EU' }), /jurisdiction must be one of/);
