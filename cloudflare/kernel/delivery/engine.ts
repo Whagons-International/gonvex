@@ -273,6 +273,14 @@ interface Connection {
   readonly tokens: Map<string, string>;
 }
 
+export interface PackedConnectionSnapshot {
+  readonly connectionId: string;
+  readonly host: string;
+  readonly session: TenantSession;
+  readonly packedPages: boolean;
+  readonly subscriptions: ReadonlyMap<string, Subscription>;
+}
+
 export interface DeliveryOptions {
   readonly tenantId: string;
   /** Runs `fn` after every invocation already queued on the object (K07's `serial`). */
@@ -303,6 +311,12 @@ export interface DeliveryOptions {
    * before. Set: a gateway that advertised `acceptsBusy` gets `BusyReply` for opens beyond the budget.
    */
   readonly backlogUnits?: number;
+  /**
+   * Phase 2b: when true, commits for connections that negotiated `replicaPackedPages: 1` are delivered
+   * as WLP1 binary frames via `deliverWlp1Commit()`, so the legacy JSON commit path skips duplicating
+   * replica deltas for those connections while leaving legacy JSON connections 100% untouched.
+   */
+  readonly wlp1Active?: () => boolean;
 }
 
 export interface DeliveryClock {
@@ -888,6 +902,48 @@ export class ReplicaDeliveryEngine {
   /** Subscriptions of a connection (tests). */
   subscriptions(connectionId: string): ReadonlyMap<string, Subscription> {
     return this.connections.get(connectionId)?.subscriptions ?? new Map();
+  }
+
+  /** True when at least one active connection negotiated `replicaPackedPages: 1`. */
+  hasPackedSubscribers(): boolean {
+    const iter = this.connections.values();
+    for (;;) {
+      const next = iter.next();
+      if (next.done) break;
+      if (next.value.negotiated.packedPages === true) return true;
+    }
+    return false;
+  }
+
+  /** Snapshot of all active connections for hoisted WLP1 commit fan-out (both packed and legacy). */
+  packedConnections(): PackedConnectionSnapshot[] {
+    const out: PackedConnectionSnapshot[] = [];
+    const iter = this.connections.values();
+    for (;;) {
+      const next = iter.next();
+      if (next.done) break;
+      const conn = next.value;
+      out.push({
+        connectionId: conn.id,
+        host: conn.host,
+        session: conn.session,
+        packedPages: conn.negotiated.packedPages === true,
+        subscriptions: conn.subscriptions,
+      });
+    }
+    return out;
+  }
+
+  /** Advances accepted revision tracking after a gateway accepts a WLP1 binary delivery batch. */
+  noteWlp1Accepted(connectionIds: readonly string[], seq: number): void {
+    for (let i = 0; i < connectionIds.length; i++) {
+      const id = connectionIds[i]!;
+      const conn = this.connections.get(id);
+      if (conn === undefined) continue;
+      if (seq > conn.sentRevision) conn.sentRevision = seq;
+      const prev = this.accepted.get(id) ?? 0;
+      if (seq > prev) this.accepted.set(id, seq);
+    }
   }
 
   /**
@@ -1617,6 +1673,26 @@ export class ReplicaDeliveryEngine {
       // BUG-4: a deferred holder gets this commit (and its watermark) from the log in its catch-up.
       if (only === undefined && this.behind.has(connection.host)) continue;
       const queryFrames = live?.get(connection.id);
+      const useWlp1 = only === undefined && connection.negotiated.packedPages === true && this.options.wlp1Active?.() === true;
+      if (useWlp1) {
+        // WLP1 binary fan-out handles replica deltas for packedPages sockets; keep live queries and scope presence intact.
+        connection.sentRevision = Math.max(connection.sentRevision, transaction.revision);
+        const pool = hostPool(connection.host);
+        const ops: SocketOp[] = [];
+        if (queryFrames) {
+          for (let q = 0; q < queryFrames.length; q++) ops.push(["f", queryFrames[q]!]);
+        }
+        let watermark = transaction.revision;
+        const computed = this.options.live?.computedRevisions(connection.id);
+        if (computed) {
+          for (let c = 0; c < computed.length; c++) {
+            const rev = computed[c]!;
+            if (rev < watermark) watermark = rev;
+          }
+        }
+        pool.sockets[connection.id] = { ops, watermark, subscriptionEpoch: connection.epoch } as ScopedSocketWork;
+        continue;
+      }
       const { frames, removed } = applyTransaction(connection.subscriptions, transaction, collapsed, reads, eventShare, this.options.tenantId);
       let removedIds: string[] | undefined;
       if (removed.length) {

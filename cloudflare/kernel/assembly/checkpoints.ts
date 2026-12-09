@@ -5,13 +5,22 @@
 //   GET  /_gonvex/checkpoints/status    query `?tenant=<tenantId>`
 
 import type { PageCol, ColumnKind } from "../codec/index";
+import { sha256Hex } from "../capture/digest";
 import {
   isValidTenantSegment,
+  type CheckpointScope,
   type CheckpointState,
   type CheckpointTableSpec,
   type CompactResult,
 } from "../checkpoint/index";
 import { replicaModule } from "../delivery/definition";
+import type { StorageSession } from "../storage/index";
+import type { TenantSession } from "../session/ports";
+import { AclRow, memberVisibility, type MemberVisibility } from "../visibility/class";
+import type { JsonObject, JsonValue } from "../visibility/json";
+import { requiredIndexes, roleOnlyValue, type VisibilityPlan } from "../visibility/plan";
+import { resolveMemberSql, resolveWithParents } from "../visibility/principal";
+import type { VisibilityRegistry } from "../visibility/tenant";
 import { handleCheckpointEdgeRequest, type EdgeCheckpointEnv } from "./checkpoints-edge";
 import { isMultiRegionEnv, tenantStub, type ResidencyEnv, type TenantPlacement } from "./residency";
 
@@ -42,6 +51,8 @@ export interface TenantCompactOptions {
   readonly retainCheckpoints?: number;
   readonly tables?: readonly CheckpointTableSpec[];
   readonly nowMs?: number;
+  /** Compact class-scoped (`class-<hash>`) checkpoint partitions for active non-admin visibility classes (default true when manifest has restricted plans). */
+  readonly compactClasses?: boolean;
 }
 
 export interface TenantCompactReport extends CompactResult {
@@ -165,8 +176,10 @@ export async function handleCheckpointAdminRequest(
     minSeqDelta?: number;
     retainCheckpoints?: number;
     tables?: readonly CheckpointTableSpec[];
+    compactClasses?: boolean;
   } = {};
   if (typeof body.force === "boolean") opts.force = body.force;
+  if (typeof body.compactClasses === "boolean") opts.compactClasses = body.compactClasses;
   if (typeof body.pageRows === "number" && Number.isInteger(body.pageRows) && body.pageRows >= 1 && body.pageRows <= 1024) {
     opts.pageRows = body.pageRows;
   }
@@ -220,21 +233,57 @@ interface DiscoveredTable {
   readonly columns: TableSchemaColumn[];
 }
 
+export interface DiscoveredCheckpointTable extends CheckpointTableSpec {
+  /** Column names matching indices `[2, 3, ...]` of raw rows returned by `selectColumnsSql` (after `rid, ver`). */
+  readonly columnNames: readonly string[];
+  readonly hasRid: boolean;
+}
+
+export interface DiscoveredCheckpointTables {
+  readonly tables: DiscoveredCheckpointTable[];
+  /** Restricted tables eligible for class-scoped (`class-<hash>`) compaction. */
+  readonly restrictedTables: DiscoveredCheckpointTable[];
+  readonly hasVisibilityPlans: boolean;
+  readonly rowsRead: number;
+}
+
+/** True ONLY when the compiled `VisibilityPlan` explicitly marks the table public (`where.operator === "public"`). */
+export function isPublicVisibilityPlan(plan: VisibilityPlan | undefined): boolean {
+  return plan !== undefined && plan.predicate.operator === "public";
+}
+
+/**
+ * Classifies one table's checkpoint partition scope from its `VisibilityPlan`.
+ * Strictly fail-closed: only `where.operator === "public"` enters `"public"`;
+ * all other tables enter `"admin"` (or are omitted when admin itself is restricted).
+ */
+export function classifyCheckpointTableScope(plan: VisibilityPlan | undefined): "public" | "admin" {
+  return isPublicVisibilityPlan(plan) ? "public" : "admin";
+}
+
 /**
  * Discovers replicated table specs for `CheckpointCompactor` in a SINGLE SQL query
  * (using `pragma_table_info` table-valued join — 0 `sql-in-loop` N+1 queries).
  *
- * When the active module manifest declares Replica Collections, only those replicated tables
- * are included (preserving their declared column projections when present). Otherwise, falls
- * back to user application tables (excluding internal `sqlite_*`, `_gonvex_*`, `gonvex_*`, and FTS tables).
+ * When the active module manifest declares `VisibilityPlan`s:
+ *   - `where.operator === "public"` tables are classified into `scope: "public"` (safe for every admitted member).
+ *   - Non-public tables where admin has unrestricted access (`roleOnlyValue(predicate, "admin") === true`)
+ *     are placed in `scope: "admin"`.
+ *   - All non-public tables are returned in `restrictedTables` so class-partition compaction can emit
+ *     pre-filtered `scope: "class-<hash>"` partitions for active non-admin visibility classes.
+ *   - Tables absent from `manifest.visibility` are skipped (fail-closed).
  */
 export function discoverCheckpointTables(
   sql: SqlStorage,
   manifest?: Record<string, unknown> | null,
-): { readonly tables: CheckpointTableSpec[]; readonly rowsRead: number } {
+): DiscoveredCheckpointTables {
   const replicatedFilter = new Map<string, Set<string> | null>();
+  const visibilityPlans = new Map<string, VisibilityPlan>();
   if (manifest) {
     const mod = replicaModule("", manifest);
+    for (const [tableName, plan] of mod.visibility) {
+      visibilityPlans.set(tableName, plan);
+    }
     for (const fn of mod.functions.values()) {
       const def = fn.replica;
       if (!def || !def.table) continue;
@@ -289,12 +338,16 @@ export function discoverCheckpointTables(
   }
 
   const useManifestFilter = replicatedFilter.size > 0;
-  const specs: CheckpointTableSpec[] = [];
+  const hasVisibilityPlans = visibilityPlans.size > 0;
+  const specs: DiscoveredCheckpointTable[] = [];
+  const restrictedTables: DiscoveredCheckpointTable[] = [];
   let tblIndex = 0;
 
   for (let i = 0; i < orderedNames.length; i++) {
     const tblName = orderedNames[i]!;
     if (useManifestFilter && !replicatedFilter.has(tblName)) continue;
+    const plan = visibilityPlans.get(tblName);
+    if (hasVisibilityPlans && plan === undefined) continue; // Fail-closed: never compact unexposed tables
     const entry = byTable.get(tblName)!;
 
     let hasRid = false;
@@ -313,6 +366,7 @@ export function discoverCheckpointTables(
       hasVer ? '"ver"' : '1 AS ver',
     ];
     const cols: PageCol[] = [];
+    const columnNames: string[] = [];
     let colId = 1;
     for (let c = 0; c < entry.columns.length; c++) {
       const col = entry.columns[c]!;
@@ -320,16 +374,267 @@ export function discoverCheckpointTables(
       if (allowedCols !== null && !allowedCols.has(col.name)) continue;
       selectParts.push(quoteIdent(col.name));
       cols.push({ id: colId++, k: sqlColumnKind(col.type) });
+      columnNames.push(col.name);
     }
     if (cols.length === 0) continue;
 
-    specs.push({
-      tbl: tblIndex++,
+    const tbl = tblIndex++;
+    const baseSpec: DiscoveredCheckpointTable = {
+      tbl,
       tableName: tblName,
       selectColumnsSql: selectParts.join(", "),
       cols,
-    });
+      columnNames,
+      hasRid,
+    };
+
+    if (!hasVisibilityPlans) {
+      specs.push(baseSpec);
+      continue;
+    }
+
+    if (isPublicVisibilityPlan(plan)) {
+      specs.push({ ...baseSpec, scope: "public" });
+    } else {
+      restrictedTables.push(baseSpec);
+      // Include in the admin partition only when admin has unrestricted visibility (fail-closed otherwise).
+      if (plan !== undefined && roleOnlyValue(plan.predicate, "admin") === true) {
+        specs.push({ ...baseSpec, scope: "admin" });
+      }
+    }
   }
 
-  return { tables: specs, rowsRead: cursor.rowsRead };
+  return { tables: specs, restrictedTables, hasVisibilityPlans, rowsRead: cursor.rowsRead };
+}
+
+export interface CheckpointVisibilityAssignment {
+  readonly visibilityClass: CheckpointScope;
+  readonly isAdmin: boolean;
+}
+
+function resolvePlanForCheckpoint(
+  db: StorageSession,
+  session: TenantSession,
+  plan: VisibilityPlan,
+  plans: ReadonlyMap<string, VisibilityPlan>,
+  registry: VisibilityRegistry,
+) {
+  if (plan.version === 2 && requiredIndexes(plans, plan).length > 0) {
+    const acl = registry.acl.ensure(db, plans, [plan]);
+    return resolveWithParents(db, session, plan, 0, plans, acl);
+  }
+  return resolveMemberSql(db, session, plan, 0);
+}
+
+/**
+ * Computes the authoritative checkpoint `visibilityClass` and `isAdmin` claims for an admitted member
+ * from the tenant's live `VisibilityPlan`s and compiled `VisibilityClass`es.
+ *
+ * - Unrestricted across every restricted plan -> `{ visibilityClass: "admin", isAdmin: true }`.
+ * - Non-admin with compiled class-shareable restricted plans (`!hasMemberAtoms`) ->
+ *   `{ visibilityClass: "class-<16-hex>", isAdmin: false }` (shared by every member in the same class).
+ * - Non-admin whose restricted plans all require per-member atoms or fallback ->
+ *   `{ visibilityClass: "public", isAdmin: false }` (can read only the `"public"` partition).
+ */
+export function computeMemberCheckpointVisibilityClass(
+  db: StorageSession,
+  manifest: Record<string, unknown> | null,
+  session: TenantSession,
+  registry: VisibilityRegistry,
+  tenantScope: string,
+): CheckpointVisibilityAssignment {
+  const roleIsAdmin = session.member.role === "admin" || session.member.role === "owner";
+  if (!manifest) {
+    return { visibilityClass: roleIsAdmin ? "admin" : "public", isAdmin: roleIsAdmin };
+  }
+  const mod = replicaModule(session.identity.projectId, manifest);
+  if (mod.visibility.size === 0) {
+    return { visibilityClass: roleIsAdmin ? "admin" : "public", isAdmin: roleIsAdmin };
+  }
+
+  const restrictedNames: string[] = [];
+  const adminPartitionNames: string[] = [];
+  for (const [tableName, plan] of mod.visibility) {
+    if (!isPublicVisibilityPlan(plan)) {
+      restrictedNames.push(tableName);
+      if (roleOnlyValue(plan.predicate, "admin") === true) {
+        adminPartitionNames.push(tableName);
+      }
+    }
+  }
+  restrictedNames.sort();
+
+  if (restrictedNames.length === 0) {
+    return { visibilityClass: roleIsAdmin ? "admin" : "public", isAdmin: roleIsAdmin };
+  }
+
+  // Admin partition ONLY contains tables where `roleOnlyValue(plan, "admin") === true`.
+  // Any member whose role is unrestricted across every admin-partition table receives the `"admin"` scope.
+  if (adminPartitionNames.length > 0) {
+    let unrestrictedForAdminPartition = true;
+    for (let i = 0; i < adminPartitionNames.length; i++) {
+      const plan = mod.visibility.get(adminPartitionNames[i]!)!;
+      if (roleOnlyValue(plan.predicate, session.member.role) !== true) {
+        unrestrictedForAdminPartition = false;
+        break;
+      }
+    }
+    if (unrestrictedForAdminPartition) {
+      return { visibilityClass: "admin", isAdmin: true };
+    }
+  }
+
+  const classPairs: string[] = [];
+  const handles: MemberVisibility[] = [];
+  try {
+    for (let i = 0; i < restrictedNames.length; i++) {
+      const tableName = restrictedNames[i]!;
+      const plan = mod.visibility.get(tableName)!;
+      if (plan.version !== 2) continue;
+      const resolved = resolvePlanForCheckpoint(db, session, plan, mod.visibility, registry);
+      const handle = memberVisibility(plan, resolved, tenantScope);
+      if (handle.kind !== "compiled") continue;
+      handles.push(handle.member);
+      if (handle.member.hasMemberAtoms) continue;
+      classPairs.push(`${tableName}:${handle.member.klass.stableId}`);
+    }
+  } catch {
+    return { visibilityClass: "public", isAdmin: false };
+  } finally {
+    for (let i = 0; i < handles.length; i++) handles[i]!.release();
+  }
+
+  if (classPairs.length === 0) {
+    return { visibilityClass: "public", isAdmin: false };
+  }
+  const hash = sha256Hex(classPairs.join("|")).slice(0, 16);
+  return { visibilityClass: `class-${hash}`, isAdmin: false };
+}
+
+function rawRowToObject(spec: DiscoveredCheckpointTable, row: readonly SqlStorageValue[]): JsonObject {
+  const obj: JsonObject = {};
+  if (spec.hasRid) obj.rid = row[0] as JsonValue;
+  for (let i = 0; i < spec.columnNames.length; i++) {
+    const v = row[i + 2];
+    obj[spec.columnNames[i]!] = (v === undefined ? null : v) as JsonValue;
+  }
+  return obj;
+}
+
+/**
+ * Builds pre-filtered `class-<hash>` `CheckpointTableSpec`s for a set of active non-admin member
+ * sessions. Deduplicates members sharing the same compiled visibility class so each distinct class
+ * is compacted at most ONCE regardless of how many members belong to it.
+ */
+export function buildClassCheckpointSpecs(
+  db: StorageSession,
+  manifest: Record<string, unknown>,
+  restrictedTables: readonly DiscoveredCheckpointTable[],
+  memberSessions: readonly TenantSession[],
+  registry: VisibilityRegistry,
+  tenantScope: string,
+): { readonly specs: CheckpointTableSpec[]; readonly release: () => void } {
+  const handlesToRelease: MemberVisibility[] = [];
+  const release = () => {
+    for (let i = 0; i < handlesToRelease.length; i++) handlesToRelease[i]!.release();
+    handlesToRelease.length = 0;
+  };
+
+  if (restrictedTables.length === 0 || memberSessions.length === 0) {
+    return { specs: [], release };
+  }
+
+  const mod = replicaModule("", manifest);
+  const restrictedPlanNames: string[] = [];
+  const adminPartitionNames: string[] = [];
+  for (const [tableName, plan] of mod.visibility) {
+    if (!isPublicVisibilityPlan(plan)) {
+      restrictedPlanNames.push(tableName);
+      if (roleOnlyValue(plan.predicate, "admin") === true) {
+        adminPartitionNames.push(tableName);
+      }
+    }
+  }
+  restrictedPlanNames.sort();
+
+  const seenClasses = new Set<string>();
+  const specs: CheckpointTableSpec[] = [];
+
+  for (let m = 0; m < memberSessions.length; m++) {
+    const session = memberSessions[m]!;
+    if (session.anonymous) continue;
+
+    // Skip members covered by the "admin" partition (unrestricted on every admin-partition table).
+    if (adminPartitionNames.length > 0) {
+      let unrestricted = true;
+      for (let i = 0; i < adminPartitionNames.length; i++) {
+        const plan = mod.visibility.get(adminPartitionNames[i]!)!;
+        if (roleOnlyValue(plan.predicate, session.member.role) !== true) {
+          unrestricted = false;
+          break;
+        }
+      }
+      if (unrestricted) continue;
+    }
+
+    const compiledByTable = new Map<string, MemberVisibility>();
+    const classPairs: string[] = [];
+    const memberHandles: MemberVisibility[] = [];
+    let failed = false;
+
+    for (let i = 0; i < restrictedPlanNames.length; i++) {
+      const tableName = restrictedPlanNames[i]!;
+      const plan = mod.visibility.get(tableName)!;
+      if (plan.version !== 2) continue;
+      try {
+        const resolved = resolvePlanForCheckpoint(db, session, plan, mod.visibility, registry);
+        const handle = memberVisibility(plan, resolved, tenantScope);
+        if (handle.kind !== "compiled") continue;
+        memberHandles.push(handle.member);
+        if (handle.member.hasMemberAtoms) continue;
+        classPairs.push(`${tableName}:${handle.member.klass.stableId}`);
+        compiledByTable.set(tableName, handle.member);
+      } catch {
+        failed = true;
+        break;
+      }
+    }
+
+    if (failed || classPairs.length === 0) {
+      for (let h = 0; h < memberHandles.length; h++) memberHandles[h]!.release();
+      continue;
+    }
+
+    const classScope: CheckpointScope = `class-${sha256Hex(classPairs.join("|")).slice(0, 16)}`;
+    if (seenClasses.has(classScope)) {
+      for (let h = 0; h < memberHandles.length; h++) memberHandles[h]!.release();
+      continue;
+    }
+    seenClasses.add(classScope);
+    for (let h = 0; h < memberHandles.length; h++) handlesToRelease.push(memberHandles[h]!);
+
+    for (let t = 0; t < restrictedTables.length; t++) {
+      const tableSpec = restrictedTables[t]!;
+      const memberVis = compiledByTable.get(tableSpec.tableName);
+      if (memberVis === undefined) continue;
+      const klass = memberVis.klass;
+      const planColumns = klass.plan.columns;
+      specs.push({
+        tbl: tableSpec.tbl,
+        tableName: tableSpec.tableName,
+        selectColumnsSql: tableSpec.selectColumnsSql,
+        cols: tableSpec.cols,
+        scope: classScope,
+        filterRow: (row) => {
+          const obj = rawRowToObject(tableSpec, row);
+          const decoded = AclRow.fromValue(obj, planColumns);
+          if (!decoded.object) return false;
+          decoded.resolveTokens(klass.scope);
+          return klass.visibleDefault(decoded);
+        },
+      });
+    }
+  }
+
+  return { specs, release };
 }

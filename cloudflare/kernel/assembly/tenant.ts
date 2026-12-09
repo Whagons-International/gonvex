@@ -63,11 +63,13 @@ import { filesBucket, filesBucketByName, idJurisdiction, isMultiRegionEnv, objec
 import { CheckpointCompactor, type CheckpointTableSpec } from "../checkpoint/index";
 import {
   TxLogController,
+  defaultTxTableId,
   ensureTxLogSchema,
   listLegacySyncTriggers,
   readTxSeq,
   type FanoutTableSpec,
   type TxChange,
+  type TxLogCommitSummary,
 } from "../tx-log/index";
 import {
   buildWlp1DeliveryBatches,
@@ -77,14 +79,22 @@ import {
 } from "../delivery/wlp1-delivery";
 import {
   CHECKPOINT_ALARM_KEY,
+  buildClassCheckpointSpecs,
   checkpointIntervalMs,
   checkpointMinSeqDelta,
+  computeMemberCheckpointVisibilityClass,
   discoverCheckpointTables,
+  type CheckpointVisibilityAssignment,
   type CheckpointsEnv,
   type TenantCheckpointStatus,
   type TenantCompactOptions,
   type TenantCompactReport,
 } from "./checkpoints";
+import {
+  buildLiveTableCatalog,
+  prepareLiveWlp1Fanout,
+  type LiveTableCatalog,
+} from "./wlp1-live";
 import type {
   TxLogModeRequest,
   TxLogModeResult,
@@ -159,6 +169,10 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   private checkpointCompactor: CheckpointCompactor | undefined;
   private checkpointNextRunAt: number | null = null;
   private readonly txLogController: TxLogController;
+  private liveTableCatalog: { readonly generation: number; readonly artifactHash: string; readonly catalog: LiveTableCatalog } | undefined;
+  private readonly wlp1HostQueues = new Map<string, Promise<unknown>>();
+  private wlp1LastDispatch: Promise<void> = Promise.resolve();
+  private lastLiveWlp1Stats: Wlp1BatchFanoutResult["stats"] | null = null;
   private queryModule: { hash: string; module: QueryModule } | undefined;
   private fixtureRecoveryFailure=false;
 
@@ -174,6 +188,9 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   protected plans(): PlanStore { return new R2PlanStore(this.env.RELEASES); }
   protected override liveQueries(): LiveQueries | undefined { return this.queries?.live; }
   protected override operatorSink(): OperatorDataSink { return rpc(this.env.CONTROL, "control"); }
+  protected override wlp1DeliveryActive(): boolean {
+    return this.txLogController.getMode() !== "triggers" || this.env.GONVEX_PACKED_PAGES === "1";
+  }
   protected override composition() {
     return {
       tenantOnly: true,
@@ -258,7 +275,12 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     this.operator = new TenantOperator({ storage: ctx.storage, tenantStorage: this.kernel.storage, capture: this.kernel.capture.state, wake: this.kernel.capture.wake, migrator: this.kernel.migrator });
     this.memberships = new TenantMemberships(this.kernel, ctx.storage);
     this.txLogController = new TxLogController(ctx.storage.sql, ctx.storage.kv);
-    this.kernel.storage.txLogMode = () => this.txLogController.getMode();
+    this.kernel.storage.txLogMode = () => {
+      const mode = this.txLogController.getMode();
+      if (mode !== "triggers") return mode;
+      return this.env.GONVEX_PACKED_PAGES === "1" && this.delivery.hasPackedSubscribers() ? "dual" : "triggers";
+    };
+    this.kernel.storage.txLogTableId = defaultTxTableId;
     this.kernel.capture.wake.subscribe(() => {
       // Clear any backoff delay so pending outbox rows are picked up immediately without arming an alarm when empty.
       this.membershipRetry = null;
@@ -581,7 +603,11 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
       try {
         const report = await this.kernel.invoke({ function: request.function, kind: "reducer", args: request.args, identity: actionIdentity(request.session), anonymous: isAnonymous(request.session), invocation: publicInfo(request.provenance), hostProvenance: persisted(request.provenance), lane });
         const commit = this.kernel.storage.takeReport();
-        return report.ok ? { ok: true as const, value: report.value ?? "null", committedRevision: commit?.notice?.revision } : { ok: false as const, error: report.error?.message ?? "call failed", transient: report.error?.retryable ?? false };
+        if (report.ok && commit?.committed && commit.txLog !== undefined && commit.txLog.changes.length > 0) {
+          this.scheduleLiveWlp1Commit(commit.txLog);
+        }
+        const committedRevision = commit?.notice?.revision ?? (commit?.txLog !== undefined && commit.txLog.changes.length > 0 ? commit.txLog.seq : undefined);
+        return report.ok ? { ok: true as const, value: report.value ?? "null", committedRevision } : { ok: false as const, error: report.error?.message ?? "call failed", transient: report.error?.retryable ?? false };
       } finally { this.kernel.storage.disarm(); }
     });
     slowCallLog("tool", request.function, queued, started);
@@ -621,6 +647,9 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   protected override committed(call: CommittedCall): void {
     super.committed(call);
     this.notifyScheduled();
+    if (call.txLog !== undefined && call.txLog.changes.length > 0) {
+      this.scheduleLiveWlp1Commit(call.txLog);
+    }
   }
   override async serviceCall(grant: ServiceGrant, call: ServiceTenantCall): Promise<ServiceTenantOutcome> {
     if (call.kind === "reducer") return super.serviceCall(grant, call);
@@ -666,7 +695,9 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
         throw new Error("topology bridge cannot change the active Tenant release");
       return { ok: true }; // An already-active pin needs no manifest rewrite.
     }
-    return super.activate(projectId, manifest, planId);
+    const result = await super.activate(projectId, manifest, planId);
+    this.liveTableCatalog = undefined;
+    return result;
   }
   async provision(projectId: string, _tenantId: string): Promise<void> {
     if (this.env.GONVEX_TOPOLOGY_TRANSITION === "1") throw new Error("tenant provisioning waits for topology maintenance");
@@ -685,6 +716,7 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
       // The serial queue is not a Reducer transaction; initialize before reducers resume.
       if (response.ok && this.ctx.storage.kv.get<{ phase: string }>(IMPORT_KEY)?.phase === "ready") this.files.ensureSchema();
       this.kernel.storage.invalidateSchema();
+      this.liveTableCatalog = undefined;
       return response;
     });
   }
@@ -792,41 +824,146 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     return this.operatorCompactCheckpoints({ minSeqDelta, nowMs: now });
   }
   /**
+   * Computes a live admitted member's authoritative checkpoint visibility scope (`"admin"`, `"class-<hash>"`, or `"public"`)
+   * from the tenant's active `VisibilityPlan`s and compiled `VisibilityClass`es, for embedding in signed `wlt1.` tokens.
+   */
+  async checkpointVisibilityClass(session: TenantSession): Promise<CheckpointVisibilityAssignment> {
+    if (session.anonymous) return { visibilityClass: "public", isAdmin: false };
+    const stored = this.ctx.storage.kv.get<StoredModule>(MODULE_KEY);
+    const tenantId = this.ctx.id.name ?? session.route.tenantId;
+    return this.kernel.reducers.serial(() =>
+      snapshotRunner(this.kernel.storage)((db) =>
+        computeMemberCheckpointVisibilityClass(db, stored?.manifest ?? null, session, this.delivery.registry, tenantId),
+      ),
+    );
+  }
+  private loadActiveMemberSessions(projectId: string, tenantId: string): { readonly sessions: TenantSession[]; readonly rowsRead: number } {
+    const sql = this.ctx.storage.sql;
+    const hasMembers = sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='members'");
+    let rowsRead = hasMembers.rowsRead;
+    if (hasMembers.toArray().length === 0) return { sessions: [], rowsRead };
+    const cur = sql.exec<{
+      id: string;
+      account_id: string;
+      status: string;
+      display_name: string;
+      avatar_url: string | null;
+      role: string;
+      permissions: string | null;
+      membership_revision: number;
+    }>(
+      "SELECT id, account_id, status, display_name, avatar_url, role, permissions, membership_revision FROM members WHERE status = 'active' LIMIT 1000",
+    );
+    const rows = cur.toArray();
+    rowsRead += cur.rowsRead;
+    const sessions: TenantSession[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!;
+      let permissions: TenantSession["member"]["permissions"] = {};
+      try {
+        permissions = JSON.parse(String(r.permissions || "{}")) as TenantSession["member"]["permissions"];
+      } catch {
+        permissions = {};
+      }
+      sessions.push({
+        identity: {
+          projectId,
+          account: { id: String(r.account_id), email: "", emailVerified: true, name: String(r.display_name ?? ""), avatarUrl: String(r.avatar_url ?? ""), provider: "" },
+        },
+        route: { projectId, tenantId, databaseUrl: `do://tenant/${tenantId}` },
+        member: {
+          id: String(r.id),
+          accountId: String(r.account_id),
+          status: String(r.status),
+          displayName: String(r.display_name ?? ""),
+          avatarUrl: String(r.avatar_url ?? ""),
+          role: String(r.role),
+          permissions,
+          membershipRevision: Number(r.membership_revision ?? 0),
+        },
+        admissionRevision: 0,
+        delegation: null,
+        developerSession: null,
+        anonymous: false,
+      });
+    }
+    return { sessions, rowsRead };
+  }
+  /**
    * Phase 3: Compacts replicated tables via `SqlStorageCursor.raw()` directly into immutable R2
-   * `WLP1` pages + manifest (`latest.json` swapped last). Does not hold the reducer serial queue
-   * across R2 network I/O, so writers are never blocked across page uploads.
+   * `WLP1` pages + manifest (`latest.json` swapped last). Tables are classified strictly by their
+   * compiled `VisibilityPlan` (`public` vs `admin` vs pre-filtered `class-<hash>` partitions).
+   * Does not hold the reducer serial queue across R2 network I/O, so writers are never blocked across page uploads.
    */
   async operatorCompactCheckpoints(options?: TenantCompactOptions): Promise<TenantCompactReport> {
     const bucket = this.env.CHECKPOINTS;
     if (!bucket) throw new Error("no CHECKPOINTS bucket is bound to the runtime");
     const syncStats = this.syncCheckpointSeq();
+    const tenantId = this.ctx.id.name ?? "";
     let tables: readonly CheckpointTableSpec[];
     let discoverRowsRead = 0;
-    if (options?.tables && options.tables.length > 0) {
-      tables = options.tables;
-    } else {
-      const stored = this.ctx.storage.kv.get<StoredModule>(MODULE_KEY);
-      const discovered = discoverCheckpointTables(this.ctx.storage.sql, stored?.manifest ?? null);
-      tables = discovered.tables;
-      discoverRowsRead = discovered.rowsRead;
+    let defaultScope: "admin" | undefined;
+    let unscopedKeys: boolean | undefined;
+    let releaseClassHandles: (() => void) | undefined;
+
+    try {
+      if (options?.tables && options.tables.length > 0) {
+        tables = options.tables;
+      } else {
+        const stored = this.ctx.storage.kv.get<StoredModule>(MODULE_KEY);
+        const discovered = discoverCheckpointTables(this.ctx.storage.sql, stored?.manifest ?? null);
+        discoverRowsRead = discovered.rowsRead;
+        if (!discovered.hasVisibilityPlans) {
+          tables = discovered.tables;
+          // Fail-closed: tables without declared VisibilityPlans are tagged admin-only on unscoped legacy keys.
+          defaultScope = "admin";
+          unscopedKeys = true;
+        } else {
+          const allSpecs: CheckpointTableSpec[] = [...discovered.tables];
+          if (options?.compactClasses !== false && discovered.restrictedTables.length > 0 && stored?.manifest) {
+            const loaded = this.loadActiveMemberSessions(stored.projectId, tenantId);
+            discoverRowsRead += loaded.rowsRead;
+            if (loaded.sessions.length > 0) {
+              const built = await this.kernel.reducers.serial(() =>
+                snapshotRunner(this.kernel.storage)((db) =>
+                  buildClassCheckpointSpecs(
+                    db,
+                    stored.manifest,
+                    discovered.restrictedTables,
+                    loaded.sessions,
+                    this.delivery.registry,
+                    tenantId,
+                  ),
+                ),
+              );
+              releaseClassHandles = built.release;
+              for (let i = 0; i < built.specs.length; i++) allSpecs.push(built.specs[i]!);
+            }
+          }
+          tables = allSpecs;
+        }
+      }
+      const result = await this.compactor().compact({
+        tenantId,
+        bucket,
+        tables,
+        ...(defaultScope !== undefined ? { defaultScope } : {}),
+        ...(unscopedKeys !== undefined ? { unscopedKeys } : {}),
+        ...(options?.pageRows !== undefined ? { pageRows: options.pageRows } : {}),
+        ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+        ...(options?.minSeqDelta !== undefined ? { minSeqDelta: options.minSeqDelta } : {}),
+        ...(options?.force !== undefined ? { force: options.force } : {}),
+        ...(options?.retainCheckpoints !== undefined ? { retainCheckpoints: options.retainCheckpoints } : {}),
+      });
+      return {
+        ...result,
+        rowsRead: syncStats.rowsRead + discoverRowsRead + result.rowsRead,
+        rowsWritten: syncStats.rowsWritten,
+        tablesCompacted: tables.length,
+      };
+    } finally {
+      releaseClassHandles?.();
     }
-    const tenantId = this.ctx.id.name ?? "";
-    const result = await this.compactor().compact({
-      tenantId,
-      bucket,
-      tables,
-      ...(options?.pageRows !== undefined ? { pageRows: options.pageRows } : {}),
-      ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-      ...(options?.minSeqDelta !== undefined ? { minSeqDelta: options.minSeqDelta } : {}),
-      ...(options?.force !== undefined ? { force: options.force } : {}),
-      ...(options?.retainCheckpoints !== undefined ? { retainCheckpoints: options.retainCheckpoints } : {}),
-    });
-    return {
-      ...result,
-      rowsRead: syncStats.rowsRead + discoverRowsRead + result.rowsRead,
-      rowsWritten: syncStats.rowsWritten,
-      tablesCompacted: tables.length,
-    };
   }
   async operatorCheckpointStatus(): Promise<TenantCheckpointStatus> {
     return {
@@ -921,6 +1058,90 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
       };
     });
   }
+  private liveWlp1Catalog(): LiveTableCatalog {
+    const generation = this.kernel.storage.catalog.generation;
+    const artifactHash = this.kernel.module?.artifactHash ?? "";
+    if (
+      this.liveTableCatalog !== undefined &&
+      this.liveTableCatalog.generation === generation &&
+      this.liveTableCatalog.artifactHash === artifactHash
+    ) {
+      return this.liveTableCatalog.catalog;
+    }
+    const stored = this.ctx.storage.kv.get<StoredModule>(MODULE_KEY);
+    const catalog = buildLiveTableCatalog(this.ctx.storage.sql, stored?.manifest ?? null, defaultTxTableId);
+    this.liveTableCatalog = { generation, artifactHash, catalog };
+    return catalog;
+  }
+
+  /**
+   * Synchronously reads touched rows & encodes WLP1 binary batches while holding the commit turn,
+   * then enqueues ordered per-gateway `deliverWlp1` RPCs via `ctx.waitUntil`.
+   */
+  private scheduleLiveWlp1Commit(txLog: TxLogCommitSummary): void {
+    if (!this.delivery.hasPackedSubscribers()) return;
+    const catalog = this.liveWlp1Catalog();
+    const connections = this.delivery.packedConnections();
+    const prepared = prepareLiveWlp1Fanout(catalog, txLog.changes, connections);
+    if (prepared === null) return;
+    const tenantId = this.ctx.id.name ?? "";
+    const fanout = buildWlp1DeliveryBatches(
+      this.ctx.storage.sql,
+      tenantId,
+      txLog.seq,
+      prepared.specs,
+      txLog.changes,
+      prepared.subscribers,
+    );
+    this.lastLiveWlp1Stats = fanout.stats;
+    if (fanout.byHost.size === 0) return;
+    const dispatched = this.dispatchWlp1Batches(fanout).then(
+      () => undefined,
+      (error) => console.error("delivery: live WLP1 commit fan-out failed", error),
+    );
+    this.wlp1LastDispatch = this.wlp1LastDispatch.then(() => dispatched, () => dispatched);
+    this.ctx.waitUntil(dispatched);
+  }
+
+  /** Sends one `Wlp1DeliveryBatch` per gateway host in strict per-host commit order. */
+  private dispatchWlp1Batches(fanout: Wlp1BatchFanoutResult): Promise<Wlp1DeliveryReceipt[]> {
+    const deliveries: Promise<Wlp1DeliveryReceipt>[] = [];
+    for (const [host, batch] of fanout.byHost) {
+      const prev = this.wlp1HostQueues.get(host) ?? Promise.resolve();
+      const send = prev.then(async () => {
+        const gw = rpc<GatewayRpc>(this.env.GATEWAY, host);
+        if (typeof gw.deliverWlp1 !== "function") {
+          return { v: 1 as const, sockets: 0, skippedLegacy: 0 };
+        }
+        const receipt = await gw.deliverWlp1(batch);
+        const addressed: string[] = [];
+        for (let t = 0; t < batch.targets.length; t++) {
+          const ids = batch.targets[t]!.connectionIds;
+          for (let i = 0; i < ids.length; i++) addressed.push(ids[i]!);
+        }
+        if (addressed.length > 0) this.delivery.noteWlp1Accepted(addressed, batch.seq);
+        return receipt;
+      });
+      const tail = send.then(() => undefined, () => undefined);
+      this.wlp1HostQueues.set(host, tail);
+      void tail.then(() => {
+        if (this.wlp1HostQueues.get(host) === tail) this.wlp1HostQueues.delete(host);
+      });
+      deliveries.push(send);
+    }
+    return Promise.all(deliveries);
+  }
+
+  /** Resolves once all in-flight live WLP1 commit gateway RPCs have settled (tests and drains). */
+  async settledWlp1(): Promise<void> {
+    await this.wlp1LastDispatch;
+  }
+
+  /** Last live WLP1 commit fan-out counters (diagnostics and tests). */
+  liveWlp1Stats(): Wlp1BatchFanoutResult["stats"] | null {
+    return this.lastLiveWlp1Stats;
+  }
+
   /**
    * Phase 2b: hoisted O(tables) WLP1 binary commit fan-out to gateways holding `packedPages` sockets.
    * Reads each touched table once, encodes each visibility class once, and sends 1 RPC per gateway.
@@ -933,14 +1154,7 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   ): Promise<{ readonly fanout: Wlp1BatchFanoutResult; readonly receipts: readonly Wlp1DeliveryReceipt[] }> {
     const tenantId = this.ctx.id.name ?? "";
     const fanout = buildWlp1DeliveryBatches(this.ctx.storage.sql, tenantId, seq, specs, changes, subscribers);
-    const deliveries: Promise<Wlp1DeliveryReceipt>[] = [];
-    for (const [host, batch] of fanout.byHost) {
-      const gw = rpc<GatewayRpc>(this.env.GATEWAY, host);
-      if (typeof gw.deliverWlp1 === "function") {
-        deliveries.push(gw.deliverWlp1(batch));
-      }
-    }
-    const receipts = await Promise.all(deliveries);
+    const receipts = await this.dispatchWlp1Batches(fanout);
     return { fanout, receipts };
   }
   async operatorDeleteAll() {
