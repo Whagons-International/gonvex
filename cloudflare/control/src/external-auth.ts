@@ -2,10 +2,11 @@
  * External identity verification: Firebase and external OIDC
  * (rust/crates/runtime/src/external_auth.rs; contract C.3.4).
  *
- * RS256 only, with a `kid`; `exp`, `iat`, `sub`, `iss`, `aud` required with
- * 30 s leeway; `iat <= now + 60`. Firebase also needs `auth_time <= now + 60`
- * and a matching `firebase.tenant`, and with admin credentials configured
- * every exchange calls `accounts:lookup`.
+ * RS256 (all providers) plus ES256 (P-256) and EdDSA (Ed25519) for non-Firebase
+ * external OIDC providers, with a `kid`; `exp`, `iat`, `sub`, `iss`, `aud`
+ * required with 30 s leeway; `iat <= now + 60`. Firebase stays RS256-only and
+ * also needs `auth_time <= now + 60` and a matching `firebase.tenant`, and with
+ * admin credentials configured every exchange calls `accounts:lookup`.
  *
  * Adapted for Workers: keys come through Worker `fetch` (HTTPS, no
  * credentials, no `localhost`, no redirects, 5 s timeout); the reference's
@@ -32,10 +33,57 @@ export interface ExternalAuthConfiguration {
 interface Jwk {
   kid?: string;
   kty?: string;
+  crv?: string;
   n?: string;
   e?: string;
+  x?: string;
+  y?: string;
   alg?: string;
+  use?: string;
   [key: string]: unknown;
+}
+
+type SupportedJwsAlg = "RS256" | "ES256" | "EdDSA";
+
+function allowedJwsAlg(provider: string, raw: unknown): SupportedJwsAlg | null {
+  if (raw === "RS256") return "RS256";
+  if (provider !== "firebase" && (raw === "ES256" || raw === "EdDSA")) return raw;
+  return null;
+}
+
+async function verifyJwsSignature(alg: SupportedJwsAlg, jwk: Jwk, signingInput: Uint8Array, signature: Uint8Array): Promise<boolean> {
+  if (jwk.use !== undefined && jwk.use !== "sig") throw external.invalidToken();
+  if (jwk.alg !== undefined && jwk.alg !== alg) throw external.invalidToken();
+  if (alg === "RS256") {
+    if (jwk.kty !== "RSA" || typeof jwk.n !== "string" || typeof jwk.e !== "string") throw external.invalidToken();
+    let key: CryptoKey;
+    try {
+      key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, ext: true }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    } catch {
+      throw external.invalidToken();
+    }
+    return crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signingInput).catch(() => false);
+  }
+  if (alg === "ES256") {
+    if (jwk.kty !== "EC" || jwk.crv !== "P-256" || typeof jwk.x !== "string" || typeof jwk.y !== "string") throw external.invalidToken();
+    if (signature.byteLength !== 64) return false;
+    let key: CryptoKey;
+    try {
+      key = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    } catch {
+      throw external.invalidToken();
+    }
+    return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, signingInput).catch(() => false);
+  }
+  if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.x !== "string") throw external.invalidToken();
+  if (signature.byteLength !== 64) return false;
+  let key: CryptoKey;
+  try {
+    key = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: jwk.x, ext: true }, { name: "Ed25519" }, false, ["verify"]);
+  } catch {
+    throw external.invalidToken();
+  }
+  return crypto.subtle.verify("Ed25519", key, signature, signingInput).catch(() => false);
 }
 
 const cache = new Map<string, { expiresAt: number; keys: Jwk[] }>();
@@ -127,28 +175,23 @@ export const clearJwksCache = (): void => { cache.clear(); accessTokens.clear();
 
 const numeric = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : null);
 
-/** jsonwebtoken `decode` with `Validation::new(RS256)` as configured in external_auth.rs:113-131. */
+/** Verify JWS signature (RS256, plus ES256/EdDSA for non-Firebase OIDC) and standard claims. */
 async function verifiedClaims(config: ControlConfig, fetcher: typeof fetch, configuration: ExternalAuthConfiguration, token: string, timings?: ExchangeTimings): Promise<Record<string, unknown>> {
   const parts = token.split(".");
   if (parts.length !== 3) throw external.invalidToken();
   const header = decodeSegment(parts[0]!) as Record<string, unknown> | null;
-  if (!header || typeof header !== "object" || header.alg !== "RS256") throw external.invalidToken();
-  const kid = header.kid;
+  const alg = header && typeof header === "object" ? allowedJwsAlg(configuration.provider, header.alg) : null;
+  if (!alg) throw external.invalidToken();
+  const kid = header!.kid;
   if (typeof kid !== "string") throw external.invalidToken();
   const keysAt = Date.now();
   let keys = await jwks(config, fetcher, configuration.jwksUrl, false);
   if (!keys.some((key) => key.kid === kid)) keys = await jwks(config, fetcher, configuration.jwksUrl, true);
   if (timings) timings.jwksMs = Date.now() - keysAt;
   const jwk = keys.find((key) => key.kid === kid);
-  if (!jwk || jwk.kty !== "RSA" || typeof jwk.n !== "string" || typeof jwk.e !== "string") throw external.invalidToken();
-  let key: CryptoKey;
-  try {
-    key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, ext: true }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-  } catch {
-    throw external.invalidToken();
-  }
+  if (!jwk) throw external.invalidToken();
   const signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-  const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, base64urlBytes(parts[2]!), signed).catch(() => false);
+  const valid = await verifyJwsSignature(alg, jwk, signed, base64urlBytes(parts[2]!));
   if (!valid) throw external.invalidToken();
   const claims = decodeSegment(parts[1]!) as Record<string, unknown> | null;
   if (!claims || typeof claims !== "object" || Array.isArray(claims)) throw external.invalidToken();
