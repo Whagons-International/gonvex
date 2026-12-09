@@ -88,6 +88,7 @@ export interface Subscription {
 /** The client's open request (decoded by the session layer). */
 export interface OpenRequest {
   readonly initial?: import("./protocol").InitialRequestRef;
+  readonly bootstrapId?: string;
   readonly id: string;
   readonly path: string;
   readonly args: JsonValue;
@@ -121,7 +122,7 @@ export interface OpenContext {
  * X17d: only plans whose visibility does not inherit from parent rows are cached. A child's visibility also depends on
  * parent rows, `via` rows and the parents' own principal tables, which the validity check does not cover (#528 review).
  */
-function cacheableVisibility(plan: VisibilityPlan): boolean {
+export function cacheableVisibility(plan: VisibilityPlan): boolean {
   return plan.version !== 2 || inheritedTables(plan).length === 0;
 }
 
@@ -221,7 +222,7 @@ export function visibilityClassFingerprint(
 }
 
 /** X17d: whether any transaction in (since, through] wrote one of `tables` (one indexed probe, no change rows read). */
-function tablesChanged(db: StorageSession, since: number, through: number, tables: readonly string[]): boolean {
+export function tablesChanged(db: StorageSession, since: number, through: number, tables: readonly string[]): boolean {
   const len = tables.length;
   if (!len) return false;
   let marks = "$3";
@@ -234,7 +235,7 @@ function tablesChanged(db: StorageSession, since: number, through: number, table
 }
 
 /** Sorted, deduplicated table list covering dependency/permission tables, the target table, and optionally `members`. */
-function collectWatchTables(plan: VisibilityPlan, resolved: ResolvedVisibility, targetTable: string, includeMembers: boolean): string[] {
+export function collectWatchTables(plan: VisibilityPlan, resolved: ResolvedVisibility, targetTable: string, includeMembers: boolean): string[] {
   const seen = new Set<string>();
   const deps = resolvedDependencyColumns(plan, resolved).tables();
   const out: string[] = [];
@@ -254,7 +255,7 @@ function collectWatchTables(plan: VisibilityPlan, resolved: ResolvedVisibility, 
 
 /** #528 re-review 3: the schema generation each registry's schema-derived caches were last checked against. */
 const schemaSeen = new WeakMap<object, number>();
-function noteSchema(registry: VisibilityRegistry, generation: number): void {
+export function noteSchema(registry: VisibilityRegistry, generation: number): void {
   if (schemaSeen.get(registry) === generation) return;
   registry.principals.invalidateSchema();
   schemaSeen.set(registry, generation);
@@ -274,9 +275,9 @@ function moduleId(module: object | undefined): number {
  * canonical args, resolved visibility class fingerprint, and framing mode (NO `member.id`,
  * NO `scope`/`visibilityScope`). Undefined when the session has no member.
  */
-function snapshotKey(
+export function snapshotKey(
   request: OpenRequest,
-  context: OpenContext,
+  context: Pick<OpenContext, "session" | "module" | "paged">,
   classFingerprint: string,
   paged = context.paged,
 ): string | undefined {
@@ -298,7 +299,7 @@ export function cursorResumable(client: OpenRequest["cursor"], current: Cursor, 
 
 type DigestRequest = "aggregate" | "wholeSet" | "reconcile";
 
-class PageWriter {
+export class PageWriter {
   private rows: string[] = [];
   private bytes: number;
   private sequence = 0;

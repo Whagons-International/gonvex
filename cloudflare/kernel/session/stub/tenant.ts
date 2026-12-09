@@ -112,7 +112,8 @@ export class TenantStubObject extends DurableObject<TenantStubEnv> implements Te
       case "reducer.call": return [frames.reducerError(frame.id, frame.path, STUB_NOT_IMPLEMENTED, "transient", frame.trace)];
       case "action.call": return [frames.actionError(frame.id, frame.path, STUB_NOT_IMPLEMENTED, frame.trace)];
       case "replica.open": return [frames.replicaError(frame.id, frame.path, STUB_NOT_IMPLEMENTED)];
-      case "replica.openMany": return frame.opens.map(o => frames.replicaError(o.id, o.path, STUB_NOT_IMPLEMENTED));
+      case "replica.openMany":
+      case "replica.bootstrap": return frame.opens.map(o => frames.replicaError(o.id, o.path, STUB_NOT_IMPLEMENTED));
       case "presence.set":
       case "presence.subscribe":
       case "presence.unsubscribe": return this.presence.frame(socket, frame);

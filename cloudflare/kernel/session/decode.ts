@@ -60,7 +60,7 @@ const CLIENT_CAPABILITIES: Struct = [
   o("replicaWatermark", "u8"), o("queryPagePatch", "u8"), o("queryObjectPatch", "u8"),
   o("queryOrderDelta", "u8"), o("queryFanout", "u8"), o("queryResultBatch", "u8"),
   o("replicaBatchFrames", "u8"), o("presence", "u8"),
-  o("replicaPackedPages", "u8"), o("edgeSessionToken", "u8"),
+  o("replicaPackedPages", "u8"), o("edgeSessionToken", "u8"), o("replicaBulkBootstrap", "u8"),
 ];
 
 const MESSAGE_TRACE: Struct = [
@@ -88,6 +88,11 @@ const REPLICA_OPEN_REQUEST: Struct = [
   ["keys", { vec: "string" }, () => []], ["hashes", { map: "string" }, () => ({})],
   o("digest", "string"), ["fullIntegrity", "bool", () => false],
 ];
+const REPLICA_BOOTSTRAP_OPEN: Struct = [
+  ["id", "string"], ["path", "string"], ["args", "value", () => ({})], o("cursor", { struct: CURSOR }),
+  ["keys", { vec: "string" }, () => []], ["hashes", { map: "string" }, () => ({})],
+  o("digest", "string"), ["fullIntegrity", "bool", () => false],
+];
 const PERFORMANCE_EVENT: Struct = [
   ["id", "string"], ["kind", "string"], ["path", "string"], o("reason", "string"), ["outcome", "string"],
   o("error", "string"), o("clientSentAtMs", "f64"), ["clientReceivedAtMs", "f64"], o("clientDurationMs", "f64"),
@@ -107,6 +112,7 @@ const VARIANTS: Record<string, Struct> = {
   "query.subscribeMany": [["subscribes", { vec: { struct: QUERY_SUBSCRIBE_REQUEST } }]],
   "replica.open": REPLICA_OPEN_REQUEST,
   "replica.openMany": [["opens", { vec: { struct: REPLICA_OPEN_REQUEST } }]],
+  "replica.bootstrap": [["id", "string"], ["opens", { vec: { struct: REPLICA_BOOTSTRAP_OPEN } }]],
   "replica.close": [["id", "string"]],
   "replica.snapshotAck": [["id", "string"], ["snapshotId", "string"], ["sequence", "u64"]],
   "reducer.call": REDUCER_CALL_REQUEST,
@@ -139,7 +145,7 @@ export interface ClientCapabilities {
   tenantControl?: number; telemetryBatch?: number; replicaReadyMany?: number; replicaWatermark?: number;
   queryPagePatch?: number; queryObjectPatch?: number; queryOrderDelta?: number; queryFanout?: number;
   queryResultBatch?: number; replicaBatchFrames?: number; presence?: number;
-  replicaPackedPages?: number; edgeSessionToken?: number;
+  replicaPackedPages?: number; edgeSessionToken?: number; replicaBulkBootstrap?: number;
 }
 export type BrowserTelemetryInfo = Record<string, string | number | undefined>;
 export type MessageTrace = Record<string, Json | undefined>;
@@ -164,6 +170,7 @@ export type ClientFrame =
   | { type: "query.subscribeMany"; subscribes: QuerySubscribeRequest[] }
   | ({ type: "replica.open" } & ReplicaOpenRequest)
   | { type: "replica.openMany"; opens: ReplicaOpenRequest[] }
+  | { type: "replica.bootstrap"; id: string; opens: ReplicaOpenRequest[] }
   | { type: "replica.close"; id: string }
   | { type: "replica.snapshotAck"; id: string; snapshotId: string; sequence: number }
   | ({ type: "reducer.call" } & ReducerCallRequest)

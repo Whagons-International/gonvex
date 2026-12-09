@@ -844,6 +844,7 @@ function retainedBytes(payload: ReplicaDelivery): number {
     for (const id of payload.membership.accounts) bytes += id.length * 8 + 64;
   }
   for (const text of payload.shared) bytes += text.length * 8 + 64;
+  for (const bin of payload.binary ?? []) bytes += bin.byteLength * 2 + 64;
   for (const [id, work] of Object.entries(payload.sockets)) {
     bytes += id.length * 8 + 256;
     if(work.initialScope)bytes+=256+initialRefBytes(work.initialScope);

@@ -141,6 +141,7 @@ export async function handleServiceFrame(calls: ServiceCalls, grant: ServiceGran
       return [frames.replicaError(frame.id, frame.path, SERVICE_ERRORS.replica)];
     case "query.subscribeMany":
     case "replica.openMany":
+    case "replica.bootstrap":
     case "reducer.callMany":
       return [frames.reducerError("", undefined, SERVICE_ERRORS.batch, "rejected")];
     default:
