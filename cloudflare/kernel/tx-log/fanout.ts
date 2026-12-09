@@ -17,6 +17,8 @@ export interface FanoutTableSpec {
   readonly tableName: string;
   /** SQL column list starting with `rid, ver, ...` matching `cols`. */
   readonly selectColumnsSql: string;
+  /** SQL column expression used in `WHERE <ridColumnSql> IN (...)` (default `"rid"`). */
+  readonly ridColumnSql?: string;
   readonly cols: readonly PageCol[];
   /** Visibility predicate evaluated in memory against a raw row tuple `[rid, ver, ...]`. */
   readonly visibleToClass: (classKey: number, row: readonly SqlStorageValue[]) => boolean;
@@ -78,8 +80,9 @@ function fetchRidBatch(
     marks += "?";
     binds[i] = rids[offset + i]!;
   }
+  const ridCol = spec.ridColumnSql ?? '"rid"';
   const cur = storageSql.exec(
-    `SELECT ${spec.selectColumnsSql} FROM "${spec.tableName}" WHERE rid IN (${marks}) ORDER BY rid`,
+    `SELECT ${spec.selectColumnsSql} FROM "${spec.tableName}" WHERE ${ridCol} IN (${marks}) ORDER BY rid`,
     ...binds,
   );
   const iter = cur.raw();

@@ -41,6 +41,8 @@ export interface MintedEdgeToken {
   readonly kid: string;
   readonly expiresAtMs: number;
   readonly expiresInSec: number;
+  readonly visibilityClass: string;
+  readonly isAdmin: boolean;
 }
 
 export function edgeAuthSigningConfigured(env: EdgeAuthEnv): boolean {
@@ -182,7 +184,12 @@ function canonicalJson(value: unknown): string {
 export async function mintEdgeTokenForSession(
   env: EdgeAuthEnv,
   session: TenantSession,
-  options?: { readonly expiresAtMs?: number; readonly nowMs?: number },
+  options?: {
+    readonly expiresAtMs?: number;
+    readonly nowMs?: number;
+    readonly visibilityClass?: string;
+    readonly isAdmin?: boolean;
+  },
 ): Promise<MintedEdgeToken | null> {
   if (session.anonymous || session.delegation !== null || session.developerSession !== null) return null;
   const key = await edgeSigningKeyFor(env);
@@ -198,6 +205,11 @@ export async function mintEdgeTokenForSession(
   }
   if (expSec <= iatSec) return null;
 
+  const isAdmin = options?.isAdmin ?? (session.member.role === "admin" || session.member.role === "owner");
+  const visibilityClass = options?.visibilityClass && options.visibilityClass.length > 0
+    ? options.visibilityClass
+    : (isAdmin ? "admin" : "public");
+
   const { permsLo, permsHi } = permissionsDigest(session.member.permissions);
   const token = await mintSessionToken(key, {
     jti: crypto.randomUUID(),
@@ -212,6 +224,8 @@ export async function mintEdgeTokenForSession(
     anonymous: false,
     iatSec,
     expSec,
+    visibilityClass,
+    ...(isAdmin ? { isAdmin: true } : {}),
   });
 
   return {
@@ -219,6 +233,8 @@ export async function mintEdgeTokenForSession(
     kid: key.kid,
     expiresAtMs: expSec * 1000,
     expiresInSec: expSec - iatSec,
+    visibilityClass,
+    isAdmin,
   };
 }
 

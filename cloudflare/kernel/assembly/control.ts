@@ -191,9 +191,34 @@ export class SessionControlObject extends OperatorControlObject {
     return typeof at === "number" && Number.isFinite(at) ? { expiresAt: at } : {};
   }
 
+  /** Computes the member's authoritative checkpoint visibility scope from the live Tenant DO (fail-closed fallback). */
+  private async resolveCheckpointScope(session: TenantSession): Promise<{ readonly visibilityClass: string; readonly isAdmin: boolean }> {
+    const roleIsAdmin = session.member.role === "admin" || session.member.role === "owner";
+    const fallback = { visibilityClass: roleIsAdmin ? "admin" : "public", isAdmin: roleIsAdmin } as const;
+    if (session.anonymous || !session.route.tenantId) return { visibilityClass: "public", isAdmin: false };
+    try {
+      const stub = tenantStub<{
+        checkpointVisibilityClass?: (session: TenantSession) => Promise<{ readonly visibilityClass: string; readonly isAdmin: boolean }>;
+      }>(this.env, session.route.tenantId, session.route);
+      if (typeof stub.checkpointVisibilityClass !== "function") return fallback;
+      const resolved = await stub.checkpointVisibilityClass(session);
+      if (resolved && typeof resolved.visibilityClass === "string" && resolved.visibilityClass.length > 0 && typeof resolved.isAdmin === "boolean") {
+        return resolved;
+      }
+      return fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
   /** Opt-in Ed25519 edge session token minting for an already-admitted session (Phase 2c). */
   async mintEdgeSessionToken(session: TenantSession, options?: { expiresAtMs?: number }): Promise<MintedEdgeToken | null> {
-    return mintEdgeTokenForSession(this.env as unknown as EdgeAuthEnv, session, options);
+    const scope = await this.resolveCheckpointScope(session);
+    return mintEdgeTokenForSession(this.env as unknown as EdgeAuthEnv, session, {
+      ...options,
+      visibilityClass: scope.visibilityClass,
+      isAdmin: scope.isAdmin,
+    });
   }
 
   /**
@@ -256,6 +281,8 @@ export class SessionControlObject extends OperatorControlObject {
         projectId: session.identity.projectId,
         tenantId: session.route.tenantId,
         memberId: session.member.id,
+        visibilityClass: outcome.edgeVisibilityClass ?? "public",
+        isAdmin: outcome.edgeIsAdmin ?? false,
       },
       { status: 200, headers: { "cache-control": "no-store" } },
     );
@@ -287,12 +314,19 @@ export class SessionControlObject extends OperatorControlObject {
         activeTenantId,
         account.id,
       );
+      const placement = await this.tenantPlacement(projectId, activeTenantId);
       const synthetic: TenantSession = {
         identity: {
           projectId,
           account: { id: account.id, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
         },
-        route: { projectId, tenantId: activeTenantId, databaseUrl: "" },
+        route: {
+          projectId,
+          tenantId: activeTenantId,
+          databaseUrl: "",
+          ...(placement?.region ? { region: placement.region } : {}),
+          ...(placement?.locationHint ? { locationHint: placement.locationHint } : {}),
+        },
         member: {
           id: activeEntry.memberId,
           accountId: account.id,
@@ -309,16 +343,27 @@ export class SessionControlObject extends OperatorControlObject {
         anonymous: false,
       };
       const expiresAtMs = typeof payload.expiresAt === "number" ? payload.expiresAt : undefined;
+      const scope = await this.resolveCheckpointScope(synthetic);
       const minted = await mintEdgeTokenForSession(
         this.env as unknown as EdgeAuthEnv,
         synthetic,
-        expiresAtMs !== undefined ? { expiresAtMs } : undefined,
+        {
+          ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+          visibilityClass: scope.visibilityClass,
+          isAdmin: scope.isAdmin,
+        },
       );
       if (!minted) return response;
       const headers = new Headers(response.headers);
       headers.set("cache-control", "no-store");
       return Response.json(
-        { ...payload, edgeToken: minted.token, edgeTokenExpiresAt: minted.expiresAtMs },
+        {
+          ...payload,
+          edgeToken: minted.token,
+          edgeTokenExpiresAt: minted.expiresAtMs,
+          edgeVisibilityClass: minted.visibilityClass,
+          edgeIsAdmin: minted.isAdmin,
+        },
         { status: response.status, headers },
       );
     } catch {
@@ -332,7 +377,7 @@ export class SessionControlObject extends OperatorControlObject {
     projectId: string | undefined,
     tenant: string | undefined,
     options?: { liveOnly?: boolean; mintEdgeToken?: boolean },
-  ): Promise<Outcome<TenantSession> & { expiresAt?: number; edgeToken?: string; edgeTokenExpiresAt?: number }> {
+  ): Promise<Outcome<TenantSession> & { expiresAt?: number; edgeToken?: string; edgeTokenExpiresAt?: number; edgeVisibilityClass?: string; edgeIsAdmin?: boolean }> {
     // An empty tenant asks for the first admitted one (`first_admitted_tenant`), as in K06's own branch.
     const started = Date.now();
     const outcome = await this.auth({ token, ...(projectId !== undefined ? { project: projectId } : {}), ...(tenant !== undefined ? { tenant } : {}),
@@ -342,13 +387,26 @@ export class SessionControlObject extends OperatorControlObject {
     const session = sessionOf(outcome.connection.tenant);
     const expiry = this.sessionExpiry(token);
     if (options?.mintEdgeToken && edgeAuthSigningConfigured(this.env as unknown as EdgeAuthEnv)) {
+      const scope = await this.resolveCheckpointScope(session);
       const minted = await mintEdgeTokenForSession(
         this.env as unknown as EdgeAuthEnv,
         session,
-        expiry.expiresAt !== undefined ? { expiresAtMs: expiry.expiresAt } : undefined,
+        {
+          ...(expiry.expiresAt !== undefined ? { expiresAtMs: expiry.expiresAt } : {}),
+          visibilityClass: scope.visibilityClass,
+          isAdmin: scope.isAdmin,
+        },
       );
       if (minted) {
-        return { ok: true, value: session, ...expiry, edgeToken: minted.token, edgeTokenExpiresAt: minted.expiresAtMs };
+        return {
+          ok: true,
+          value: session,
+          ...expiry,
+          edgeToken: minted.token,
+          edgeTokenExpiresAt: minted.expiresAtMs,
+          edgeVisibilityClass: minted.visibilityClass,
+          edgeIsAdmin: minted.isAdmin,
+        };
       }
     }
     return { ok: true, value: session, ...expiry };

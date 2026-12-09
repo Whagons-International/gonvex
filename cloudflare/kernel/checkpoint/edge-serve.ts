@@ -9,24 +9,28 @@
 import type { EdgeAuthVerifier, EdgeSessionClaims } from "../edge-auth/index";
 import {
   CHECKPOINT_CACHE_IMMUTABLE,
+  CHECKPOINT_CACHE_IMMUTABLE_PRIVATE,
   CHECKPOINT_CACHE_LATEST,
   CHECKPOINT_CONTENT_TYPE_FRAMES,
   CHECKPOINT_CONTENT_TYPE_JSON,
   checkpointLatestKey,
   checkpointManifestKey,
   checkpointPageKey,
+  isValidCheckpointScope,
   isValidTenantSegment,
   type CheckpointBucket,
+  type CheckpointScope,
 } from "./manifest";
 
 export const DEFAULT_CHECKPOINT_BASE_PATH = "/sync/checkpoint";
 
 export type ParsedCheckpointRoute =
-  | { readonly kind: "latest"; readonly tenantId: string }
-  | { readonly kind: "manifest"; readonly tenantId: string; readonly epoch: number; readonly seq: number }
+  | { readonly kind: "latest"; readonly tenantId: string; readonly scope?: CheckpointScope }
+  | { readonly kind: "manifest"; readonly tenantId: string; readonly scope?: CheckpointScope; readonly epoch: number; readonly seq: number }
   | {
       readonly kind: "page";
       readonly tenantId: string;
+      readonly scope?: CheckpointScope;
       readonly epoch: number;
       readonly seq: number;
       readonly tbl: number;
@@ -56,8 +60,11 @@ function parseNonNegIntSegment(seg: string): number {
 /**
  * Parses a checkpoint HTTP path under `basePath`:
  *   - `<basePath>/:tenantId/latest`
+ *   - `<basePath>/:tenantId/:scope/latest`
  *   - `<basePath>/:tenantId/:epoch/:seq/manifest`
+ *   - `<basePath>/:tenantId/:scope/:epoch/:seq/manifest`
  *   - `<basePath>/:tenantId/:epoch/:seq/:tbl/:page`
+ *   - `<basePath>/:tenantId/:scope/:epoch/:seq/:tbl/:page`
  */
 export function parseCheckpointRoute(
   pathname: string,
@@ -76,11 +83,22 @@ export function parseCheckpointRoute(
     return { kind: "latest", tenantId };
   }
 
+  if (parts.length === 3 && parts[2] === "latest" && isValidCheckpointScope(parts[1]!)) {
+    return { kind: "latest", tenantId, scope: parts[1]! };
+  }
+
   if (parts.length === 4 && parts[3] === "manifest") {
     const epoch = parseNonNegIntSegment(parts[1]!);
     const seq = parseNonNegIntSegment(parts[2]!);
     if (epoch < 0 || seq < 0) return null;
     return { kind: "manifest", tenantId, epoch, seq };
+  }
+
+  if (parts.length === 5 && parts[4] === "manifest" && isValidCheckpointScope(parts[1]!)) {
+    const epoch = parseNonNegIntSegment(parts[2]!);
+    const seq = parseNonNegIntSegment(parts[3]!);
+    if (epoch < 0 || seq < 0) return null;
+    return { kind: "manifest", tenantId, scope: parts[1]!, epoch, seq };
   }
 
   if (parts.length === 5) {
@@ -92,7 +110,36 @@ export function parseCheckpointRoute(
     return { kind: "page", tenantId, epoch, seq, tbl, page };
   }
 
+  if (parts.length === 6 && isValidCheckpointScope(parts[1]!)) {
+    const epoch = parseNonNegIntSegment(parts[2]!);
+    const seq = parseNonNegIntSegment(parts[3]!);
+    const tbl = parseNonNegIntSegment(parts[4]!);
+    const page = parseNonNegIntSegment(parts[5]!);
+    if (epoch < 0 || seq < 0 || tbl < 0 || page < 0) return null;
+    return { kind: "page", tenantId, scope: parts[1]!, epoch, seq, tbl, page };
+  }
+
   return null;
+}
+
+/**
+ * Enforces visibility-partition authorization strictly from signed `wlt1.` claims (0 DO calls, 0 JSON parsing).
+ * - Anonymous tokens are always rejected.
+ * - `"public"` (and unscoped public-only routes) are allowed for any admitted non-anonymous tenant member.
+ * - `"admin"` requires the authoritative signed `isAdmin` bit or `visibilityClass === "admin"`.
+ * - `"class-<hash>"` requires an exact signed `claims.visibilityClass === scope` match.
+ */
+export function isCheckpointScopeAuthorized(
+  claims: EdgeSessionClaims,
+  scope: string | undefined,
+): boolean {
+  if (claims.anonymous) return false;
+  if (scope === undefined || scope === "public") return true;
+  if (scope === "admin") {
+    return claims.isAdmin === true || claims.visibilityClass === "admin";
+  }
+  if (!isValidCheckpointScope(scope)) return false;
+  return claims.visibilityClass === scope;
 }
 
 function etagMatches(ifNoneMatch: string | null, etag: string): boolean {
@@ -153,25 +200,32 @@ export async function serveCheckpointRequest(
   if (auth.claims.tenantId !== route.tenantId) {
     return new Response("forbidden_tenant", { status: 403 });
   }
+  if (!isCheckpointScopeAuthorized(auth.claims, route.scope)) {
+    return new Response("forbidden_scope", { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
   if (options.authorize !== undefined && !options.authorize(auth.claims, route)) {
     return new Response("forbidden", { status: 403 });
   }
+
+  const immutableCache = route.scope !== undefined && route.scope !== "public"
+    ? CHECKPOINT_CACHE_IMMUTABLE_PRIVATE
+    : CHECKPOINT_CACHE_IMMUTABLE;
 
   let key: string;
   let defaultContentType: string;
   let defaultCacheControl: string;
   if (route.kind === "latest") {
-    key = checkpointLatestKey(route.tenantId);
+    key = checkpointLatestKey(route.tenantId, route.scope);
     defaultContentType = CHECKPOINT_CONTENT_TYPE_JSON;
     defaultCacheControl = CHECKPOINT_CACHE_LATEST;
   } else if (route.kind === "manifest") {
-    key = checkpointManifestKey(route.tenantId, route.epoch, route.seq);
+    key = checkpointManifestKey(route.tenantId, route.epoch, route.seq, route.scope);
     defaultContentType = CHECKPOINT_CONTENT_TYPE_JSON;
-    defaultCacheControl = CHECKPOINT_CACHE_IMMUTABLE;
+    defaultCacheControl = immutableCache;
   } else {
-    key = checkpointPageKey(route.tenantId, route.epoch, route.seq, route.tbl, route.page);
+    key = checkpointPageKey(route.tenantId, route.epoch, route.seq, route.tbl, route.page, route.scope);
     defaultContentType = CHECKPOINT_CONTENT_TYPE_FRAMES;
-    defaultCacheControl = CHECKPOINT_CACHE_IMMUTABLE;
+    defaultCacheControl = immutableCache;
   }
 
   const ifNoneMatch = request.headers.get("if-none-match");
@@ -179,6 +233,10 @@ export async function serveCheckpointRequest(
   if (method === "HEAD") {
     const meta = await options.bucket.head(key);
     if (meta === null) return new Response("not_found", { status: 404 });
+    const objScope = meta.customMetadata?.scope;
+    if (objScope !== undefined && !isCheckpointScopeAuthorized(auth.claims, objScope)) {
+      return new Response("forbidden_scope", { status: 403, headers: { "Cache-Control": "no-store" } });
+    }
     const headers = new Headers();
     headers.set("Content-Type", defaultContentType);
     headers.set("Cache-Control", defaultCacheControl);
@@ -193,6 +251,10 @@ export async function serveCheckpointRequest(
 
   const obj = await options.bucket.get(key);
   if (obj === null) return new Response("not_found", { status: 404 });
+  const objScope = obj.customMetadata?.scope;
+  if (objScope !== undefined && !isCheckpointScopeAuthorized(auth.claims, objScope)) {
+    return new Response("forbidden_scope", { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
 
   const headers = new Headers();
   headers.set("Content-Type", obj.httpMetadata?.contentType ?? defaultContentType);
