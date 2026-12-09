@@ -19,6 +19,16 @@ export interface PageMetadata {
   readonly truncated: boolean;
 }
 
+/** Stable JSON text of arguments (serde with `preserve_order`: the client's key order). */
+export const argsText = (args: JsonValue): string => JSON.stringify(args) ?? "null";
+
+/** Character length of a serialized JSON value (used for request size cap checks). */
+export const serializedJsonLength = (value: unknown): number => (JSON.stringify(value) ?? "").length;
+
+/** `#554`: serialized `replica.busy` frame without hot-zone `JSON.stringify`. */
+export const busyFrame = (type: string, ids: readonly string[], retryAfterMs: number): string =>
+  `{"type":${s(type)},"ids":${s(ids)},"retryAfterMs":${retryAfterMs}}`;
+
 /**
  * One `replica.snapshotPage` (A.4 row 10). `digest` only on the last page
  * (the aggregate, `pageDigest`).
@@ -26,13 +36,60 @@ export interface PageMetadata {
 export function snapshotPage(input: {
   snapshotId: string; sequence: number; last: boolean; id: string; rows: readonly string[]; cursor: Cursor; meta: PageMetadata; digest?: string;
 }): string {
+  return snapshotPageRaw({
+    snapshotId: input.snapshotId,
+    sequence: input.sequence,
+    last: input.last,
+    id: input.id,
+    rowsJson: input.rows.join(","),
+    cursor: input.cursor,
+    meta: input.meta,
+    ...(input.digest !== undefined ? { digest: input.digest } : {}),
+  });
+}
+
+/**
+ * Stamps a pre-serialized comma-delimited `rowsJson` buffer into one `replica.snapshotPage` frame,
+ * preserving serde's exact field order without joining or stringifying rows.
+ */
+export function snapshotPageRaw(input: {
+  snapshotId: string; sequence: number; last: boolean; id: string; rowsJson: string; cursor: Cursor; meta: PageMetadata; digest?: string;
+}): string {
   const { meta } = input;
   const d = meta.definition;
   return `{"type":"replica.snapshotPage","snapshotId":${s(input.snapshotId)},"sequence":${input.sequence},"last":${input.last},"id":${s(input.id)},`
-    + `"result":[${input.rows.join(",")}],"cursor":${cursorText(input.cursor)},"key":${s(d.key)},`
+    + `"result":[${input.rowsJson}],"cursor":${cursorText(input.cursor)},"key":${s(d.key)},`
     + (input.digest !== undefined ? `"digest":${s(input.digest)},` : "")
     + `"maxBytes":${d.maxBytes},"maxRows":${d.maxRows},"mode":${s(d.mode)},"orderBy":${s(d.orderBy)},"orderDirection":${s(d.orderDirection)},`
     + `"path":${s(meta.path)},"scope":${s(meta.scope)},"truncated":${meta.truncated},"visibilityScope":${s(meta.visibilityScope)}}`;
+}
+
+/**
+ * Pre-built static envelope parts for stamping multiple `replica.snapshotPage` frames of one open
+ * without re-serializing `id`, `cursor`, `definition`, `path`, `scope`, or `visibilityScope` per page.
+ */
+export interface SnapshotPageStamp {
+  readonly prefix: string;
+  readonly idMiddle: string;
+  readonly tail: string;
+  readonly lastTail: string;
+}
+
+export function createSnapshotPageStamp(snapshotId: string, id: string, cursor: Cursor, meta: PageMetadata, digest: string): SnapshotPageStamp {
+  const d = meta.definition;
+  const beforeDigest = `],"cursor":${cursorText(cursor)},"key":${s(d.key)},`;
+  const afterDigest = `"maxBytes":${d.maxBytes},"maxRows":${d.maxRows},"mode":${s(d.mode)},"orderBy":${s(d.orderBy)},"orderDirection":${s(d.orderDirection)},`
+    + `"path":${s(meta.path)},"scope":${s(meta.scope)},"truncated":${meta.truncated},"visibilityScope":${s(meta.visibilityScope)}}`;
+  return {
+    prefix: `{"type":"replica.snapshotPage","snapshotId":${s(snapshotId)},"sequence":`,
+    idMiddle: `,"id":${s(id)},"result":[`,
+    tail: beforeDigest + afterDigest,
+    lastTail: `${beforeDigest}"digest":${s(digest)},${afterDigest}`,
+  };
+}
+
+export function stampSnapshotPage(stamp: SnapshotPageStamp, sequence: number, last: boolean, rowsJson: string): string {
+  return `${stamp.prefix}${sequence},"last":${last}${stamp.idMiddle}${rowsJson}${last ? stamp.lastTail : stamp.tail}`;
 }
 
 /**
@@ -42,14 +99,50 @@ export function snapshotPage(input: {
 export function snapshotFrame(input: {
   id: string; rows: readonly string[]; cursor: Cursor; meta: PageMetadata; digest?: string; hashes?: ReadonlyMap<string, string>;
 }): string {
-  const d = input.meta.definition;
-  let hashes = "";
+  let hashesJson = "";
   if (input.hashes) {
     const keys = [...input.hashes.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    hashes = `"hashes":{${keys.map((k) => `${s(k)}:${s(input.hashes!.get(k))}`).join(",")}},`;
+    const parts: string[] = new Array(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      parts[i] = `${s(k)}:${s(input.hashes.get(k))}`;
+    }
+    hashesJson = `"hashes":{${parts.join(",")}},`;
   }
-  return `{"type":"replica.snapshot","id":${s(input.id)},"result":[${input.rows.join(",")}],"cursor":${cursorText(input.cursor)},"key":${s(d.key)},`
-    + (input.digest !== undefined ? `"digest":${s(input.digest)},` : "") + hashes
+  return snapshotFrameRaw({
+    id: input.id,
+    rowsJson: input.rows.join(","),
+    cursor: input.cursor,
+    meta: input.meta,
+    ...(input.digest !== undefined ? { digest: input.digest } : {}),
+    hashesJson,
+  });
+}
+
+/** Pre-formats `"hashes":{...},` for a cached non-paged snapshot in UTF-16 key order. */
+export function formatInlineHashesJson(keys: readonly string[], hashes: readonly string[]): string {
+  const order: number[] = new Array(keys.length);
+  for (let i = 0; i < keys.length; i++) order[i] = i;
+  order.sort((a, b) => {
+    const ka = keys[a]!;
+    const kb = keys[b]!;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  const parts: string[] = new Array(order.length);
+  for (let i = 0; i < order.length; i++) {
+    const idx = order[i]!;
+    parts[i] = `${s(keys[idx]!)}:${s(hashes[idx]!)}`;
+  }
+  return `"hashes":{${parts.join(",")}},`;
+}
+
+/** Stamps pre-serialized `rowsJson` and `hashesJson` into a `replica.snapshot` frame. */
+export function snapshotFrameRaw(input: {
+  id: string; rowsJson: string; cursor: Cursor; meta: PageMetadata; digest?: string; hashesJson?: string;
+}): string {
+  const d = input.meta.definition;
+  return `{"type":"replica.snapshot","id":${s(input.id)},"result":[${input.rowsJson}],"cursor":${cursorText(input.cursor)},"key":${s(d.key)},`
+    + (input.digest !== undefined ? `"digest":${s(input.digest)},` : "") + (input.hashesJson ?? "")
     + `"maxBytes":${d.maxBytes},"maxRows":${d.maxRows},"mode":${s(d.mode)},"orderBy":${s(d.orderBy)},"orderDirection":${s(d.orderDirection)},`
     + `"path":${s(input.meta.path)},"truncated":${input.meta.truncated}}`;
 }
@@ -68,6 +161,12 @@ export interface Delta {
 export function deltaFrame(id: string, delta: Delta): string {
   return `{"type":"replica.delta","id":${s(id)},"cursor":${cursorText(delta.cursor)},"deleted":${s(delta.deleted)},"digest":${s(delta.digest)},`
     + `"originCommandIds":[],"path":${s(delta.path)},"truncated":${delta.truncated},"upserts":${s(delta.upserts)}}`;
+}
+
+/** `replica.delta` splicing pre-serialized JSON row strings directly (skips JSON.parse -> JSON.stringify round-trip). */
+export function deltaFrameRawUpserts(id: string, delta: Omit<Delta, "upserts"> & { readonly upsertTexts: readonly string[] }): string {
+  return `{"type":"replica.delta","id":${s(id)},"cursor":${cursorText(delta.cursor)},"deleted":${s(delta.deleted)},"digest":${s(delta.digest)},`
+    + `"originCommandIds":[],"path":${s(delta.path)},"truncated":${delta.truncated},"upserts":[${delta.upsertTexts.join(",")}]}`;
 }
 
 /** A delta item's shared body (A.4 row 3): `digest`/`truncated` removed, closing brace stripped. */

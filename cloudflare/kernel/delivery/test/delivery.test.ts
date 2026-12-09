@@ -1768,18 +1768,18 @@ describe("X17d snapshot cache: ACL, membership and a write during a populating o
     }, MODULE, true);
   });
 
-  it("another member identity (role, permissions, membership revision) never shares an entry", { timeout: 60_000 }, async () => {
+  it("same visibility class shares an entry even when membership revision differs; a different visibility class never shares", { timeout: 60_000 }, async () => {
     await withEngine(async (h) => {
       await seed(h);
       const { snapshotCache } = await import("../snapshot-cache.ts");
       await openRows(h, socket("B1"));
-      const misses = snapshotCache.stats.misses;
+      const hits = snapshotCache.stats.hits;
       const base = socket("B2");
       const tenant = { ...base.tenant!, member: { ...base.tenant!.member, membershipRevision: 7 } };
-      // The identity is the cache key under test, not the attach check (X17m): the row is set to match the identity.
+      // Same visibility class (`public`), no committed change on `members`: class-keyed SnapshotCache hits.
       await h.sql((sql) => sql.run("UPDATE members SET membership_revision = 7 WHERE id = 'm-alice'"));
       await openRows(h, { ...base, tenant, connection: { ...base.connection, tenant } } as SocketView);
-      expect(snapshotCache.stats.misses).toBe(misses + 1);
+      expect(snapshotCache.stats.hits).toBe(hits + 1);
     }, MODULE, true);
   });
 
@@ -2088,7 +2088,7 @@ describe("X17d re-review 3 (#528): every key part is pinned", () => {
     }, moduleWith(["id"], "h-cols-1"));
   });
 
-  it("another replica scope or visibility scope is a different entry", { timeout: 60_000 }, async () => {
+  it("another replica scope or visibility scope shares the class entry and stamps the caller's own scope envelope", { timeout: 60_000 }, async () => {
     await withEngine(async (h) => {
       await h.commit([["INSERT INTO tasks VALUES ('t1', 'open')", []]]);
       const { snapshotCache } = await import("../snapshot-cache.ts");
@@ -2097,9 +2097,14 @@ describe("X17d re-review 3 (#528): every key part is pinned", () => {
       const hits = snapshotCache.stats.hits;
       await open("S2", { scope: "scope-b", visibilityScope: "vscope-a" });
       await open("S3", { scope: "scope-a", visibilityScope: "vscope-b" });
-      expect(snapshotCache.stats.hits).toBe(hits);
       await open("S4", { scope: "scope-a", visibilityScope: "vscope-a" });
-      expect(snapshotCache.stats.hits).toBe(hits + 1);
+      expect(snapshotCache.stats.hits).toBe(hits + 3);
+      const s2Page = frames(h.payloads, "S2").find((f) => f.type === "replica.snapshotPage");
+      const s3Page = frames(h.payloads, "S3").find((f) => f.type === "replica.snapshotPage");
+      expect(s2Page?.scope).toBe("scope-b");
+      expect(s2Page?.visibilityScope).toBe("vscope-a");
+      expect(s3Page?.scope).toBe("scope-a");
+      expect(s3Page?.visibilityScope).toBe("vscope-b");
     }, moduleWith(["id"], "h-scope"));
   });
 });
