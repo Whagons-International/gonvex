@@ -15,6 +15,8 @@ export interface ReadyOptions {
   packedPages?: boolean;
   /** Serverless DOD Phase 2b: advertise stateless Ed25519 edge session tokens (opt-in). */
   edgeSessionToken?: boolean;
+  /** Serverless DOD #3: advertise `replica.bootstrap` single-stream bulk bootstrap (default true). */
+  bulkBootstrap?: boolean;
 }
 
 /**
@@ -22,7 +24,7 @@ export interface ReadyOptions {
  * `ServerCapabilities` order. `replicaFieldPatches`, `replicaSetDigest` and
  * `replicaNativeRows` are not advertised (0012 R20, A.1.3 "replace").
  */
-export function sessionReadyFrame({ runtimeVersion, presence, packedPages, edgeSessionToken }: ReadyOptions): string {
+export function sessionReadyFrame({ runtimeVersion, presence, packedPages, edgeSessionToken, bulkBootstrap }: ReadyOptions): string {
   return JSON.stringify({
     type: "session.ready",
     capabilities: {
@@ -46,6 +48,7 @@ export function sessionReadyFrame({ runtimeVersion, presence, packedPages, edgeS
       ...(presence ? { presence: 1 } : {}),
       ...(packedPages ? { replicaPackedPages: 1 } : {}),
       ...(edgeSessionToken ? { edgeSessionToken: 1 } : {}),
+      ...(bulkBootstrap !== false ? { replicaBulkBootstrap: 1 } : {}),
     },
   });
 }
@@ -64,6 +67,8 @@ export interface Negotiated {
   packedPages?: boolean;
   /** Present and true only when both server and client negotiated `edgeSessionToken: 1`. */
   edgeSessionToken?: boolean;
+  /** Present and true only when both server and client negotiated `replicaBulkBootstrap: 1`. */
+  bulkBootstrap?: boolean;
 }
 
 export const NOTHING_NEGOTIATED: Negotiated = {
@@ -74,9 +79,10 @@ export const NOTHING_NEGOTIATED: Negotiated = {
 export interface ServerDodCapabilities {
   readonly packedPages?: boolean | undefined;
   readonly edgeSessionToken?: boolean | undefined;
+  readonly bulkBootstrap?: boolean | undefined;
 }
 
-/** lib.rs:2899-2920. `presence`, `packedPages`, and `edgeSessionToken` also need the server flag on. */
+/** lib.rs:2899-2920. `presence`, `packedPages`, `edgeSessionToken`, and `bulkBootstrap` also need the server flag on. */
 export function negotiate(
   capabilities: ClientCapabilities | undefined,
   serverPresence: boolean,
@@ -86,6 +92,7 @@ export function negotiate(
   const c = capabilities ?? {};
   const snapshotPages = one(c.replicaSnapshotPages);
   const setDigest = one(c.replicaSetDigest);
+  const bulkBootstrap = (serverDod?.bulkBootstrap ?? true) && one(c.replicaBulkBootstrap);
   return {
     snapshotPages,
     noOldValues: one(c.replicaNoOldValues),
@@ -98,5 +105,6 @@ export function negotiate(
     presence: serverPresence && one(c.presence),
     ...(serverDod?.packedPages && one(c.replicaPackedPages) ? { packedPages: true } : {}),
     ...(serverDod?.edgeSessionToken && one(c.edgeSessionToken) ? { edgeSessionToken: true } : {}),
+    ...(bulkBootstrap ? { bulkBootstrap: true } : {}),
   };
 }

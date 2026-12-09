@@ -62,6 +62,7 @@ export interface Subscription {
 /** The client's open request (decoded by the session layer). */
 export interface OpenRequest {
   readonly initial?: import("./protocol").InitialRequestRef;
+  readonly bootstrapId?: string;
   readonly id: string;
   readonly path: string;
   readonly args: JsonValue;
@@ -95,19 +96,19 @@ export interface OpenContext {
  * X17d: only plans whose visibility does not inherit from parent rows are cached. A child's visibility also depends on
  * parent rows, `via` rows and the parents' own principal tables, which the validity check does not cover (#528 review).
  */
-function cacheableVisibility(plan: VisibilityPlan): boolean {
+export function cacheableVisibility(plan: VisibilityPlan): boolean {
   return plan.version !== 2 || inheritedTables(plan).length === 0;
 }
 
 /** X17d: the resolution the rows were admitted under, parents included (defence in depth: a missed table is a miss). */
-function visibilityFingerprintOf(resolved: ResolvedVisibility): string {
+export function visibilityFingerprintOf(resolved: ResolvedVisibility): string {
   const parts = [resolved.fingerprint];
   for (const [table, parent] of [...resolved.inherited].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) parts.push(`${table}=${visibilityFingerprintOf(parent.resolved)}`);
   return parts.join("|");
 }
 
 /** X17d: whether any transaction in (since, through] wrote one of `tables` (one indexed probe, no change rows read). */
-function tablesChanged(db: StorageSession, since: number, through: number, tables: readonly string[]): boolean {
+export function tablesChanged(db: StorageSession, since: number, through: number, tables: readonly string[]): boolean {
   if (!tables.length) return false;
   const marks = tables.map((_, index) => `$${index + 3}`).join(",");
   return db.run(`SELECT 1 FROM _gonvex_sync_changes WHERE revision > $1 AND revision <= $2 AND table_name IN (${marks}) LIMIT 1`, [since, through, ...tables] as never).rows.length > 0;
@@ -115,7 +116,7 @@ function tablesChanged(db: StorageSession, since: number, through: number, table
 
 /** #528 re-review 3: the schema generation each registry's schema-derived caches were last checked against. */
 const schemaSeen = new WeakMap<object, number>();
-function noteSchema(registry: VisibilityRegistry, generation: number): void {
+export function noteSchema(registry: VisibilityRegistry, generation: number): void {
   if (schemaSeen.get(registry) === generation) return;
   registry.principals.invalidateSchema();
   schemaSeen.set(registry, generation);
@@ -134,7 +135,7 @@ function moduleId(module: object | undefined): number {
  * X17d: the snapshot cache key: what a cold scan's rows depend on besides the data (the table versions are checked
  * separately). Undefined when the session has no member (nothing is cached).
  */
-function snapshotKey(request: OpenRequest, context: OpenContext): string | undefined {
+export function snapshotKey(request: OpenRequest, context: Pick<OpenContext, "session" | "module" | "scope" | "visibilityScope">): string | undefined {
   const member = context.session.member;
   if (!member?.id) return undefined;
   return [moduleId(context.module), context.session.route.tenantId, request.path, stableJson((request.args ?? {}) as JsonValue), member.id, member.role,
@@ -151,7 +152,7 @@ export const argsText = (args: JsonValue): string => JSON.stringify(args) ?? "nu
 
 type DigestRequest = "aggregate" | "wholeSet" | "reconcile";
 
-class PageWriter {
+export class PageWriter {
   private rows: string[] = [];
   private bytes: number;
   private sequence = 0;

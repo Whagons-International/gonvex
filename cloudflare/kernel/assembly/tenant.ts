@@ -343,10 +343,10 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
         : frame.type.startsWith("query.") ? frames.queryError(id,path,error.message) : frame.type.startsWith("action.") ? frames.actionError(id,path,error.message,trace) : frames.replicaError(id,path,error.message);
       if (frame.type === "reducer.call" || frame.type === "query.call" || frame.type === "query.subscribe" || frame.type === "action.call" || frame.type === "replica.open") return [refused(frame.id,frame.path,"trace" in frame?frame.trace:undefined)];
       if (frame.type === "reducer.callMany") return frame.calls.map(call=>refused(call.id,call.path,call.trace));
-      if (frame.type === "replica.openMany") return frame.opens.map(open=>refused(open.id,open.path));
+      if (frame.type === "replica.openMany" || frame.type === "replica.bootstrap") return frame.opens.map(open=>refused(open.id,open.path));
       throw error;
     }
-    if (!(socket as SocketView & { queryRecovery?: boolean }).queryRecovery && !["query.subscribe", "replica.open", "replica.openMany", "replica.close"].includes(frame.type)) this.delivery.externalEvent(socket.host);
+    if (!(socket as SocketView & { queryRecovery?: boolean }).queryRecovery && !["query.subscribe", "replica.open", "replica.openMany", "replica.bootstrap", "replica.close"].includes(frame.type)) this.delivery.externalEvent(socket.host);
     if(this.env.GONVEX_ASSEMBLY_FIXTURE_KEY&&this.fixtureRecoveryFailure&&(socket as SocketView & {queryRecovery?:boolean}).queryRecovery
       &&frame.type==="replica.openMany"&&!frame.opens.length){
       this.fixtureRecoveryFailure=false;throw new Error("assembly fixture: scope registration fault");

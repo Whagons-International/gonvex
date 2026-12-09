@@ -407,6 +407,7 @@ export class ControlSocketObject extends DurableObject<SocketEnv> {
         return;
       case "query.subscribeMany":
       case "replica.openMany":
+      case "replica.bootstrap":
       case "reducer.callMany":
         this.send({ type: "reducer.error", id: "", error: "batched frames are not available to service principals", class: "rejected", retryable: false });
         return;

@@ -14,6 +14,8 @@ export type TrackedReplicas = Record<string, string>;
 export interface SocketDeliveryHost extends BatchSocket {
   /** Sends a frame, flushing an open batch first. */
   send(text: string): boolean | void;
+  /** Sends a binary WLP1 frame, flushing an open batch first. */
+  sendBinary?(bytes: Uint8Array): boolean | void;
   /** Ends the connection where Rust's socket task returns (1011, A.1.9). */
   end(): void;
   batchFrames(): boolean;
@@ -118,6 +120,11 @@ export class SocketDelivery {
               this.batcher.flush();
               if (this.batcher.acceptedBatches > before) completed?.(index);
             }
+            break;
+          }
+          case "b": {
+            const bin = payload.binary?.[op[1]];
+            if (bin && this.host.sendBinary?.(bin) !== false) completed?.(index);
             break;
           }
           case "x": this.host.end(); return;

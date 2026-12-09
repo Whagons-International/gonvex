@@ -32,6 +32,18 @@ import { CollapsedChanges, readClock, readTransactions, type FeedTransaction } f
 import { BUSY_FRAME_TYPE, type BusyReply, REPLICA_DELIVERY_VERSION, initialCompletion, initialDeliveryOnly, type InitialCompletion, type ReplicaDelivery, type ReplicaReceipt, type InitialRequestRef, type SocketOp, type SocketWork } from "./protocol.ts";
 import type { ScanProgress } from "./scan.ts";
 import { openReplica, sqlOf, type OpenRequest, type Subscription } from "./subscription.ts";
+import {
+  BOOTSTRAP_SLICE_BYTES,
+  BOOTSTRAP_SLICE_MAX_OPENS,
+  BOOTSTRAP_SLICE_ROWS,
+  bootstrapCompleteFrame,
+  finishTwoPassCold,
+  runCohortSlice,
+  type BootstrapTrack,
+  type CompletedOpen,
+  type PausedScan,
+  type TwoPassCold,
+} from "./bootstrap.ts";
 
 /** `REPLICA_OPEN_BATCH_LIMIT`, and the legacy paged-subscription limit per socket. */
 export const OPEN_BATCH_LIMIT = 256;
@@ -83,7 +95,7 @@ const opChars = (op: SocketOp): number => op.reduce<number>((n, part) => n + (ty
  * over the platform's outbound limit, 0018).
  */
 export function splitPayload(payload: ReplicaDelivery, limit = MAX_PAYLOAD_CHARS): ReplicaDelivery[] {
-  const opSize = (op: SocketOp) => opChars(op) + (op[0] === "i" ? payload.shared[op[1]]!.length : op[0] === "d" ? payload.shared[op[3]]!.length : 0);
+  const opSize = (op: SocketOp) => opChars(op) + (op[0] === "i" ? payload.shared[op[1]]!.length : op[0] === "d" ? payload.shared[op[3]]!.length : op[0] === "b" ? (payload.binary?.[op[1]]?.byteLength ?? 0) : 0);
   const completionSize = (c: InitialCompletion) => c.request.id.length + c.request.path.length + c.request.kind.length + 256;
   const total = Object.values(payload.sockets).reduce((n, work) => n + work.ops.reduce((m, op) => m + opSize(op), 0) + (work.initialCompletions ?? []).reduce((m, c) => m + completionSize(c), 0) + (work.initialScope?work.initialScope.id.length+work.initialScope.path.length+256:0), 0);
   if (total <= limit) return [payload];
@@ -117,11 +129,14 @@ export function splitPayload(payload: ReplicaDelivery, limit = MAX_PAYLOAD_CHARS
   }
   return parts.map((part, index) => {
     const shared: string[] = [], at = new Map<number, number>();
+    const binary: Uint8Array[] = [];
+    const binAt = payload.binary ? new Int32Array(payload.binary.length).fill(-1) : undefined;
     const ref = (i: number) => { let j = at.get(i); if (j === undefined) { j = shared.length; shared.push(payload.shared[i]!); at.set(i, j); } return j; };
+    const binRef = (i: number) => { let j = binAt![i]!; if (j < 0) { j = binary.length; binary.push(payload.binary![i]!); binAt![i] = j; } return j; };
     const sockets: Record<string, SocketWork> = {};
-    for (const [id, work] of Object.entries(part.sockets)) sockets[id] = { ...work, ops: work.ops.map((op): SocketOp => op[0] === "i" ? ["i", ref(op[1])] : op[0] === "d" ? ["d", op[1], op[2], ref(op[3]), op[4]] : op) };
+    for (const [id, work] of Object.entries(part.sockets)) sockets[id] = { ...work, ops: work.ops.map((op): SocketOp => op[0] === "i" ? ["i", ref(op[1])] : op[0] === "d" ? ["d", op[1], op[2], ref(op[3]), op[4]] : op[0] === "b" ? ["b", binRef(op[1])] : op) };
     const last = index === parts.length - 1;
-    return { v: payload.v, instance: payload.instance, ...(payload.scopeFence ? { scopeFence: payload.scopeFence } : {}), shared, sockets,
+    return { v: payload.v, instance: payload.instance, ...(payload.scopeFence ? { scopeFence: payload.scopeFence } : {}), shared, ...(binary.length ? { binary } : {}), sockets,
       ...(last && payload.watermark !== undefined ? { watermark: payload.watermark } : {}), ...(last && payload.membership ? { membership: payload.membership } : {}) };
   });
 }
@@ -172,6 +187,9 @@ interface Connection {
   epoch: number;
   readonly subscriptions: Map<string, Subscription>;
   readonly pending: OpenRequest[];
+  inFlightHead: OpenRequest | undefined;
+  pausedScan: PausedScan | undefined;
+  readonly bootstraps: Map<string, BootstrapTrack>;
   readonly initials: Map<number, InitialRequestRef>;
   /** A subscription opened since the last bootstrap watermark (`opening_cohort_dirty`). */
   openingCohort: boolean;
@@ -211,6 +229,10 @@ export interface DeliveryOptions {
    * before. Set: a gateway that advertised `acceptsBusy` gets `BusyReply` for opens beyond the budget.
    */
   readonly backlogUnits?: number;
+  /** DOD #3: cooperative slice row budget per serial turn (default `BOOTSTRAP_SLICE_ROWS`). */
+  readonly bootstrapSliceRows?: number;
+  /** DOD #3: cooperative slice row-byte budget per serial turn (default `BOOTSTRAP_SLICE_BYTES`). */
+  readonly bootstrapSliceBytes?: number;
 }
 
 export interface DeliveryClock {
@@ -250,6 +272,12 @@ export interface DeliveryStats {
    * that work's initial requests are failed; the holder is not reset.
    */
   initialInvariantFailures: number;
+  /** DOD #3: cooperative cohort bootstrap slices executed. */
+  bootstrapSlices: number;
+  /** DOD #3: `_gonvex_sync_clock` reads executed across cohort bootstrap slices. */
+  bootstrapClockReads: number;
+  /** DOD #3: `members` visibility reads executed across cohort bootstrap slices. */
+  bootstrapMemberReads: number;
 }
 
 const byId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -275,7 +303,7 @@ export function streamIdentity(path: string, argsText: string): string {
 export class ReplicaDeliveryEngine {
   readonly instance = crypto.randomUUID();
   readonly registry: VisibilityRegistry;
-  readonly stats: DeliveryStats = { opens: 0, commits: 0, payloads: 0, statements: 0, rowsRead: 0, resets: 0, commitStatements: 0, commitRowsRead: 0, recoveryInitialsOffered:0, recoveryInitialsOmitted:0, recoveryInitialFactsRejected:0, recoveryInitialsCleared:0, initialInvariantFailures:0 };
+  readonly stats: DeliveryStats = { opens: 0, commits: 0, payloads: 0, statements: 0, rowsRead: 0, resets: 0, commitStatements: 0, commitRowsRead: 0, recoveryInitialsOffered:0, recoveryInitialsOmitted:0, recoveryInitialFactsRejected:0, recoveryInitialsCleared:0, initialInvariantFailures:0, bootstrapSlices: 0, bootstrapClockReads: 0, bootstrapMemberReads: 0 };
   private readonly connections = new Map<string, Connection>();
   /** Reset fences also cover a request already in flight when its connection was dropped. */
   private readonly epochs = new Map<string, number>();
@@ -311,9 +339,9 @@ export class ReplicaDeliveryEngine {
 
   // ---- frames from sockets ---------------------------------------------------------------
 
-  /** `replica.open`, `replica.openMany`, `replica.close` of a socket with a tenant session. Frames go out through the outlet. */
+  /** `replica.open`, `replica.openMany`, `replica.bootstrap`, `replica.close` of a socket with a tenant session. Frames go out through the outlet. */
   dispatch(socket: SocketView, frame: ClientFrame): string[] | undefined {
-    if (frame.type !== "replica.open" && frame.type !== "replica.openMany" && frame.type !== "replica.close") return undefined;
+    if (frame.type !== "replica.open" && frame.type !== "replica.openMany" && frame.type !== "replica.bootstrap" && frame.type !== "replica.close") return undefined;
     const session = socket.tenant;
     if (!session) return [];
     const connection = this.connection(socket, session);
@@ -325,12 +353,14 @@ export class ReplicaDeliveryEngine {
     if (!internalRecovery && !busyRetry) this.retryBarriers(connection.host);
     if (frame.type === "replica.close") {
       this.removePending(connection, frame.id);
+      this.cancelPausedIf(connection, frame.id);
       this.remove(connection, frame.id);
       for (const [generation,ref] of connection.initials) if (ref.kind === "replica" && ref.id === frame.id) connection.initials.delete(generation);
       this.options.activity?.();
       return [];
     }
     const opens = frame.type === "replica.open" ? [frame] : frame.opens;
+    const bootstrapId = frame.type === "replica.bootstrap" ? frame.id : undefined;
     // Session's real scope registration is an observation, not an opening
     // cohort, a write/progress event, or a fresh external retry allowance.
     if (internalRecovery && opens.length === 0) return [];
@@ -342,6 +372,24 @@ export class ReplicaDeliveryEngine {
     let backlog = busyOk ? this.backlogUnits() : 0;
     const holderFull = busyOk && (this.paused(connection.host) || this.behind.has(connection.host) || !!this.options.outlet.backlogged?.(connection.host));
     const busy: string[] = [];
+    let track: BootstrapTrack | undefined;
+    if (bootstrapId !== undefined) {
+      track = connection.bootstraps.get(bootstrapId);
+      if (!track) {
+        track = {
+          id: bootstrapId,
+          remaining: 0,
+          opened: 0,
+          errors: 0,
+          packed: connection.negotiated.packedPages === true && connection.negotiated.bulkBootstrap === true,
+          binaryBytes: 0,
+          tables: 0,
+          nextTableId: 0,
+          hasMore: false,
+        };
+        connection.bootstraps.set(bootstrapId, track);
+      }
+    }
     connection.openingCohort = true;
     for (const [openIndex,raw] of opens.entries()) {
       if (busyOk) {
@@ -355,8 +403,10 @@ export class ReplicaDeliveryEngine {
       const request: OpenRequest = {
         id: raw.id, path: raw.path, args: raw.args as JsonValue, keys: raw.keys, hashes: raw.hashes, fullIntegrity: raw.fullIntegrity,
         ...(raw.cursor ? { cursor: raw.cursor } : {}), ...(raw.digest !== undefined ? { digest: raw.digest } : {}),
+        ...(bootstrapId !== undefined ? { bootstrapId } : {}),
       };
       this.removePending(connection, request.id);
+      this.cancelPausedIf(connection, request.id);
       this.remove(connection, request.id);
       for (const [generation,ref] of connection.initials) if (ref.kind === "replica" && ref.id === request.id) connection.initials.delete(generation);
       if (JSON.stringify(request).length * 2 + 1024 > OPEN_REQUEST_MAX_BYTES) {
@@ -364,6 +414,7 @@ export class ReplicaDeliveryEngine {
         const ref = initial;
         if (ref) refusedCompletions.push(initialCompletion(ref, op, refused.length)!);
         refused.push(op);
+        if (track) track.errors += 1;
         continue;
       }
       if (this.waitingOpens >= MAX_WAITING_OPENS || connection.pending.length >= OPEN_BATCH_LIMIT) {
@@ -371,12 +422,15 @@ export class ReplicaDeliveryEngine {
         const ref = initial;
         if (ref) refusedCompletions.push(initialCompletion(ref, op, refused.length)!);
         refused.push(op);
+        if (track) track.errors += 1;
         continue;
       }
       if (initial) { (request as { initial?: InitialRequestRef }).initial = initial; connection.initials.set(initial.generation, initial); }
       connection.pending.push(request);
       this.waitingOpens += 1;
+      if (track) track.remaining += 1;
     }
+    if (track) track.hasMore = busy.length > 0;
     if (refused.length) this.post(connection, { ops: refused, initialCompletions: refusedCompletions });
     this.kick();
     this.options.activity?.();
@@ -587,7 +641,7 @@ export class ReplicaDeliveryEngine {
     // Recovery cleared the old subscriptions; their absence cannot bypass an
     // unresolved holder barrier or certify a quiet writer's revision.
     if (this.recovering.has(connection.host) || this.fencing.has(connection.host)) return 0;
-    if (!connection.subscriptions.size && !connection.pending.length && !connection.initials.size && !this.options.live?.subscriptionIds(connection.id).length) return undefined;
+    if (!connection.subscriptions.size && !connection.pending.length && !connection.inFlightHead && !connection.pausedScan && !connection.bootstraps.size && !connection.initials.size && !this.options.live?.subscriptionIds(connection.id).length) return undefined;
     return Math.min(this.accepted.get(connection.id) ?? 0, ...(this.options.live?.computedRevisions(connection.id) ?? []));
   }
 
@@ -595,7 +649,7 @@ export class ReplicaDeliveryEngine {
   holdsSubscriptions(): boolean {
     for (const queries of this.deferredQueries.values()) if (queries.length) return true;
     for (const connection of this.connections.values()) {
-      if (connection.subscriptions.size || connection.pending.length || connection.initials.size) return true;
+      if (connection.subscriptions.size || connection.pending.length || connection.inFlightHead || connection.pausedScan || connection.bootstraps.size || connection.initials.size) return true;
       if (this.options.live?.subscriptionIds(connection.id).length) return true;
     }
     return false;
@@ -657,7 +711,7 @@ export class ReplicaDeliveryEngine {
       connection = {
         id: socket.connectionId, host: socket.host, session, negotiated: socket.negotiated, epoch,
         scope: replica?.scope ?? "", visibilityScope: replica?.visibilityScope ?? "",
-        subscriptions: new Map(), pending: [], initials: new Map(), openingCohort: false, sentRevision: 0, tokens: new Map(),
+        subscriptions: new Map(), pending: [], inFlightHead: undefined, pausedScan: undefined, bootstraps: new Map(), initials: new Map(), openingCohort: false, sentRevision: 0, tokens: new Map(),
       };
       this.connections.set(socket.connectionId, connection);
     } else {
@@ -712,13 +766,44 @@ export class ReplicaDeliveryEngine {
     if (clearLive) this.options.live?.clear(connection.id);
     this.waitingOpens -= connection.pending.length;
     connection.pending.length = 0;
+    connection.inFlightHead = undefined;
+    connection.pausedScan = undefined;
+    connection.bootstraps.clear();
     connection.tokens.clear();
     connection.openingCohort = false;
   }
 
+  private cancelPausedIf(connection: Connection, id: string): void {
+    if (connection.inFlightHead && connection.inFlightHead.id === id) {
+      const bid = connection.inFlightHead.bootstrapId;
+      connection.inFlightHead = undefined;
+      if (bid !== undefined) {
+        const track = connection.bootstraps.get(bid);
+        if (track && track.remaining > 0) track.remaining -= 1;
+      }
+    }
+    const paused = connection.pausedScan;
+    if (!paused || paused.request.id !== id) return;
+    connection.pausedScan = undefined;
+    const bid = paused.request.bootstrapId;
+    if (bid !== undefined) {
+      const track = connection.bootstraps.get(bid);
+      if (track && track.remaining > 0) track.remaining -= 1;
+    }
+  }
+
   private removePending(connection: Connection, id: string): void {
     const before = connection.pending.length;
-    for (let i = connection.pending.length - 1; i >= 0; i--) if (connection.pending[i]!.id === id) connection.pending.splice(i, 1);
+    for (let i = connection.pending.length - 1; i >= 0; i--) {
+      const item = connection.pending[i]!;
+      if (item.id === id) {
+        connection.pending.splice(i, 1);
+        if (item.bootstrapId !== undefined) {
+          const track = connection.bootstraps.get(item.bootstrapId);
+          if (track && track.remaining > 0) track.remaining -= 1;
+        }
+      }
+    }
     this.waitingOpens -= before - connection.pending.length;
   }
 
@@ -767,9 +852,15 @@ export class ReplicaDeliveryEngine {
         const more = await this.options.serial(() => this.deliverCommits());
         if (more) continue;
       }
-      const next = this.nextOpen();
+      const next = this.nextOpenConnection();
       if (next) {
-        await this.options.serial(() => this.processOpen(next.connection, next.request));
+        let head: OpenRequest | undefined;
+        if (!next.pausedScan && next.pending.length > 0) {
+          head = next.pending.shift()!;
+          this.waitingOpens -= 1;
+          next.inFlightHead = head;
+        }
+        await this.options.serial(() => this.processOpenSlice(next, head));
         continue;
       }
       if (this.delivered !== undefined && this.wanted <= this.delivered.revision) return;
@@ -929,8 +1020,8 @@ export class ReplicaDeliveryEngine {
     parts.forEach((part, index) => deferred.outbox.push({ payload: part, revision: index === parts.length - 1 ? revision : 0 }));
   }
 
-  private socketPayload(connection: Connection, work: SocketWork): ReplicaDelivery {
-    return this.payload([], { [connection.id]: { ...work, subscriptionEpoch: connection.epoch } as ScopedSocketWork });
+  private socketPayload(connection: Connection, work: SocketWork, binary?: readonly Uint8Array[]): ReplicaDelivery {
+    return this.payload([], { [connection.id]: { ...work, subscriptionEpoch: connection.epoch } as ScopedSocketWork }, undefined, undefined, binary);
   }
 
   /**
@@ -953,16 +1044,323 @@ export class ReplicaDeliveryEngine {
     this.post(connection, work);
   }
 
-  /** Round robin over connections with pending opens (one open per turn, as Rust pages one subscription per turn). */
-  private nextOpen(): { connection: Connection; request: OpenRequest } | undefined {
-    const ids = [...this.connections.keys()].filter((id) => { const c = this.connections.get(id)!; return c.pending.length && !this.paused(c.host) && !this.behind.has(c.host); }).sort(byId);
+  /** Round robin over connections with pending opens, paused scans, or ready bootstrap completions. */
+  private nextOpenConnection(): Connection | undefined {
+    const ids: string[] = [];
+    const iter = this.connections.keys();
+    for (;;) {
+      const next = iter.next();
+      if (next.done) break;
+      const id = next.value;
+      const c = this.connections.get(id)!;
+      if (this.paused(c.host) || this.behind.has(c.host)) continue;
+      if (c.pending.length > 0 || c.pausedScan !== undefined || this.hasReadyBootstrap(c)) ids.push(id);
+    }
     if (!ids.length) return undefined;
-    const id = ids.find((candidate) => this.lastOpened === undefined || candidate > this.lastOpened) ?? ids[0]!;
-    this.lastOpened = id;
-    const connection = this.connections.get(id)!;
-    const request = connection.pending.shift()!;
-    this.waitingOpens -= 1;
-    return { connection, request };
+    ids.sort(byId);
+    let chosen = ids[0]!;
+    if (this.lastOpened !== undefined) {
+      for (let i = 0; i < ids.length; i++) {
+        if (ids[i]! > this.lastOpened) { chosen = ids[i]!; break; }
+      }
+    }
+    this.lastOpened = chosen;
+    return this.connections.get(chosen);
+  }
+
+  private hasReadyBootstrap(connection: Connection): boolean {
+    if (connection.bootstraps.size === 0) return false;
+    const iter = connection.bootstraps.values();
+    for (;;) {
+      const next = iter.next();
+      if (next.done) break;
+      const track = next.value;
+      if (track.remaining === 0 && !track.hasMore) return true;
+    }
+    return false;
+  }
+
+  private cohortRemaining(connection: Connection): boolean {
+    return connection.pending.length > 0 || connection.inFlightHead !== undefined || connection.pausedScan !== undefined;
+  }
+
+  /**
+   * DOD #3: processes one cooperative cohort slice of `connection`'s pending opens inside ONE
+   * `this.options.read(...)` turn (1 `readClock`, 1 `members` visibility lookup, batched `acl.ensure`,
+   * inline `snapshotCache`), yielding cleanly between slices so interactive reducers never starve.
+   */
+  private async processOpenSlice(connection: Connection, dequeuedHead?: OpenRequest): Promise<void> {
+    const head = dequeuedHead && connection.inFlightHead === dequeuedHead ? dequeuedHead : undefined;
+    if (connection.inFlightHead === dequeuedHead) connection.inFlightHead = undefined;
+    if (this.connections.get(connection.id) !== connection) return;
+    if (head) {
+      connection.pending.unshift(head);
+      this.waitingOpens += 1;
+    }
+    // Drop a paused scan whose initial request was superseded or closed.
+    if (connection.pausedScan) {
+      const ref = connection.pausedScan.request.initial;
+      if (ref && !connection.initials.has(ref.generation)) {
+        const bid = connection.pausedScan.request.bootstrapId;
+        connection.pausedScan = undefined;
+        if (bid !== undefined) {
+          const track = connection.bootstraps.get(bid);
+          if (track && track.remaining > 0) track.remaining -= 1;
+        }
+      }
+    }
+    if (this.delivered === undefined || this.wanted > this.delivered.revision) {
+      await this.deliverCommits();
+    }
+    if (this.connections.get(connection.id) !== connection || this.behind.has(connection.host) || this.paused(connection.host)) return;
+
+    const runSlice = () => {
+      const pendingBefore = connection.pending.length;
+      return this.options.read((db) => {
+        const res = runCohortSlice(db, {
+          session: connection.session,
+          module: this.options.module(),
+          sumNegotiated: connection.negotiated.setDigest,
+          paged: connection.negotiated.snapshotPages && !connection.negotiated.nativeRows,
+          packedBootstrap: connection.negotiated.packedPages === true && connection.negotiated.bulkBootstrap === true,
+          scope: connection.scope,
+          visibilityScope: connection.visibilityScope,
+          registry: this.registry,
+          delivered: this.delivered,
+          pending: connection.pending,
+          paused: connection.pausedScan,
+          nextTableId: (bootstrapId) => {
+            const track = connection.bootstraps.get(bootstrapId);
+            if (!track) return 0;
+            const id = track.nextTableId;
+            track.nextTableId = (track.nextTableId + 1) & 0xffff;
+            return id;
+          },
+          sliceRows: this.options.bootstrapSliceRows ?? BOOTSTRAP_SLICE_ROWS,
+          sliceBytes: this.options.bootstrapSliceBytes ?? BOOTSTRAP_SLICE_BYTES,
+          sliceMaxOpens: BOOTSTRAP_SLICE_MAX_OPENS,
+        });
+        return { res, delta: connection.pending.length - pendingBefore };
+      });
+    };
+
+    let turn = await runSlice();
+    this.waitingOpens += turn.delta;
+    if (turn.res.kind === "needsCommitDelivery") {
+      await this.deliverCommits();
+      if (this.connections.get(connection.id) !== connection || this.behind.has(connection.host) || this.paused(connection.host)) return;
+      turn = await runSlice();
+      this.waitingOpens += turn.delta;
+      if (turn.res.kind === "needsCommitDelivery") return;
+    }
+
+    if (turn.res.kind === "fallbackAtomic") {
+      connection.pausedScan = undefined;
+      await this.processOpen(connection, turn.res.request);
+      if (this.connections.get(connection.id) === connection && this.delivered) {
+        this.flushCompletedBootstraps(connection, { epoch: this.delivered.epoch, revision: this.delivered.revision });
+      }
+      return;
+    }
+
+    const slice = turn.res;
+    this.stats.bootstrapSlices += 1;
+    this.stats.bootstrapClockReads += slice.stats.clockReads;
+    this.stats.bootstrapMemberReads += slice.stats.memberReads;
+    connection.pausedScan = slice.paused;
+
+    const completed = slice.completed;
+    for (let i = 0; i < completed.length; i++) {
+      const item = completed[i]!;
+      const isLast = i === completed.length - 1 && !slice.twoPass && !this.cohortRemaining(connection);
+      this.finishCompletedOpen(connection, item, isLast);
+      if (this.connections.get(connection.id) !== connection) return;
+    }
+
+    if (slice.twoPass) {
+      await this.finishTwoPassOpen(connection, slice.twoPass);
+      if (this.connections.get(connection.id) !== connection) return;
+    }
+
+    this.flushCompletedBootstraps(connection, { epoch: slice.clock.epoch, revision: slice.clock.revision });
+  }
+
+  private finishCompletedOpen(connection: Connection, item: CompletedOpen, isLastOfCohort: boolean): void {
+    const request = item.request;
+    this.stats.opens += 1;
+    this.stats.statements += item.progress.statements;
+    this.stats.rowsRead += item.progress.rowsRead;
+    const seen = this.openRows.get(request.path);
+    this.openRows.set(request.path, seen === undefined ? item.progress.rowsRead : 0.7 * seen + 0.3 * item.progress.rowsRead);
+    this.recordBootstrapOutcome(connection, request, item.subscription !== undefined, item.binaryBytes, item.packedTable);
+
+    const current = this.connections.get(connection.id) === connection && (!request.initial || connection.initials.has(request.initial.generation));
+    if (!current) return;
+
+    const opened: Record<string, string> = {};
+    if (item.subscription) {
+      connection.subscriptions.set(item.subscription.id, item.subscription);
+      this.options.activity?.();
+      connection.tokens.delete(item.subscription.id);
+      opened[item.subscription.id] = item.subscription.path;
+    }
+
+    const ops = item.ops;
+    const binary = item.binary.length > 0 ? item.binary : undefined;
+    if (isLastOfCohort && connection.openingCohort && this.hasMixedEpochs(connection)) {
+      ops.push(["x"]);
+      this.post(connection, { ops: ops.splice(0), ...(request.initial ? { initialScope: request.initial } : {}) }, binary);
+      this.drop(connection);
+      this.connections.delete(connection.id);
+      return;
+    }
+
+    const bootstrap = isLastOfCohort ? this.takeBootstrapWatermark(connection) : undefined;
+    const initialCompletions = this.collectInitialCompletions(request.initial, ops);
+    let allAccepted = initialCompletions.length > 0;
+    for (let i = 0; i < initialCompletions.length; i++) {
+      if (initialCompletions[i]!.outcome !== "accepted") { allAccepted = false; break; }
+    }
+    const certified = !request.initial || allAccepted;
+    if (bootstrap && certified) ops.push(bootstrap);
+    const after: SocketWork | undefined = bootstrap && !certified ? { ops: [bootstrap] } : undefined;
+    const last: SocketWork = {
+      ops: ops.splice(0),
+      initialCompletions,
+      ...(request.initial ? { initialScope: request.initial } : {}),
+      ...(item.subscription ? { opened } : { removed: [request.id] }),
+    };
+    this.postOrDefer(connection, last, after, binary);
+  }
+
+  private async finishTwoPassOpen(connection: Connection, twoPass: TwoPassCold): Promise<void> {
+    const request = twoPass.request;
+    const ops: SocketOp[] = [];
+    const current = () => this.connections.get(connection.id) === connection && (!request.initial || connection.initials.has(request.initial.generation));
+    const flush = async () => {
+      if (!ops.length || !current()) return;
+      await this.postWhenRoom(connection, { ops: ops.splice(0), ...(request.initial ? { initialScope: request.initial } : {}) });
+    };
+    let subscription: Subscription | undefined;
+    try {
+      subscription = await finishTwoPassCold(twoPass, {
+        read: this.options.read,
+        scope: connection.scope,
+        visibilityScope: connection.visibilityScope,
+        emit: (frames) => { for (let i = 0; i < frames.length; i++) ops.push(["f", frames[i]!]); },
+        drain: async () => { await flush(); await this.options.outlet.idle(connection.host); },
+      });
+    } catch (error) {
+      ops.push(["f", errorFrame(request.id, request.path, error instanceof Error ? error.message : String(error))]);
+    }
+    this.finishCompletedOpen(
+      connection,
+      { request, subscription, ops, binary: [], progress: twoPass.progress, binaryBytes: 0, packedTable: false },
+      !this.cohortRemaining(connection),
+    );
+  }
+
+  private hasMixedEpochs(connection: Connection): boolean {
+    let first: string | undefined;
+    const subIter = connection.subscriptions.values();
+    for (;;) {
+      const next = subIter.next();
+      if (next.done) break;
+      const epoch = next.value.cursor.epoch;
+      if (first === undefined) first = epoch;
+      else if (epoch !== first) return true;
+    }
+    const liveEpochs = this.options.live?.epochs(connection.id);
+    if (liveEpochs) {
+      for (let i = 0; i < liveEpochs.length; i++) {
+        const epoch = liveEpochs[i]!;
+        if (first === undefined) first = epoch;
+        else if (epoch !== first) return true;
+      }
+    }
+    return false;
+  }
+
+  private takeBootstrapWatermark(connection: Connection): SocketOp | undefined {
+    if (!connection.openingCohort || this.cohortRemaining(connection)) return undefined;
+    let minRev = Number.POSITIVE_INFINITY;
+    let count = 0;
+    const iter = connection.subscriptions.values();
+    for (;;) {
+      const next = iter.next();
+      if (next.done) break;
+      count += 1;
+      const rev = next.value.cursor.revision;
+      if (rev < minRev) minRev = rev;
+    }
+    if (count > 0 && minRev >= connection.sentRevision) {
+      connection.sentRevision = minRev;
+      connection.openingCohort = false;
+      return ["f", watermarkFrame(minRev)];
+    }
+    return undefined;
+  }
+
+  private collectInitialCompletions(ref: InitialRequestRef | undefined, ops: readonly SocketOp[]): InitialCompletion[] {
+    if (!ref) return [];
+    const out: InitialCompletion[] = [];
+    for (let i = 0; i < ops.length; i++) {
+      const c = initialCompletion(ref, ops[i]!, i);
+      if (c) out.push(c);
+    }
+    return out;
+  }
+
+  private postOrDefer(connection: Connection, last: SocketWork, after?: SocketWork, binary?: readonly Uint8Array[]): void {
+    const outlet = this.options.outlet;
+    const payload = this.socketPayload(connection, last, binary);
+    if (outlet.admits && !this.paused(connection.host) && (this.behind.has(connection.host) || !outlet.admits(connection.host, payload))) {
+      const deferred = this.defer(connection.host, this.delivered?.revision ?? 0);
+      this.queueDeferred(deferred, payload, 0);
+      if (after) this.queueDeferred(deferred, this.socketPayload(connection, after), 0);
+      return;
+    }
+    this.post(connection, last, binary);
+    if (after) this.post(connection, after);
+  }
+
+  private recordBootstrapOutcome(connection: Connection, request: OpenRequest, opened: boolean, binaryBytes: number, packedTable: boolean): void {
+    if (request.bootstrapId === undefined) return;
+    const track = connection.bootstraps.get(request.bootstrapId);
+    if (!track) return;
+    if (track.remaining > 0) track.remaining -= 1;
+    if (opened) track.opened += 1;
+    else track.errors += 1;
+    track.binaryBytes += binaryBytes;
+    if (packedTable) track.tables += 1;
+  }
+
+  private flushCompletedBootstraps(connection: Connection, cursor: { readonly epoch: string; readonly revision: number }): void {
+    if (connection.bootstraps.size === 0) return;
+    const doneIds: string[] = [];
+    const ops: SocketOp[] = [];
+    const iter = connection.bootstraps.values();
+    for (;;) {
+      const next = iter.next();
+      if (next.done) break;
+      const track = next.value;
+      if (track.remaining > 0 || track.hasMore) continue;
+      doneIds.push(track.id);
+      ops.push([
+        "f",
+        bootstrapCompleteFrame({
+          id: track.id,
+          cursor,
+          opened: track.opened,
+          errors: track.errors,
+          packed: track.packed,
+          tables: track.tables,
+          binaryBytes: track.binaryBytes,
+        }),
+      ]);
+    }
+    for (let i = 0; i < doneIds.length; i++) connection.bootstraps.delete(doneIds[i]!);
+    if (ops.length > 0) this.postOrDefer(connection, { ops });
   }
 
   private async processOpen(connection: Connection, request: OpenRequest): Promise<void> {
@@ -1011,6 +1409,7 @@ export class ReplicaDeliveryEngine {
     this.stats.rowsRead += progress.rowsRead;
     const seen = this.openRows.get(request.path);
     this.openRows.set(request.path, seen === undefined ? progress.rowsRead : 0.7 * seen + 0.3 * progress.rowsRead);
+    this.recordBootstrapOutcome(connection, request, subscription !== undefined, 0, false);
     if (!current()) return;
     const opened: Record<string, string> = {};
     if (subscription) {
@@ -1232,16 +1631,16 @@ export class ReplicaDeliveryEngine {
     }
   }
 
-  private payload(shared: readonly string[], sockets: Record<string, SocketWork>, watermark?: number, membership?: ReplicaDelivery["membership"]): ReplicaDelivery {
+  private payload(shared: readonly string[], sockets: Record<string, SocketWork>, watermark?: number, membership?: ReplicaDelivery["membership"], binary?: readonly Uint8Array[]): ReplicaDelivery {
     return {
-      v: REPLICA_DELIVERY_VERSION, instance: this.instance, scopeFence: 1, shared, sockets,
+      v: REPLICA_DELIVERY_VERSION, instance: this.instance, scopeFence: 1, shared, ...(binary && binary.length ? { binary } : {}), sockets,
       ...(watermark !== undefined ? { watermark } : {}), ...(membership ? { membership } : {}),
     };
   }
 
   /** Work for one socket outside a commit (opens, refusals). */
-  private post(connection: Connection, work: SocketWork): void {
-    void this.send(connection.host, this.payload([], { [connection.id]: { ...work, subscriptionEpoch: connection.epoch } as ScopedSocketWork }), 0);
+  private post(connection: Connection, work: SocketWork, binary?: readonly Uint8Array[]): void {
+    void this.send(connection.host, this.payload([], { [connection.id]: { ...work, subscriptionEpoch: connection.epoch } as ScopedSocketWork }, undefined, undefined, binary), 0);
   }
 
   /**

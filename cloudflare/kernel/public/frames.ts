@@ -18,7 +18,8 @@ export function frameCost(frame: ClientFrame, nativeRows: boolean): number {
   switch (frame.type) {
     case "reducer.callMany": return Math.max(1, frame.calls.length);
     case "query.subscribeMany": return Math.max(1, frame.subscribes.length);
-    case "replica.openMany": return Math.max(1, frame.opens.length);
+    case "replica.openMany":
+    case "replica.bootstrap": return Math.max(1, frame.opens.length);
     case "replica.snapshotAck": return nativeRows ? 0 : 1;
     default: return 1;
   }
@@ -32,6 +33,7 @@ export function runsTenantCode(frame: ClientFrame): boolean {
     case "query.subscribeMany":
     case "replica.open":
     case "replica.openMany":
+    case "replica.bootstrap":
     case "reducer.call":
     case "action.call":
       return true;
@@ -50,7 +52,8 @@ export function refusedFrameErrors(frame: ClientFrame, error: string): string[] 
     case "reducer.callMany": return frame.calls.map(c => frames.reducerError(c.id, c.path, error, "rejected"));
     case "query.subscribeMany": return frame.subscribes.map(s => frames.queryError(s.id, s.path, error));
     case "replica.open": return [frames.replicaError(frame.id, frame.path, error)];
-    case "replica.openMany": return frame.opens.map(o => frames.replicaError(o.id, o.path, error));
+    case "replica.openMany":
+    case "replica.bootstrap": return frame.opens.map(o => frames.replicaError(o.id, o.path, error));
     case "action.call": return [frames.actionError(frame.id, frame.path, error)];
     // The catch-all keeps the id `public-rate-limit` in `public_admission_errors` too: that rewrite
     // replaces only the text of every `AuthError` (lib.rs:3919-3934).

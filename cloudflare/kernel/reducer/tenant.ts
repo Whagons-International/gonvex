@@ -248,7 +248,8 @@ export class KernelTenant {
       case "query.subscribe": return [sessionFrames.queryError(frame.id, frame.path, NOT_IMPLEMENTED)];
       case "action.call": return [sessionFrames.actionError(frame.id, frame.path, NOT_IMPLEMENTED, frame.trace)];
       case "replica.open": return [sessionFrames.replicaError(frame.id, frame.path, NOT_IMPLEMENTED)];
-      case "replica.openMany": return frame.opens.map((o) => sessionFrames.replicaError(o.id, o.path, NOT_IMPLEMENTED));
+      case "replica.openMany":
+      case "replica.bootstrap": return frame.opens.map((o) => sessionFrames.replicaError(o.id, o.path, NOT_IMPLEMENTED));
       case "presence.subscribe": return [sessionFrames.presenceError(frame.id, NOT_IMPLEMENTED)];
       default: return [];
     }

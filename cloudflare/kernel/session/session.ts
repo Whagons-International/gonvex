@@ -302,6 +302,7 @@ export class Session {
     this.timers = options.timers ?? { later: (ms, fn) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); } };
     this.delivery = new SocketDelivery({
       send: (text) => { const before = this.sinkSequence; this.send(text); return this.sinkSequence > before && !this.closed; },
+      sendBinary: (bytes) => this.sendBinary(bytes),
       sendRaw: (text) => this.sendRaw(text),
       end: () => this.close(CLOSE.failed),
       envelope: () => {
@@ -628,7 +629,8 @@ export class Session {
         }
         return this.send(frames.replicaError(frame.id, frame.path, UNAUTHENTICATED.replica));
       case "replica.openMany":
-        if (frame.opens.length > LIMITS.openMany) return this.send(frames.replicaError("", undefined, `replica batch cannot contain more than ${LIMITS.openMany} opens`));
+      case "replica.bootstrap":
+        if (frame.opens.length > LIMITS.openMany) return this.send(frames.replicaError(frame.type === "replica.bootstrap" ? frame.id : "", undefined, `replica batch cannot contain more than ${LIMITS.openMany} opens`));
         if (tenant) {
           const initials: InitialRequestRef[] = [], opens: typeof frame.opens[number][] = [];
           // X16: each open changes the recovery record; one write covers the whole frame (was one per open,
@@ -645,6 +647,9 @@ export class Session {
           if (this.hooks.batchPersists) this.hooks.batchPersists(register); else register();
           if (this.closed || (frame.opens.length && !opens.length)) return;
           return this.forwardOpens({ ...frame, opens }, initials);
+        }
+        if (frame.type === "replica.bootstrap" && frame.opens.length === 0) {
+          return this.send(frames.replicaError(frame.id, undefined, UNAUTHENTICATED.replica));
         }
         for (const open of frame.opens) this.send(frames.replicaError(open.id, open.path, UNAUTHENTICATED.replica));
         return;
@@ -684,8 +689,9 @@ export class Session {
    * nothing waits for good, and the client sees no error, only a later snapshot. A tenant with the flag off never
    * answers busy, so this is one dispatch as before.
    */
-  private async forwardOpens(first: Extract<ClientFrame, { type: "replica.open" | "replica.openMany" }>, initials: readonly InitialRequestRef[]): Promise<void> {
-    let frame: Extract<ClientFrame, { type: "replica.open" | "replica.openMany" }> = first, refs = initials;
+  private async forwardOpens(first: Extract<ClientFrame, { type: "replica.open" | "replica.openMany" | "replica.bootstrap" }>, initials: readonly InitialRequestRef[]): Promise<void> {
+    let frame: Extract<ClientFrame, { type: "replica.open" | "replica.openMany" | "replica.bootstrap" }> = first, refs = initials;
+    const bootstrapId = first.type === "replica.bootstrap" ? first.id : undefined;
     const epoch = this.record.subscriptionEpoch ?? 0;
     let deadline: number | undefined; // the first refusal + BUSY_MAX_WAIT_MS
     for (let attempt = 0; ; attempt++) {
@@ -707,7 +713,7 @@ export class Session {
       await new Promise<void>((resolve) => { this.timers.later(wait, resolve); });
       // A subscription reset meanwhile (re-auth, discard) cleared these opens with every other; the client reopens.
       if (this.closed || (this.record.subscriptionEpoch ?? 0) !== epoch || !this.record.tenant) return;
-      frame = { type: "replica.openMany", opens };
+      frame = bootstrapId !== undefined ? { type: "replica.bootstrap", id: bootstrapId, opens } : { type: "replica.openMany", opens };
       refs = kept;
     }
   }
@@ -1262,6 +1268,7 @@ export class Session {
     record.negotiated = negotiate(frame.capabilities, this.ready.presence, {
       packedPages: this.ready.packedPages,
       edgeSessionToken: this.ready.edgeSessionToken,
+      bulkBootstrap: this.ready.bulkBootstrap,
     });
     this.delivery.authenticated(record.negotiated.batchFrames);
     // lib.rs:2932 `telemetry_device = device.clone()` (K15), kept only while it fits the attachment comfortably.
@@ -1586,6 +1593,22 @@ export class Session {
     this.sinkSequence++;
     if (seq > this.record.sentRevision) this.record.sentRevision = seq;
     if (seq > (this.record.watermark ?? 0)) this.record.watermark = seq;
+    this.record.livenessAt = this.lastOutboundAt;
+    return true;
+  }
+
+  /** DOD #3: sends a binary WLP1 frame on the ordered replica delivery channel (`["b", idx]`). */
+  private sendBinary(bytes: Uint8Array): boolean {
+    if (this.closed || !this.sink.sendBinary) return false;
+    if (bytes.byteLength >= LIMITS.maxOutboundBytes) {
+      console.error(`session: refusing to send a ${bytes.byteLength}-byte binary frame over the platform's outbound limit`);
+      this.close({ code: 1011, reason: "frame exceeds the outbound limit" });
+      return false;
+    }
+    if (this.delivery?.batcher.hasOpen) this.delivery.batcher.flush();
+    this.lastOutboundAt = this.now();
+    this.sink.sendBinary(bytes);
+    this.sinkSequence++;
     this.record.livenessAt = this.lastOutboundAt;
     return true;
   }

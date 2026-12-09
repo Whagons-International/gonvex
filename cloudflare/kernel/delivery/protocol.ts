@@ -80,6 +80,8 @@ export type SocketOp =
   | readonly ["d", string, string, number, string]
   /** A ready item: subscription id, stream token, the frame addressed to the token. */
   | readonly ["r", string, string, string]
+  /** A pre-encoded WLP1 binary frame message (`binary[index]`), sent raw over WebSocket. */
+  | readonly ["b", number]
   /** End the connection (Rust returns from the socket loop: subscriptions of two database epochs). */
   | readonly ["x"];
 
@@ -158,11 +160,12 @@ export function initialDeliveryOnly(payload:ReplicaDelivery):boolean {
     if(work.watermark!==undefined&&!progress)return false;
     return work.ops.every((op,index)=>{
       if(op[0]==='x')return true;
+      if(op[0]==='b')return scope.kind==='replica'&&payload.binary?.[op[1]] instanceof Uint8Array;
       const text=op[0]==='f'?op[1]:op[0]==='r'?op[3]:op[0]==='i'?payload.shared[op[1]]:payload.shared[op[3]];
       if(typeof text!=='string')return false;
       const fields=initialFrameFields(text),type=fields.type;
       if(type==='replica.watermark')return scope.kind==='replica'&&progress&&work.initialCompletions!.every(c=>c.outcome==='accepted'&&c.opIndex<index);
-      const allowed=scope.kind==='query'?['query.result','query.progress','query.error']:['replica.snapshot','replica.snapshotPage','replica.delta','replica.ready','replica.needHashes','replica.error'];
+      const allowed=scope.kind==='query'?['query.result','query.progress','query.error']:['replica.snapshot','replica.snapshotPage','replica.bootstrapTable','replica.delta','replica.ready','replica.needHashes','replica.error'];
       if(!type||!allowed.includes(type))return false;
       const id=op[0]==='r'||op[0]==='d'?op[1]:fields.id;
       return id===scope.id&&fields.path===scope.path&&(type!=='query.result'||fields.reason==='initial'||fields.reason==='reconnect');
@@ -203,6 +206,8 @@ export interface ReplicaDelivery {
   /** 0061: sender understands the server-only empty-work restart fence. */
   readonly scopeFence?: 1;
   readonly shared: readonly string[];
+  /** Optional pre-encoded WLP1 binary frame messages referenced by `["b", index]` ops. */
+  readonly binary?: readonly Uint8Array[];
   /** Work per connection id. */
   readonly sockets: Readonly<Record<string, SocketWork>>;
   /** A commit's watermark for every other socket of the tenant on the holder. */
