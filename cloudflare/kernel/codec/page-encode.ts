@@ -434,6 +434,7 @@ export function encodeSqlCursor(
   cols: readonly PageCol[],
   cursor: RawSqlCursor,
   pageRows = PAGE_ROWS_MAX,
+  filterRow?: (row: readonly SqlStorageValue[]) => boolean,
 ): EncodedCursorResult {
   if (pageRows < 1 || pageRows > PAGE_ROWS_MAX) {
     throw new RangeError(`pageRows must be in 1..${PAGE_ROWS_MAX}`);
@@ -445,6 +446,7 @@ export function encodeSqlCursor(
   for (;;) {
     const next = iter.next();
     if (next.done) break;
+    if (filterRow !== undefined && !filterRow(next.value)) continue;
     batch.push(next.value);
     totalRows++;
     if (batch.length === pageRows) {

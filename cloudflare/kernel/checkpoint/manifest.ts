@@ -5,7 +5,28 @@ export const CHECKPOINT_SCHEMA_VERSION = 1 as const;
 export const CHECKPOINT_CONTENT_TYPE_FRAMES = "application/x-wl-frames";
 export const CHECKPOINT_CONTENT_TYPE_JSON = "application/json; charset=utf-8";
 export const CHECKPOINT_CACHE_IMMUTABLE = "public, max-age=31536000, immutable";
+export const CHECKPOINT_CACHE_IMMUTABLE_PRIVATE = "private, max-age=31536000, immutable";
 export const CHECKPOINT_CACHE_LATEST = "private, max-age=5";
+
+/**
+ * Visibility partition scope for an immutable R2 WLP1 checkpoint:
+ * - `"public"`: tables with `where.operator === "public"`, safe for every admitted tenant member.
+ * - `"admin"`: tables restricted to authoritative admin principals.
+ * - `"class-<id>"`: pre-filtered tables for a specific compiled visibility class hash.
+ */
+export type CheckpointScope = "public" | "admin" | `class-${string}`;
+
+const SAFE_CLASS_SCOPE_RE = /^class-[A-Za-z0-9_-]{1,64}$/;
+
+export function isValidCheckpointScope(scope: string): scope is CheckpointScope {
+  return scope === "public" || scope === "admin" || SAFE_CLASS_SCOPE_RE.test(scope);
+}
+
+function assertScope(scope: CheckpointScope): void {
+  if (!isValidCheckpointScope(scope)) {
+    throw new RangeError(`invalid checkpoint scope: ${String(scope)}`);
+  }
+}
 
 export interface CheckpointHttpMetadata {
   readonly contentType?: string;
@@ -16,6 +37,7 @@ export interface CheckpointObjectMeta {
   readonly key: string;
   readonly size: number;
   readonly etag: string;
+  readonly customMetadata?: Readonly<Record<string, string>>;
 }
 
 export interface CheckpointObjectBody extends CheckpointObjectMeta {
@@ -39,7 +61,10 @@ export interface CheckpointBucket {
   put(
     key: string,
     value: Uint8Array | ArrayBuffer | string,
-    options?: { readonly httpMetadata?: CheckpointHttpMetadata },
+    options?: {
+      readonly httpMetadata?: CheckpointHttpMetadata;
+      readonly customMetadata?: Record<string, string>;
+    },
   ): Promise<CheckpointObjectMeta | null>;
   get(key: string): Promise<CheckpointObjectBody | null>;
   head(key: string): Promise<CheckpointObjectMeta | null>;
@@ -63,12 +88,14 @@ export interface CheckpointTableManifest {
   readonly totalRows: number;
   readonly totalBytes: number;
   readonly pages: readonly CheckpointPageRef[];
+  readonly scope?: CheckpointScope;
 }
 
-/** Immutable manifest written once per `(tenantId, epoch, seq)` checkpoint run. */
+/** Immutable manifest written once per `(tenantId, [scope,] epoch, seq)` checkpoint run. */
 export interface CheckpointManifest {
   readonly v: typeof CHECKPOINT_SCHEMA_VERSION;
   readonly tenantId: string;
+  readonly scope?: CheckpointScope;
   readonly epoch: number;
   readonly seq: number;
   readonly createdAtMs: number;
@@ -83,6 +110,7 @@ export interface CheckpointManifest {
 export interface CheckpointLatestPointer {
   readonly v: typeof CHECKPOINT_SCHEMA_VERSION;
   readonly tenantId: string;
+  readonly scope?: CheckpointScope;
   readonly epoch: number;
   readonly seq: number;
   readonly manifestKey: string;
@@ -117,16 +145,22 @@ function assertNonNegInt(label: string, value: number): void {
   }
 }
 
-export function checkpointPrefix(tenantId: string): string {
+export function checkpointPrefix(tenantId: string, scope?: CheckpointScope): string {
   assertTenant(tenantId);
-  return `checkpoints/${tenantId}/`;
+  if (scope === undefined) return `checkpoints/${tenantId}/`;
+  assertScope(scope);
+  return `checkpoints/${tenantId}/scopes/${scope}/`;
 }
 
-export function checkpointRunPrefix(tenantId: string, epoch: number, seq: number): string {
-  assertTenant(tenantId);
+export function checkpointRunPrefix(
+  tenantId: string,
+  epoch: number,
+  seq: number,
+  scope?: CheckpointScope,
+): string {
   assertNonNegInt("epoch", epoch);
   assertNonNegInt("seq", seq);
-  return `checkpoints/${tenantId}/${epoch}/${seq}/`;
+  return `${checkpointPrefix(tenantId, scope)}${epoch}/${seq}/`;
 }
 
 export function checkpointPageKey(
@@ -135,18 +169,24 @@ export function checkpointPageKey(
   seq: number,
   tbl: number,
   page: number,
+  scope?: CheckpointScope,
 ): string {
   assertNonNegInt("tbl", tbl);
   assertNonNegInt("page", page);
-  return `${checkpointRunPrefix(tenantId, epoch, seq)}${tbl}-${page}.wlp1`;
+  return `${checkpointRunPrefix(tenantId, epoch, seq, scope)}${tbl}-${page}.wlp1`;
 }
 
-export function checkpointManifestKey(tenantId: string, epoch: number, seq: number): string {
-  return `${checkpointRunPrefix(tenantId, epoch, seq)}manifest.json`;
+export function checkpointManifestKey(
+  tenantId: string,
+  epoch: number,
+  seq: number,
+  scope?: CheckpointScope,
+): string {
+  return `${checkpointRunPrefix(tenantId, epoch, seq, scope)}manifest.json`;
 }
 
-export function checkpointLatestKey(tenantId: string): string {
-  return `${checkpointPrefix(tenantId)}latest.json`;
+export function checkpointLatestKey(tenantId: string, scope?: CheckpointScope): string {
+  return `${checkpointPrefix(tenantId, scope)}latest.json`;
 }
 
 export function serializeManifest(manifest: CheckpointManifest): string {
@@ -202,12 +242,13 @@ export async function pruneOldCheckpoints(
   bucket: CheckpointBucket,
   tenantId: string,
   retainCount: number,
+  scope?: CheckpointScope,
 ): Promise<PruneCheckpointsResult> {
   if (!Number.isInteger(retainCount) || retainCount < 1) {
     throw new RangeError(`retainCount must be an integer >= 1 (got ${String(retainCount)})`);
   }
-  const prefix = checkpointPrefix(tenantId);
-  const latestKey = checkpointLatestKey(tenantId);
+  const prefix = checkpointPrefix(tenantId, scope);
+  const latestKey = checkpointLatestKey(tenantId, scope);
   const groups = new Map<string, RunGroup>();
   const groupList: RunGroup[] = [];
 

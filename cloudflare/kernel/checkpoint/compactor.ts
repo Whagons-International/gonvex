@@ -13,6 +13,7 @@ import {
 import { readTxSeq } from "../tx-log/index";
 import {
   CHECKPOINT_CACHE_IMMUTABLE,
+  CHECKPOINT_CACHE_IMMUTABLE_PRIVATE,
   CHECKPOINT_CACHE_LATEST,
   CHECKPOINT_CONTENT_TYPE_FRAMES,
   CHECKPOINT_CONTENT_TYPE_JSON,
@@ -27,6 +28,7 @@ import {
   type CheckpointLatestPointer,
   type CheckpointManifest,
   type CheckpointPageRef,
+  type CheckpointScope,
   type CheckpointTableManifest,
 } from "./manifest";
 
@@ -49,6 +51,19 @@ export interface CheckpointTableSpec {
   /** Optional SQL filter predicate without leading `WHERE` (e.g. `deleted = 0`). */
   readonly whereSql?: string;
   readonly cols: readonly PageCol[];
+  /**
+   * Visibility partition scope (`"public"`, `"admin"`, or `"class-<hash>"`).
+   * Tables classified from `VisibilityPlan`s always carry an explicit scope.
+   */
+  readonly scope?: CheckpointScope;
+  /** Optional in-memory row filter applied while streaming cursor rows (e.g. compiled VisibilityClass). */
+  readonly filterRow?: (row: readonly SqlStorageValue[]) => boolean;
+}
+
+export interface CheckpointPartitionResult {
+  readonly scope: CheckpointScope;
+  readonly manifest: CheckpointManifest;
+  readonly latest: CheckpointLatestPointer;
 }
 
 export interface CompactOptions {
@@ -64,6 +79,14 @@ export interface CompactOptions {
   readonly retainCheckpoints?: number;
   /** Wrap each WLP1 page in a `F_PAGE` binary frame so edge serving streams frames verbatim (default true). */
   readonly frameWrap?: boolean;
+  /**
+   * Default scope applied when tables omit `scope`.
+   * Combined with `unscopedKeys: true`, writes legacy unscoped R2 keys tagged with `customMetadata.scope`
+   * so edge serving still enforces visibility authorization.
+   */
+  readonly defaultScope?: CheckpointScope;
+  /** Keep legacy unscoped R2 keys when all tables share `defaultScope`. */
+  readonly unscopedKeys?: boolean;
 }
 
 export interface CompactResult {
@@ -76,6 +99,8 @@ export interface CompactResult {
   readonly pagesUploaded: number;
   readonly bytesUploaded: number;
   readonly prunedKeys: number;
+  /** Per-scope checkpoint manifests and latest pointers when tables are partitioned by visibility scope. */
+  readonly partitions?: Readonly<Record<string, CheckpointPartitionResult>>;
 }
 
 export type CheckpointStorage = Pick<DurableObjectStorage, "sql" | "get" | "put">;
@@ -101,29 +126,28 @@ function scanTableToPages(
   const cur = sql.exec(
     `SELECT ${spec.selectColumnsSql} FROM "${spec.tableName}"${whereClause} ORDER BY rid`,
   );
-  return encodeSqlCursor(spec.tbl, spec.cols, cur, pageRows);
+  return encodeSqlCursor(spec.tbl, spec.cols, cur, pageRows, spec.filterRow);
 }
 
-const IMMUTABLE_FRAME_PUT = {
-  httpMetadata: {
-    contentType: CHECKPOINT_CONTENT_TYPE_FRAMES,
-    cacheControl: CHECKPOINT_CACHE_IMMUTABLE,
-  },
-} as const;
+function putOptionsFor(
+  contentType: string,
+  cacheControl: string,
+  scope?: CheckpointScope,
+): { readonly httpMetadata: { readonly contentType: string; readonly cacheControl: string }; readonly customMetadata?: Record<string, string> } {
+  const httpMetadata = { contentType, cacheControl };
+  return scope === undefined ? { httpMetadata } : { httpMetadata, customMetadata: { scope } };
+}
 
-const IMMUTABLE_JSON_PUT = {
-  httpMetadata: {
-    contentType: CHECKPOINT_CONTENT_TYPE_JSON,
-    cacheControl: CHECKPOINT_CACHE_IMMUTABLE,
-  },
-} as const;
-
-const LATEST_JSON_PUT = {
-  httpMetadata: {
-    contentType: CHECKPOINT_CONTENT_TYPE_JSON,
-    cacheControl: CHECKPOINT_CACHE_LATEST,
-  },
-} as const;
+interface PartitionCompactOut {
+  readonly manifest: CheckpointManifest;
+  readonly latest: CheckpointLatestPointer;
+  readonly manifestKey: string;
+  readonly rowsRead: number;
+  readonly totalRows: number;
+  readonly totalPages: number;
+  readonly totalBytes: number;
+  readonly prunedKeys: number;
+}
 
 const DEFAULT_STATE: CheckpointState = {
   epoch: 1,
@@ -188,14 +212,154 @@ export class CheckpointCompactor {
     const frameWrap = options.frameWrap ?? true;
     const nowMs = options.nowMs ?? Date.now();
     const epoch = state.epoch;
+    const retain = options.retainCheckpoints ?? 3;
+
+    let anyExplicitScope = false;
+    for (let i = 0; i < options.tables.length; i++) {
+      if (options.tables[i]!.scope !== undefined) {
+        anyExplicitScope = true;
+        break;
+      }
+    }
+
+    if (!anyExplicitScope && (options.defaultScope === undefined || options.unscopedKeys === true)) {
+      const tagScope = options.defaultScope;
+      const out = await this.compactPartition(
+        options.tenantId,
+        options.bucket,
+        options.tables,
+        epoch,
+        seq,
+        pageRows,
+        frameWrap,
+        nowMs,
+        retain,
+        undefined,
+        tagScope,
+      );
+      rowsRead += out.rowsRead;
+      const nextState: CheckpointState = {
+        epoch,
+        lastSeq: seq,
+        lastCompactedAtMs: nowMs,
+        lastManifestKey: out.manifestKey,
+        totalRows: out.totalRows,
+        totalBytes: out.totalBytes,
+      };
+      await this.storage.put(CHECKPOINT_STATE_KEY, nextState);
+      return {
+        skipped: false,
+        epoch,
+        seq,
+        manifest: out.manifest,
+        latest: out.latest,
+        rowsRead,
+        pagesUploaded: out.totalPages,
+        bytesUploaded: out.totalBytes,
+        prunedKeys: out.prunedKeys,
+      };
+    }
+
+    // Visibility-partitioned compaction: fail-closed (any table missing scope defaults to defaultScope or "admin").
+    const fallbackScope: CheckpointScope = options.defaultScope ?? "admin";
+    const grouped = new Map<CheckpointScope, CheckpointTableSpec[]>();
+    const scopeOrder: CheckpointScope[] = [];
+    for (let i = 0; i < options.tables.length; i++) {
+      const spec = options.tables[i]!;
+      const scope: CheckpointScope = spec.scope ?? fallbackScope;
+      let list = grouped.get(scope);
+      if (list === undefined) {
+        list = [];
+        grouped.set(scope, list);
+        scopeOrder.push(scope);
+      }
+      list.push(spec);
+    }
+
+    const partitions: Record<string, CheckpointPartitionResult> = {};
+    let totalRows = 0;
+    let totalPages = 0;
+    let totalBytes = 0;
+    let prunedKeys = 0;
+    let primary: PartitionCompactOut | null = null;
+
+    for (let s = 0; s < scopeOrder.length; s++) {
+      const scope = scopeOrder[s]!;
+      const specs = grouped.get(scope)!;
+      const out = await this.compactPartition(
+        options.tenantId,
+        options.bucket,
+        specs,
+        epoch,
+        seq,
+        pageRows,
+        frameWrap,
+        nowMs,
+        retain,
+        scope,
+        scope,
+      );
+      rowsRead += out.rowsRead;
+      totalRows += out.totalRows;
+      totalPages += out.totalPages;
+      totalBytes += out.totalBytes;
+      prunedKeys += out.prunedKeys;
+      partitions[scope] = { scope, manifest: out.manifest, latest: out.latest };
+      if (primary === null || scope === "public") primary = out;
+    }
+
+    const nextState: CheckpointState = {
+      epoch,
+      lastSeq: seq,
+      lastCompactedAtMs: nowMs,
+      lastManifestKey: primary !== null ? primary.manifestKey : state.lastManifestKey,
+      totalRows,
+      totalBytes,
+    };
+    await this.storage.put(CHECKPOINT_STATE_KEY, nextState);
+
+    return {
+      skipped: false,
+      epoch,
+      seq,
+      manifest: primary !== null ? primary.manifest : null,
+      latest: primary !== null ? primary.latest : null,
+      rowsRead,
+      pagesUploaded: totalPages,
+      bytesUploaded: totalBytes,
+      prunedKeys,
+      partitions,
+    };
+  }
+
+  private async compactPartition(
+    tenantId: string,
+    bucket: CheckpointBucket,
+    tables: readonly CheckpointTableSpec[],
+    epoch: number,
+    seq: number,
+    pageRows: number,
+    frameWrap: boolean,
+    nowMs: number,
+    retain: number,
+    keyScope: CheckpointScope | undefined,
+    metaScope: CheckpointScope | undefined,
+  ): Promise<PartitionCompactOut> {
+    const immutableCache = metaScope !== undefined && metaScope !== "public"
+      ? CHECKPOINT_CACHE_IMMUTABLE_PRIVATE
+      : CHECKPOINT_CACHE_IMMUTABLE;
+    const framePut = putOptionsFor(CHECKPOINT_CONTENT_TYPE_FRAMES, immutableCache, metaScope);
+    const jsonPut = putOptionsFor(CHECKPOINT_CONTENT_TYPE_JSON, immutableCache, metaScope);
+    const latestPut = putOptionsFor(CHECKPOINT_CONTENT_TYPE_JSON, CHECKPOINT_CACHE_LATEST, metaScope);
 
     const tableManifests: CheckpointTableManifest[] = [];
+    let rowsRead = 0;
     let totalRows = 0;
     let totalPages = 0;
     let totalBytes = 0;
 
-    for (let t = 0; t < options.tables.length; t++) {
-      const spec = options.tables[t]!;
+    for (let t = 0; t < tables.length; t++) {
+      const spec = tables[t]!;
       const scanned = scanTableToPages(this.storage.sql, spec, pageRows);
       rowsRead += scanned.rowsRead;
 
@@ -211,8 +375,8 @@ export class CheckpointCompactor {
         const pageRowCount = remaining > pageRows ? pageRows : remaining;
         remaining -= pageRowCount;
 
-        const key = checkpointPageKey(options.tenantId, epoch, seq, spec.tbl, p);
-        const putRes = await options.bucket.put(key, payload, IMMUTABLE_FRAME_PUT);
+        const key = checkpointPageKey(tenantId, epoch, seq, spec.tbl, p, keyScope);
+        const putRes = await bucket.put(key, payload, framePut);
         const etag = putRes !== null ? putRes.etag : "";
 
         pageRefs.push({
@@ -232,6 +396,7 @@ export class CheckpointCompactor {
         totalRows: scanned.totalRows,
         totalBytes: tblBytes,
         pages: pageRefs,
+        ...(metaScope !== undefined ? { scope: metaScope } : {}),
       });
       totalRows += scanned.totalRows;
       totalBytes += tblBytes;
@@ -239,7 +404,8 @@ export class CheckpointCompactor {
 
     const manifest: CheckpointManifest = {
       v: CHECKPOINT_SCHEMA_VERSION,
-      tenantId: options.tenantId,
+      tenantId,
+      ...(metaScope !== undefined ? { scope: metaScope } : {}),
       epoch,
       seq,
       createdAtMs: nowMs,
@@ -250,12 +416,13 @@ export class CheckpointCompactor {
       tables: tableManifests,
     };
 
-    const manifestKey = checkpointManifestKey(options.tenantId, epoch, seq);
-    await options.bucket.put(manifestKey, serializeManifest(manifest), IMMUTABLE_JSON_PUT);
+    const manifestKey = checkpointManifestKey(tenantId, epoch, seq, keyScope);
+    await bucket.put(manifestKey, serializeManifest(manifest), jsonPut);
 
     const latest: CheckpointLatestPointer = {
       v: CHECKPOINT_SCHEMA_VERSION,
-      tenantId: options.tenantId,
+      tenantId,
+      ...(metaScope !== undefined ? { scope: metaScope } : {}),
       epoch,
       seq,
       manifestKey,
@@ -266,35 +433,23 @@ export class CheckpointCompactor {
       totalBytes,
     };
 
-    const latestKey = checkpointLatestKey(options.tenantId);
-    await options.bucket.put(latestKey, serializeLatestPointer(latest), LATEST_JSON_PUT);
+    const latestKey = checkpointLatestKey(tenantId, keyScope);
+    await bucket.put(latestKey, serializeLatestPointer(latest), latestPut);
 
-    const nextState: CheckpointState = {
-      epoch,
-      lastSeq: seq,
-      lastCompactedAtMs: nowMs,
-      lastManifestKey: manifestKey,
-      totalRows,
-      totalBytes,
-    };
-    await this.storage.put(CHECKPOINT_STATE_KEY, nextState);
-
-    const retain = options.retainCheckpoints ?? 3;
     let prunedKeys = 0;
     if (retain > 0) {
-      const pruned = await pruneOldCheckpoints(options.bucket, options.tenantId, retain);
+      const pruned = await pruneOldCheckpoints(bucket, tenantId, retain, keyScope);
       prunedKeys = pruned.deletedKeys;
     }
 
     return {
-      skipped: false,
-      epoch,
-      seq,
       manifest,
       latest,
+      manifestKey,
       rowsRead,
-      pagesUploaded: totalPages,
-      bytesUploaded: totalBytes,
+      totalRows,
+      totalPages,
+      totalBytes,
       prunedKeys,
     };
   }

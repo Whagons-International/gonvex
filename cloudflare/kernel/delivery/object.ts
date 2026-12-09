@@ -29,6 +29,8 @@ export abstract class ReplicaTenantObject<E extends ReducerTenantEnv = ReducerTe
   protected liveQueries(): LiveQueries | undefined { return undefined; }
   /** X13g: the tenant gained its first live subscriber (true) or lost its last one (false). */
   protected subscribersChanged(_holding: boolean): void {}
+  /** Phase 2b: true when live WLP1 binary commit delivery is active for `packedPages` sockets. */
+  protected wlp1DeliveryActive(): boolean { return false; }
 
   private cachedModule: { key: string; module: ReplicaModule } | undefined;
   private dataChangedScheduled = false;
@@ -61,6 +63,7 @@ export abstract class ReplicaTenantObject<E extends ReducerTenantEnv = ReducerTe
       activity: () => owner.keepAlive.touch(),
       // #554 (default off): the backlog budget in work units; a gateway that advertised `acceptsBusy` holds the rest.
       backlogUnits: Number((env as { GONVEX_TENANT_BACKLOG_UNITS?: string }).GONVEX_TENANT_BACKLOG_UNITS ?? 0) || 0,
+      wlp1Active: () => owner.wlp1DeliveryActive(),
       // X17m: the attach-time member check (one indexed read per attach).
       currentMember: (memberId) => {
         const row = ctx.storage.sql.exec<MemberRow & Record<string, SqlStorageValue>>(MEMBER_ACCESS_SQL, memberId).toArray()[0];
