@@ -34,8 +34,8 @@ describe("reference integrity port", () => {
         expect(hasStagedReferences(f.sql)).toBe(false);
         f.deferredCheck();
       });
-      // Per staged insert: the edge insert (workspaces) and two target statements.
-      expect(counters.statements).toBeLessThan(1200 * 3 + 50);
+      // Batched page-level flush: O(pages) statements instead of O(rows) per-row statements.
+      expect(counters.statements).toBeLessThan(100);
       expect(f.scalar("SELECT count(*) FROM _gonvex_reference_edges WHERE rule_name='workspace.teams'")).toBe(602);
       expect(f.scalar("SELECT count(*) FROM _gonvex_reference_targets WHERE table_name='teams'")).toBe(1202);
       expect(f.violations()).toBe(1);
@@ -157,6 +157,25 @@ describe("reference integrity port", () => {
       // Nothing above replaced the installed catalog.
       expect(f.catalog().references).toHaveLength(3);
       expect(f.violations()).toBe(1);
+    });
+  });
+
+  it("preserves FK error semantics and same-page delete+reinsert under batched flushing", async () => {
+    await tenant((f) => {
+      // Multi-row batch with one dangling reference must reject at commit without corrupting ledger.
+      f.rejected("INSERT INTO teams VALUES ('t-ok',NULL); INSERT INTO workspaces VALUES ('w-bad','[\"t-ok\",\"t-missing\"]',NULL,NULL)");
+      expect(f.scalar("SELECT count(*) FROM teams WHERE _id='t-ok'")).toBe(0);
+      expect(f.scalar("SELECT count(*) FROM workspaces WHERE _id='w-bad'")).toBe(0);
+
+      // Same-page delete + reinsert of a target preserves owner counts and still enforces referencing edges.
+      f.ok("INSERT INTO teams VALUES ('t-swap',NULL); INSERT INTO workspaces VALUES ('w-swap','[\"t-swap\"]',NULL,NULL)");
+      f.ok("DELETE FROM teams WHERE _id='t-swap'; INSERT INTO teams VALUES ('t-swap',NULL)");
+      expect(f.scalar("SELECT owner_count FROM _gonvex_reference_targets WHERE table_name='teams' AND row_id='t-swap' AND state='live'")).toBe(1);
+      f.rejected("DELETE FROM teams WHERE _id='t-swap'");
+
+      // Multi-row update removing one valid edge and adding a dangling edge must reject.
+      f.rejected("UPDATE workspaces SET teams='[\"t-nonexistent\"]' WHERE _id='w-swap'");
+      expect(f.scalar("SELECT count(*) FROM _gonvex_reference_edges WHERE source_id='w-swap' AND target_id='t-swap'")).toBe(1);
     });
   });
 

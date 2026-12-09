@@ -42,6 +42,7 @@ interface MemEntry {
   bytes: Uint8Array;
   etag: string;
   httpMetadata?: CheckpointHttpMetadata;
+  customMetadata?: Record<string, string>;
 }
 
 class MemoryCheckpointBucket implements CheckpointBucket {
@@ -54,7 +55,10 @@ class MemoryCheckpointBucket implements CheckpointBucket {
   async put(
     key: string,
     value: Uint8Array | ArrayBuffer | string,
-    options?: { readonly httpMetadata?: CheckpointHttpMetadata },
+    options?: {
+      readonly httpMetadata?: CheckpointHttpMetadata;
+      readonly customMetadata?: Record<string, string>;
+    },
   ): Promise<CheckpointObjectMeta> {
     this.putCalls++;
     const bytes = typeof value === "string"
@@ -63,11 +67,14 @@ class MemoryCheckpointBucket implements CheckpointBucket {
         ? value.slice()
         : new Uint8Array(value.slice(0));
     const etag = `etag-${this.etagSeq++}`;
-    const entry: MemEntry = options?.httpMetadata !== undefined
-      ? { bytes, etag, httpMetadata: options.httpMetadata }
-      : { bytes, etag };
+    const entry: MemEntry = {
+      bytes,
+      etag,
+      ...(options?.httpMetadata !== undefined ? { httpMetadata: options.httpMetadata } : {}),
+      ...(options?.customMetadata !== undefined ? { customMetadata: { ...options.customMetadata } } : {}),
+    };
     this.store.set(key, entry);
-    return { key, size: bytes.length, etag };
+    return { key, size: bytes.length, etag, ...(entry.customMetadata ? { customMetadata: entry.customMetadata } : {}) };
   }
 
   async get(key: string): Promise<CheckpointObjectBody | null> {
@@ -79,6 +86,7 @@ class MemoryCheckpointBucket implements CheckpointBucket {
       key,
       size: bytes.length,
       etag: entry.etag,
+      ...(entry.customMetadata !== undefined ? { customMetadata: entry.customMetadata } : {}),
       body: new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(bytes);
@@ -101,7 +109,12 @@ class MemoryCheckpointBucket implements CheckpointBucket {
     this.headCalls++;
     const entry = this.store.get(key);
     if (entry === undefined) return null;
-    return { key, size: entry.bytes.length, etag: entry.etag };
+    return {
+      key,
+      size: entry.bytes.length,
+      etag: entry.etag,
+      ...(entry.customMetadata !== undefined ? { customMetadata: entry.customMetadata } : {}),
+    };
   }
 
   async list(options?: { readonly prefix?: string; readonly limit?: number; readonly cursor?: string }): Promise<CheckpointListResult> {
@@ -481,5 +494,171 @@ describe("kernel/checkpoint (Phase 3 R2 WLP1 checkpoints + zero-DO-wake edge ser
       "checkpoints/tenant_gc/1/4/manifest.json",
       "checkpoints/tenant_gc/latest.json",
     ]);
+  });
+
+  it("enforces visibility partitions (public vs admin vs class-*) with 403 and 0 R2 reads on mismatch", async () => {
+    const id = env.HELLO.idFromName("checkpoint-vis-partition-test");
+    const stub = env.HELLO.get(id);
+    const bucket = new MemoryCheckpointBucket();
+    const tenantId = "tenant_vis";
+
+    const compactOut = await runInDurableObject(stub, async (_instance, state) => {
+      ensureTxLogSchema(state.storage.sql);
+      state.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS announcements (
+          rid INTEGER PRIMARY KEY,
+          ver INTEGER NOT NULL,
+          title TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tasks (
+          rid INTEGER PRIMARY KEY,
+          ver INTEGER NOT NULL,
+          workspace_id INTEGER NOT NULL,
+          status INTEGER NOT NULL,
+          priority TEXT NOT NULL,
+          title TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      runTx(state.storage, (tx) => {
+        tx.exec("INSERT INTO announcements (rid, ver, title) VALUES (1, 1, 'Welcome'), (2, 1, 'Maintenance')");
+        tx.recordUpsert(10, 1, 0);
+        tx.recordUpsert(10, 2, 0);
+        for (let i = 1; i <= 10; i++) {
+          const ws = i <= 5 ? 1 : 2;
+          tx.exec(
+            "INSERT INTO tasks (rid, ver, workspace_id, status, priority, title, updated_at) VALUES (?, 1, ?, 0, 'high', ?, ?)",
+            i,
+            ws,
+            `WS${ws} Task #${i}`,
+            1700000000000 + i,
+          );
+          tx.recordUpsert(0, i, ws);
+        }
+      });
+
+      const compactor = new CheckpointCompactor(state.storage);
+      return compactor.compact({
+        tenantId,
+        bucket,
+        nowMs: 1700005000000,
+        tables: [
+          {
+            tbl: 10,
+            tableName: "announcements",
+            selectColumnsSql: "rid, ver, title",
+            cols: [{ id: 1, k: "x" }],
+            scope: "public",
+          },
+          {
+            ...TASK_TABLE_SPEC,
+            scope: "admin",
+          },
+          {
+            ...TASK_TABLE_SPEC,
+            scope: "class-ws1",
+            filterRow: (row) => Number(row[2]) === 1,
+          },
+          {
+            ...TASK_TABLE_SPEC,
+            scope: "class-ws2",
+            filterRow: (row) => Number(row[2]) === 2,
+          },
+        ],
+      });
+    });
+
+    expect(compactOut.skipped).toBe(false);
+    expect(compactOut.partitions?.public?.manifest.totalRows).toBe(2);
+    expect(compactOut.partitions?.admin?.manifest.totalRows).toBe(10);
+    expect(compactOut.partitions?.["class-ws1"]?.manifest.totalRows).toBe(5);
+    expect(compactOut.partitions?.["class-ws2"]?.manifest.totalRows).toBe(5);
+    // Restricted tables must NEVER be written to unscoped keys!
+    expect(bucket.store.has(`checkpoints/${tenantId}/latest.json`)).toBe(false);
+
+    const key = await generateEdgeSigningKey("k-vis-cp");
+    const verifier = new EdgeAuthVerifier();
+    verifier.addKey({ kid: key.kid, publicKey: key.publicKey });
+
+    const mint = (opts: { memberId: string; role: string; visibilityClass?: string; isAdmin?: boolean; anonymous?: boolean }) =>
+      mintSessionToken(key, {
+        jti: `jti-${opts.memberId}`,
+        projectId: "p1",
+        tenantId,
+        accountId: `acc-${opts.memberId}`,
+        memberId: opts.memberId,
+        role: opts.role,
+        membershipRev: 1,
+        permsLo: 0,
+        permsHi: 0,
+        anonymous: opts.anonymous ?? false,
+        iatSec: 1700005000,
+        expSec: 1700009000,
+        ...(opts.visibilityClass ? { visibilityClass: opts.visibilityClass } : {}),
+        ...(opts.isAdmin ? { isAdmin: true } : {}),
+      });
+
+    const adminTok = await mint({ memberId: "m_admin", role: "admin", visibilityClass: "admin", isAdmin: true });
+    const ws1Tok = await mint({ memberId: "m_ws1", role: "member", visibilityClass: "class-ws1" });
+    const ws2Tok = await mint({ memberId: "m_ws2", role: "member", visibilityClass: "class-ws2" });
+    const pubOnlyTok = await mint({ memberId: "m_pub", role: "member", visibilityClass: "public" });
+    const legacyMemberTok = await mint({ memberId: "m_leg", role: "member" });
+    const anonTok = await mint({ memberId: "", role: "", anonymous: true });
+
+    const req = (path: string, tok: string, method = "GET") =>
+      serveCheckpointRequest(
+        new Request(`https://edge.whagons.com/sync/checkpoint/${tenantId}/${path}`, {
+          method,
+          headers: { Authorization: `Bearer ${tok}` },
+        }),
+        { bucket, verifier, nowSec: 1700005100 },
+      );
+
+    // Unauthorized requests fail with 403 BEFORE touching R2!
+    const getsBefore = bucket.getCalls;
+    const headsBefore = bucket.headCalls;
+    expect((await req("admin/latest", ws1Tok))?.status).toBe(403);
+    expect((await req("admin/1/1/manifest", ws1Tok))?.status).toBe(403);
+    expect((await req("admin/1/1/0/0", ws1Tok))?.status).toBe(403);
+    expect((await req("class-ws2/latest", ws1Tok))?.status).toBe(403);
+    expect((await req("class-ws2/1/1/0/0", ws1Tok))?.status).toBe(403);
+    expect((await req("class-ws1/1/1/0/0", ws2Tok))?.status).toBe(403);
+    expect((await req("admin/1/1/0/0", pubOnlyTok))?.status).toBe(403);
+    expect((await req("class-ws1/1/1/0/0", pubOnlyTok))?.status).toBe(403);
+    expect((await req("admin/latest", legacyMemberTok))?.status).toBe(403);
+    expect((await req("public/latest", anonTok))?.status).toBe(403);
+    expect(bucket.getCalls).toBe(getsBefore);
+    expect(bucket.headCalls).toBe(headsBefore);
+
+    // Every admitted member can read the public partition.
+    for (const tok of [adminTok, ws1Tok, ws2Tok, pubOnlyTok, legacyMemberTok]) {
+      const r = await req("public/latest", tok);
+      expect(r?.status).toBe(200);
+      expect(parseLatestPointer(await r!.text()).totalRows).toBe(2);
+    }
+
+    // ws1 reads class-ws1 and gets ONLY its 5 filtered rows + private immutable cache header!
+    const ws1Page = await req("class-ws1/1/1/0/0", ws1Tok);
+    expect(ws1Page?.status).toBe(200);
+    expect(ws1Page?.headers.get("Cache-Control")).toContain("private");
+    expect(ws1Page?.headers.get("Cache-Control")).toContain("immutable");
+    const ws1Decoded = decodeFrame(new Uint8Array(await ws1Page!.arrayBuffer()), () => TASK_LAYOUT);
+    expect(ws1Decoded.k).toBe(F_PAGE);
+    if (ws1Decoded.k === F_PAGE) {
+      expect(ws1Decoded.page.rows).toBe(5);
+      for (let r = 0; r < ws1Decoded.page.rows; r++) {
+        expect(ws1Decoded.page.lane(2).num(r)).toBe(1); // workspace_id === 1 only!
+      }
+    }
+
+    // Admin reads admin partition and gets all 10 tasks + private cache header!
+    const adminPage = await req("admin/1/1/0/0", adminTok);
+    expect(adminPage?.status).toBe(200);
+    expect(adminPage?.headers.get("Cache-Control")).toContain("private");
+    const adminDecoded = decodeFrame(new Uint8Array(await adminPage!.arrayBuffer()), () => TASK_LAYOUT);
+    expect(adminDecoded.k).toBe(F_PAGE);
+    if (adminDecoded.k === F_PAGE) {
+      expect(adminDecoded.page.rows).toBe(10);
+    }
   });
 });

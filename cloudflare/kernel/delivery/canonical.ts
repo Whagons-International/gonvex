@@ -96,6 +96,13 @@ function hexOf(bytes: Uint8Array): string {
 
 const MASK128 = (1n << 128n) - 1n;
 
+/** Snapshot of an `Aggregate` accumulator (for O(1) SnapshotCache restore). */
+export interface AggregateState {
+  readonly xor: Uint8Array;
+  readonly sum: bigint;
+  readonly rows: number;
+}
+
 /**
  * `ReplicaAggregate`: `xor1` (what the SDK negotiates) or `sum128-v1`. Both
  * are reversible, so a row's old hash is removed and its new hash added
@@ -114,6 +121,13 @@ export class Aggregate {
     copy.sum = this.sum;
     copy.rows = this.rows;
     return copy;
+  }
+
+  /** Restores the accumulator directly from a pre-computed `SnapshotCache` digest state. */
+  restore(state: AggregateState): void {
+    this.xor.set(state.xor);
+    this.sum = state.sum;
+    this.rows = state.rows;
   }
 
   add(hash: string): void { this.change(hash, false); }

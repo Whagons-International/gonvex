@@ -4,7 +4,7 @@
 // Binary layout (little-endian):
 //   [0..3]   magic 'WLT1' (0x31544c57)
 //   [4]      version = 1 (u8)
-//   [5]      flags (u8, bit 0 = anonymous)
+//   [5]      flags (u8: bit 0 = anonymous, bit 1 = hasVisibilityClass, bit 2 = isAdmin)
 //   [6]      kidLen (u8)
 //   [7]      reserved = 0 (u8)
 //   [8..15]  iatSec (f64, unix seconds)
@@ -13,12 +13,16 @@
 //   [28..31] permsLo (u32)
 //   [32..35] permsHi (u32)
 //   [36..]   kid UTF-8 bytes (kidLen)
-//            6 length-prefixed UTF-8 strings (u16 byteLen + bytes):
-//            jti, projectId, tenantId, accountId, memberId, role
+//            6 (or 7 when bit 1 set) length-prefixed UTF-8 strings (u16 byteLen + bytes):
+//            jti, projectId, tenantId, accountId, memberId, role [, visibilityClass]
 //   [last 64B] Ed25519 signature over all preceding bytes.
 
 const TOKEN_MAGIC = 0x31544c57; // 'WLT1'
 const TOKEN_VERSION = 1;
+const TOKEN_FLAG_ANONYMOUS = 1;
+const TOKEN_FLAG_VISIBILITY_CLASS = 2;
+const TOKEN_FLAG_ADMIN = 4;
+const TOKEN_KNOWN_FLAGS = TOKEN_FLAG_ANONYMOUS | TOKEN_FLAG_VISIBILITY_CLASS | TOKEN_FLAG_ADMIN;
 const FIXED_HEADER = 36;
 const SIG_BYTES = 64;
 const TOKEN_PREFIX = "wlt1.";
@@ -40,6 +44,14 @@ export interface EdgeSessionClaims {
   readonly anonymous: boolean;
   readonly iatSec: number;
   readonly expSec: number;
+  /**
+   * Authoritative checkpoint visibility scope signed into the token:
+   * `"public"`, `"admin"`, or `"class-<hash>"`.
+   * Absent on legacy tokens without bit 1 (treated fail-closed as `"public"` unless `isAdmin` is set).
+   */
+  readonly visibilityClass?: string;
+  /** Authoritative admin scope flag signed into the token (flags bit 2). */
+  readonly isAdmin?: boolean;
 }
 
 export interface EdgeMintKey {
@@ -236,14 +248,27 @@ export async function mintSessionToken(
 ): Promise<string> {
   const kidBytes = te.encode(key.kid);
   if (kidBytes.length === 0 || kidBytes.length > 255) throw new RangeError("kid must be 1..255 UTF-8 bytes");
-  const fields = [
-    te.encode(claims.jti),
-    te.encode(claims.projectId),
-    te.encode(claims.tenantId),
-    te.encode(claims.accountId),
-    te.encode(claims.memberId),
-    te.encode(claims.role),
-  ];
+  const visClass = claims.visibilityClass;
+  const hasVisClass = typeof visClass === "string" && visClass.length > 0;
+  const isAdmin = claims.isAdmin === true;
+  const fields = hasVisClass
+    ? [
+        te.encode(claims.jti),
+        te.encode(claims.projectId),
+        te.encode(claims.tenantId),
+        te.encode(claims.accountId),
+        te.encode(claims.memberId),
+        te.encode(claims.role),
+        te.encode(visClass),
+      ]
+    : [
+        te.encode(claims.jti),
+        te.encode(claims.projectId),
+        te.encode(claims.tenantId),
+        te.encode(claims.accountId),
+        te.encode(claims.memberId),
+        te.encode(claims.role),
+      ];
 
   let payloadLen = FIXED_HEADER + kidBytes.length;
   for (let i = 0; i < fields.length; i++) {
@@ -252,11 +277,16 @@ export async function mintSessionToken(
     payloadLen += 2 + f.length;
   }
 
+  const flags =
+    (claims.anonymous ? TOKEN_FLAG_ANONYMOUS : 0) |
+    (hasVisClass ? TOKEN_FLAG_VISIBILITY_CLASS : 0) |
+    (isAdmin ? TOKEN_FLAG_ADMIN : 0);
+
   const total = new Uint8Array(payloadLen + SIG_BYTES);
   const dv = new DataView(total.buffer, total.byteOffset, total.byteLength);
   dv.setUint32(0, TOKEN_MAGIC, true);
   dv.setUint8(4, TOKEN_VERSION);
-  dv.setUint8(5, claims.anonymous ? 1 : 0);
+  dv.setUint8(5, flags);
   dv.setUint8(6, kidBytes.length);
   dv.setUint8(7, 0);
   dv.setFloat64(8, claims.iatSec, true);
@@ -302,6 +332,7 @@ export async function verifySessionToken(
     return { ok: false, reason: "malformed" };
   }
   const flags = dv.getUint8(5);
+  if ((flags & ~TOKEN_KNOWN_FLAGS) !== 0) return { ok: false, reason: "malformed" };
   const kidLen = dv.getUint8(6);
   if (kidLen === 0 || FIXED_HEADER + kidLen > payloadLen) return { ok: false, reason: "malformed" };
 
@@ -329,10 +360,13 @@ export async function verifySessionToken(
   const permsLo = dv.getUint32(28, true);
   const permsHi = dv.getUint32(32, true);
 
+  const hasVisClass = (flags & TOKEN_FLAG_VISIBILITY_CLASS) !== 0;
+  const isAdmin = (flags & TOKEN_FLAG_ADMIN) !== 0;
+  const fieldCount = hasVisClass ? 7 : 6;
   let off = FIXED_HEADER + kidLen;
-  const strs = new Array<string>(6);
+  const strs = new Array<string>(fieldCount);
   try {
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < fieldCount; i++) {
       if (off + 2 > payloadLen) return { ok: false, reason: "malformed" };
       const slen = dv.getUint16(off, true);
       off += 2;
@@ -344,6 +378,7 @@ export async function verifySessionToken(
     return { ok: false, reason: "malformed" };
   }
   if (off !== payloadLen) return { ok: false, reason: "malformed" };
+  if (hasVisClass && strs[6]!.length === 0) return { ok: false, reason: "malformed" };
 
   const claims: EdgeSessionClaims = {
     kid,
@@ -356,9 +391,11 @@ export async function verifySessionToken(
     membershipRev,
     permsLo,
     permsHi,
-    anonymous: (flags & 1) !== 0,
+    anonymous: (flags & TOKEN_FLAG_ANONYMOUS) !== 0,
     iatSec,
     expSec,
+    ...(hasVisClass ? { visibilityClass: strs[6]! } : {}),
+    ...(isAdmin ? { isAdmin: true } : {}),
   };
   if (options.revocations !== undefined && options.revocations.isRevoked(claims)) {
     return { ok: false, reason: "revoked" };

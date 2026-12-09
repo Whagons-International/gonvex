@@ -27,7 +27,7 @@ import type { JsonValue } from "../visibility/json.ts";
 import { VisibilityRegistry } from "../visibility/tenant.ts";
 import type { ReplicaModule } from "./definition.ts";
 import { applyTransaction, EventShare, TransactionReads, type FeedFrame } from "./feed.ts";
-import { compactTransaction, deltaBody, deltaFrame, deltaTail, errorFrame, needHashesFrame, readyFrame, resetFrame, transactionFrame, watermarkFrame } from "./frames.ts";
+import { busyFrame, compactTransaction, deltaBody, deltaFrame, deltaTail, errorFrame, needHashesFrame, readyFrame, resetFrame, serializedJsonLength, transactionFrame, watermarkFrame } from "./frames.ts";
 import { CollapsedChanges, readClock, readTransactions, type FeedTransaction } from "./log.ts";
 import { BUSY_FRAME_TYPE, type BusyReply, REPLICA_DELIVERY_VERSION, initialCompletion, initialDeliveryOnly, type InitialCompletion, type ReplicaDelivery, type ReplicaReceipt, type InitialRequestRef, type SocketOp, type SocketWork } from "./protocol.ts";
 import type { ScanProgress } from "./scan.ts";
@@ -86,7 +86,14 @@ export const MAX_PAYLOAD_CHARS = 8 << 20;
 
 /** The live query id a subscribe socket view carries (the session sets it per request). */
 const queryIdOf = (socket: SocketView): string => (socket as SocketView & { queryId?: string }).queryId ?? "";
-const opChars = (op: SocketOp): number => op.reduce<number>((n, part) => n + (typeof part === "string" ? part.length : 8), 0);
+function opChars(op: SocketOp): number {
+  let n = 0;
+  for (let i = 0; i < op.length; i++) {
+    const part = op[i];
+    n += typeof part === "string" ? part.length : 8;
+  }
+  return n;
+}
 
 /**
  * Splits a payload under `MAX_PAYLOAD_CHARS`: whole sockets first, then one socket's ops across consecutive parts.
@@ -95,50 +102,146 @@ const opChars = (op: SocketOp): number => op.reduce<number>((n, part) => n + (ty
  * over the platform's outbound limit, 0018).
  */
 export function splitPayload(payload: ReplicaDelivery, limit = MAX_PAYLOAD_CHARS): ReplicaDelivery[] {
-  const opSize = (op: SocketOp) => opChars(op) + (op[0] === "i" ? payload.shared[op[1]]!.length : op[0] === "d" ? payload.shared[op[3]]!.length : op[0] === "b" ? (payload.binary?.[op[1]]?.byteLength ?? 0) : 0);
-  const completionSize = (c: InitialCompletion) => c.request.id.length + c.request.path.length + c.request.kind.length + 256;
-  const total = Object.values(payload.sockets).reduce((n, work) => n + work.ops.reduce((m, op) => m + opSize(op), 0) + (work.initialCompletions ?? []).reduce((m, c) => m + completionSize(c), 0) + (work.initialScope?work.initialScope.id.length+work.initialScope.path.length+256:0), 0);
+  const opSize = (op: SocketOp): number =>
+    opChars(op) + (op[0] === "i" ? payload.shared[op[1]]!.length : op[0] === "d" ? payload.shared[op[3]]!.length : op[0] === "b" ? (payload.binary?.[op[1]]?.byteLength ?? 0) : 0);
+  const completionSize = (c: InitialCompletion): number => c.request.id.length + c.request.path.length + c.request.kind.length + 256;
+  const socketIds = Object.keys(payload.sockets);
+  let total = 0;
+  for (let s = 0; s < socketIds.length; s++) {
+    const work = payload.sockets[socketIds[s]!]!;
+    const ops = work.ops;
+    for (let i = 0; i < ops.length; i++) total += opSize(ops[i]!);
+    const completions = work.initialCompletions;
+    if (completions) {
+      for (let i = 0; i < completions.length; i++) total += completionSize(completions[i]!);
+    }
+    if (work.initialScope) total += work.initialScope.id.length + work.initialScope.path.length + 256;
+  }
   if (total <= limit) return [payload];
-  type Part = { sockets: Record<string, SocketWork>; chars: number };
-  const parts: Part[] = [{ sockets: {}, chars: 0 }];
-  for (const [id, work] of Object.entries(payload.sockets)) {
-    let current: SocketOp[] = [], start = 0;
+
+  type Part = { sockets: Record<string, SocketWork>; socketIds: string[]; chars: number };
+  const parts: Part[] = [{ sockets: {}, socketIds: [], chars: 0 }];
+  for (let s = 0; s < socketIds.length; s++) {
+    const id = socketIds[s]!;
+    const work = payload.sockets[id]!;
+    let current: SocketOp[] = [];
+    let start = 0;
     const completions = work.initialCompletions ?? [];
-    const own = (ops: SocketOp[], from: number): SocketWork => ({ ops, ...(work.subscriptionEpoch === undefined ? {} : { subscriptionEpoch: work.subscriptionEpoch }), ...(work.initialScope?{initialScope:work.initialScope}:{}),
-      initialCompletions: completions.filter(c => c.opIndex >= from && c.opIndex < from + ops.length).map(c => ({ ...c, opIndex: c.opIndex - from })) });
-    for (let index = 0; index < work.ops.length; index++) {
-      const op = work.ops[index]!;
-      const chars = opSize(op) + completions.filter(c => c.opIndex === index).reduce((n, c) => n + completionSize(c), 0);
+    const own = (ops: SocketOp[], from: number): SocketWork => {
+      const end = from + ops.length;
+      const owned: InitialCompletion[] = [];
+      for (let c = 0; c < completions.length; c++) {
+        const comp = completions[c]!;
+        if (comp.opIndex >= from && comp.opIndex < end) owned.push({ ...comp, opIndex: comp.opIndex - from });
+      }
+      return {
+        ops,
+        ...(work.subscriptionEpoch === undefined ? {} : { subscriptionEpoch: work.subscriptionEpoch }),
+        ...(work.initialScope ? { initialScope: work.initialScope } : {}),
+        initialCompletions: owned,
+      };
+    };
+    const workOps = work.ops;
+    for (let index = 0; index < workOps.length; index++) {
+      const op = workOps[index]!;
+      let chars = opSize(op);
+      for (let c = 0; c < completions.length; c++) {
+        const comp = completions[c]!;
+        if (comp.opIndex === index) chars += completionSize(comp);
+      }
       let part = parts[parts.length - 1]!;
       if (part.chars + chars > limit && (part.chars > 0 || current.length)) {
-        if (current.length) part.sockets[id] = own(current, start);
-        parts.push((part = { sockets: {}, chars: 0 }));
-        current = []; start = index;
+        if (current.length) {
+          if (!Object.hasOwn(part.sockets, id)) part.socketIds.push(id);
+          part.sockets[id] = own(current, start);
+        }
+        part = { sockets: {}, socketIds: [], chars: 0 };
+        parts.push(part);
+        current = [];
+        start = index;
       }
-      current.push(op); part.chars += chars;
+      current.push(op);
+      part.chars += chars;
     }
     const { ops: _ops, initialCompletions: _completions, ...rest } = work;
     const final = { ...rest, ...own(current, start) };
-    parts[parts.length - 1]!.sockets[id] = final;
-    if(work.initialScope && (final.initialCompletions?.length!==completions.length || !completions.length)){
-      for(const part of parts){const item=part.sockets[id];if(!item)continue;
-        const {watermark:_watermark,...without}=item;
-        part.sockets[id]={...without,ops:item.ops.filter(op=>op[0]!=="f"||!op[1].startsWith('{"type":"replica.watermark"'))};
+    const lastPart = parts[parts.length - 1]!;
+    if (!Object.hasOwn(lastPart.sockets, id)) lastPart.socketIds.push(id);
+    lastPart.sockets[id] = final;
+    if (work.initialScope && (final.initialCompletions?.length !== completions.length || !completions.length)) {
+      for (let p = 0; p < parts.length; p++) {
+        const part = parts[p]!;
+        const item = part.sockets[id];
+        if (!item) continue;
+        const { watermark: _watermark, ...without } = item;
+        const filtered: SocketOp[] = [];
+        const itemOps = item.ops;
+        for (let k = 0; k < itemOps.length; k++) {
+          const op = itemOps[k]!;
+          if (op[0] !== "f" || !op[1].startsWith('{"type":"replica.watermark"')) filtered.push(op);
+        }
+        part.sockets[id] = { ...without, ops: filtered };
       }
     }
   }
-  return parts.map((part, index) => {
-    const shared: string[] = [], at = new Map<number, number>();
+  const out: ReplicaDelivery[] = new Array(parts.length);
+  const at = new Map<number, number>();
+  const binAt = payload.binary ? new Int32Array(payload.binary.length) : undefined;
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index]!;
+    at.clear();
+    if (binAt) binAt.fill(-1);
+    const shared: string[] = [];
     const binary: Uint8Array[] = [];
-    const binAt = payload.binary ? new Int32Array(payload.binary.length).fill(-1) : undefined;
-    const ref = (i: number) => { let j = at.get(i); if (j === undefined) { j = shared.length; shared.push(payload.shared[i]!); at.set(i, j); } return j; };
-    const binRef = (i: number) => { let j = binAt![i]!; if (j < 0) { j = binary.length; binary.push(payload.binary![i]!); binAt![i] = j; } return j; };
+    const ref = (i: number): number => {
+      let j = at.get(i);
+      if (j === undefined) {
+        j = shared.length;
+        shared.push(payload.shared[i]!);
+        at.set(i, j);
+      }
+      return j;
+    };
+    const binRef = (i: number): number => {
+      let j = binAt![i]!;
+      if (j < 0) {
+        j = binary.length;
+        binary.push(payload.binary![i]!);
+        binAt![i] = j;
+      }
+      return j;
+    };
     const sockets: Record<string, SocketWork> = {};
-    for (const [id, work] of Object.entries(part.sockets)) sockets[id] = { ...work, ops: work.ops.map((op): SocketOp => op[0] === "i" ? ["i", ref(op[1])] : op[0] === "d" ? ["d", op[1], op[2], ref(op[3]), op[4]] : op[0] === "b" ? ["b", binRef(op[1])] : op) };
+    const pIds = part.socketIds;
+    for (let s = 0; s < pIds.length; s++) {
+      const id = pIds[s]!;
+      const work = part.sockets[id]!;
+      const oldOps = work.ops;
+      const newOps: SocketOp[] = [];
+      for (let k = 0; k < oldOps.length; k++) {
+        const op = oldOps[k]!;
+        newOps.push(
+          op[0] === "i" ? ["i", ref(op[1])]
+            : op[0] === "d" ? ["d", op[1], op[2], ref(op[3]), op[4]]
+              : op[0] === "b" ? ["b", binRef(op[1])]
+                : op,
+        );
+      }
+      sockets[id] = { ...work, ops: newOps };
+    }
     const last = index === parts.length - 1;
-    return { v: payload.v, instance: payload.instance, ...(payload.scopeFence ? { scopeFence: payload.scopeFence } : {}), shared, ...(binary.length ? { binary } : {}), sockets,
-      ...(last && payload.watermark !== undefined ? { watermark: payload.watermark } : {}), ...(last && payload.membership ? { membership: payload.membership } : {}) };
-  });
+    out[index] = {
+      v: payload.v,
+      instance: payload.instance,
+      ...(payload.scopeFence ? { scopeFence: payload.scopeFence } : {}),
+      shared,
+      ...(binary.length ? { binary } : {}),
+      sockets,
+      ...(last && payload.watermark !== undefined ? { watermark: payload.watermark } : {}),
+      ...(last && payload.membership ? { membership: payload.membership } : {}),
+    };
+  }
+  return out;
 }
 
 /** Where a connection's frames go: one ordered channel per holder. */
@@ -180,23 +283,35 @@ interface Connection {
   readonly id: string;
   host: string;
   session: TenantSession;
+  /** Cached serialized length of `session` for `AuthorityAdmission` accounting. */
+  sessionChars: number;
   negotiated: Negotiated;
   scope: string;
   visibilityScope: string;
   /** The session epoch the tenant last saw (re-auth without preservation, discard). */
   epoch: number;
   readonly subscriptions: Map<string, Subscription>;
+  readonly subList: Subscription[];
   readonly pending: OpenRequest[];
   inFlightHead: OpenRequest | undefined;
   pausedScan: PausedScan | undefined;
   readonly bootstraps: Map<string, BootstrapTrack>;
   readonly initials: Map<number, InitialRequestRef>;
+  readonly initialList: InitialRequestRef[];
   /** A subscription opened since the last bootstrap watermark (`opening_cohort_dirty`). */
   openingCohort: boolean;
   /** `sent_replica_revision`. */
   sentRevision: number;
   /** Stream token per subscription id (default `~<identity>`, suffixed on a collision). */
   readonly tokens: Map<string, string>;
+}
+
+export interface PackedConnectionSnapshot {
+  readonly connectionId: string;
+  readonly host: string;
+  readonly session: TenantSession;
+  readonly packedPages: boolean;
+  readonly subscriptions: ReadonlyMap<string, Subscription>;
 }
 
 export interface DeliveryOptions {
@@ -233,6 +348,12 @@ export interface DeliveryOptions {
   readonly bootstrapSliceRows?: number;
   /** DOD #3: cooperative slice row-byte budget per serial turn (default `BOOTSTRAP_SLICE_BYTES`). */
   readonly bootstrapSliceBytes?: number;
+  /**
+   * Phase 2b: when true, commits for connections that negotiated `replicaPackedPages: 1` are delivered
+   * as WLP1 binary frames via `deliverWlp1Commit()`, so the legacy JSON commit path skips duplicating
+   * replica deltas for those connections while leaving legacy JSON connections 100% untouched.
+   */
+  readonly wlp1Active?: () => boolean;
 }
 
 export interface DeliveryClock {
@@ -293,11 +414,76 @@ interface DeferredQuery { readonly socket: SocketView; readonly id: string; read
 /** FNV-1a 64 of path and arguments: the stream identity (any per-socket-unique token works, A.4 row 2). */
 export function streamIdentity(path: string, argsText: string): string {
   let h = 0xcbf29ce484222325n;
-  for (const ch of `${path}\u0000${argsText}`) {
-    h ^= BigInt(ch.codePointAt(0)!);
+  for (let i = 0; i < path.length; i++) {
+    const cp = path.codePointAt(i)!;
+    if (cp > 0xffff) i++;
+    h ^= BigInt(cp);
+    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  h ^= 0n;
+  h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  for (let i = 0; i < argsText.length; i++) {
+    const cp = argsText.codePointAt(i)!;
+    if (cp > 0xffff) i++;
+    h ^= BigInt(cp);
     h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
   }
   return h.toString(16).padStart(16, "0");
+}
+
+function removeFromList<T>(list: T[], item: T): void {
+  const idx = list.indexOf(item);
+  if (idx >= 0) list.splice(idx, 1);
+}
+
+function setConnectionInitial(connection: Connection, ref: InitialRequestRef): void {
+  const prev = connection.initials.get(ref.generation);
+  connection.initials.set(ref.generation, ref);
+  if (prev === undefined) {
+    connection.initialList.push(ref);
+  } else {
+    const idx = connection.initialList.indexOf(prev);
+    if (idx >= 0) connection.initialList[idx] = ref;
+    else connection.initialList.push(ref);
+  }
+}
+
+function deleteConnectionInitial(connection: Connection, generation: number): void {
+  const prev = connection.initials.get(generation);
+  if (prev === undefined) return;
+  connection.initials.delete(generation);
+  removeFromList(connection.initialList, prev);
+}
+
+function deleteConnectionInitialsMatching(connection: Connection, kind: "replica" | "query", id: string): void {
+  const list = connection.initialList;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const ref = list[i]!;
+    if (ref.kind === kind && ref.id === id) {
+      connection.initials.delete(ref.generation);
+      list.splice(i, 1);
+    }
+  }
+}
+
+function setConnectionSub(connection: Connection, subscription: Subscription): void {
+  const prev = connection.subscriptions.get(subscription.id);
+  connection.subscriptions.set(subscription.id, subscription);
+  if (prev === undefined) {
+    connection.subList.push(subscription);
+  } else {
+    const idx = connection.subList.indexOf(prev);
+    if (idx >= 0) connection.subList[idx] = subscription;
+    else connection.subList.push(subscription);
+  }
+}
+
+function deleteConnectionSub(connection: Connection, id: string): Subscription | undefined {
+  const prev = connection.subscriptions.get(id);
+  if (!prev) return undefined;
+  connection.subscriptions.delete(id);
+  removeFromList(connection.subList, prev);
+  return prev;
 }
 
 export class ReplicaDeliveryEngine {
@@ -305,6 +491,8 @@ export class ReplicaDeliveryEngine {
   readonly registry: VisibilityRegistry;
   readonly stats: DeliveryStats = { opens: 0, commits: 0, payloads: 0, statements: 0, rowsRead: 0, resets: 0, commitStatements: 0, commitRowsRead: 0, recoveryInitialsOffered:0, recoveryInitialsOmitted:0, recoveryInitialFactsRejected:0, recoveryInitialsCleared:0, initialInvariantFailures:0, bootstrapSlices: 0, bootstrapClockReads: 0, bootstrapMemberReads: 0 };
   private readonly connections = new Map<string, Connection>();
+  /** Flat indexable mirror of `connections` for zero-iterator hot loops. */
+  private readonly connectionList: Connection[] = [];
   /** Reset fences also cover a request already in flight when its connection was dropped. */
   private readonly epochs = new Map<string, number>();
   private readonly authority = new AuthorityAdmission();
@@ -314,11 +502,16 @@ export class ReplicaDeliveryEngine {
   /** Highest revision whose payload each holder accepted. */
   private readonly accepted = new Map<string, number>();
   private readonly recovering = new Map<string, HostBarrier>();
+  private readonly recoveringHosts: string[] = [];
   private readonly fencing = new Map<string, HostBarrier>();
+  private readonly fencingHosts: string[] = [];
   private readonly deferredQueries = new Map<string, DeferredQuery[]>();
+  private readonly deferredQueryIds: string[] = [];
   private readonly behind = new Map<string, Deferred>();
+  private readonly behindHosts: string[] = [];
   /** BUG-4b: stall ticks per holder (consecutive ticks with work and no completed RPC), and the completions seen. */
   private readonly watch = new Map<string, { ticks: number; seen: number }>();
+  private readonly watchHosts: string[] = [];
   private ticker: unknown;
   private waitingOpens = 0;
   /** #554: EWMA of the SQL rows each path's opens read (the backlog cost estimate; no clock is usable in production). */
@@ -331,9 +524,63 @@ export class ReplicaDeliveryEngine {
     this.registry = options.registry ?? new VisibilityRegistry();
   }
 
+  private addConnection(connection: Connection): void {
+    const prev = this.connections.get(connection.id);
+    this.connections.set(connection.id, connection);
+    if (prev === undefined) {
+      this.connectionList.push(connection);
+    } else {
+      const idx = this.connectionList.indexOf(prev);
+      if (idx >= 0) this.connectionList[idx] = connection;
+      else this.connectionList.push(connection);
+    }
+  }
+
+  private deleteConnection(id: string): void {
+    const prev = this.connections.get(id);
+    if (!prev) return;
+    this.connections.delete(id);
+    removeFromList(this.connectionList, prev);
+  }
+
+  private setDeferredQueries(id: string, queries: DeferredQuery[]): void {
+    if (!this.deferredQueries.has(id)) this.deferredQueryIds.push(id);
+    this.deferredQueries.set(id, queries);
+  }
+
+  private deleteDeferredQueries(id: string): void {
+    if (!this.deferredQueries.has(id)) return;
+    this.deferredQueries.delete(id);
+    removeFromList(this.deferredQueryIds, id);
+  }
+
+  private setBarrier(map: Map<string, HostBarrier>, hosts: string[], host: string, state: HostBarrier): void {
+    if (!map.has(host)) hosts.push(host);
+    map.set(host, state);
+  }
+
+  private deleteBarrier(map: Map<string, HostBarrier>, hosts: string[], host: string): void {
+    if (!map.has(host)) return;
+    map.delete(host);
+    removeFromList(hosts, host);
+  }
+
+  private setWatch(host: string, state: { ticks: number; seen: number }): void {
+    if (!this.watch.has(host)) this.watchHosts.push(host);
+    this.watch.set(host, state);
+  }
+
+  private deleteWatch(host: string): void {
+    if (!this.watch.has(host)) return;
+    this.watch.delete(host);
+    removeFromList(this.watchHosts, host);
+  }
+
   /** Bounded metadata count for explicit dev evidence, never progress authority. */
-  pendingInitialCount():number {
-    let count=0;for(const connection of this.connections.values())count+=connection.initials.size;
+  pendingInitialCount(): number {
+    let count = 0;
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) count += list[i]!.initials.size;
     return count;
   }
 
@@ -355,7 +602,7 @@ export class ReplicaDeliveryEngine {
       this.removePending(connection, frame.id);
       this.cancelPausedIf(connection, frame.id);
       this.remove(connection, frame.id);
-      for (const [generation,ref] of connection.initials) if (ref.kind === "replica" && ref.id === frame.id) connection.initials.delete(generation);
+      deleteConnectionInitialsMatching(connection, "replica", frame.id);
       this.options.activity?.();
       return [];
     }
@@ -391,15 +638,16 @@ export class ReplicaDeliveryEngine {
       }
     }
     connection.openingCohort = true;
-    for (const [openIndex,raw] of opens.entries()) {
+    for (let openIndex = 0; openIndex < opens.length; openIndex++) {
+      const raw = opens[openIndex]!;
       if (busyOk) {
         const units = this.openUnits(raw.path);
         // #557 review R1: with nothing queued an open is always admitted, however heavy its path's estimate.
         if (holderFull || (backlog > 0 && backlog + units > budget)) { busy.push(raw.id); continue; }
         backlog += units;
       }
-      const candidate=socket.initialRequests?.[openIndex];
-      const initial=candidate?.kind==="replica"&&candidate.id===raw.id&&candidate.path===raw.path&&candidate.epoch===connection.epoch?candidate:undefined;
+      const candidate = socket.initialRequests?.[openIndex];
+      const initial = candidate?.kind === "replica" && candidate.id === raw.id && candidate.path === raw.path && candidate.epoch === connection.epoch ? candidate : undefined;
       const request: OpenRequest = {
         id: raw.id, path: raw.path, args: raw.args as JsonValue, keys: raw.keys, hashes: raw.hashes, fullIntegrity: raw.fullIntegrity,
         ...(raw.cursor ? { cursor: raw.cursor } : {}), ...(raw.digest !== undefined ? { digest: raw.digest } : {}),
@@ -408,8 +656,8 @@ export class ReplicaDeliveryEngine {
       this.removePending(connection, request.id);
       this.cancelPausedIf(connection, request.id);
       this.remove(connection, request.id);
-      for (const [generation,ref] of connection.initials) if (ref.kind === "replica" && ref.id === request.id) connection.initials.delete(generation);
-      if (JSON.stringify(request).length * 2 + 1024 > OPEN_REQUEST_MAX_BYTES) {
+      deleteConnectionInitialsMatching(connection, "replica", request.id);
+      if (serializedJsonLength(request) * 2 + 1024 > OPEN_REQUEST_MAX_BYTES) {
         const op: SocketOp = ["f", errorFrame(request.id, request.path, "individual replica open request is too large")];
         const ref = initial;
         if (ref) refusedCompletions.push(initialCompletion(ref, op, refused.length)!);
@@ -425,7 +673,7 @@ export class ReplicaDeliveryEngine {
         if (track) track.errors += 1;
         continue;
       }
-      if (initial) { (request as { initial?: InitialRequestRef }).initial = initial; connection.initials.set(initial.generation, initial); }
+      if (initial) { (request as { initial?: InitialRequestRef }).initial = initial; setConnectionInitial(connection, initial); }
       connection.pending.push(request);
       this.waitingOpens += 1;
       if (track) track.remaining += 1;
@@ -437,8 +685,9 @@ export class ReplicaDeliveryEngine {
     if (!busy.length) return [];
     this.busyRefusals += busy.length;
     span("tenant.busy", { refused: busy.length, backlog, budget, holderFull });
-    const reply: BusyReply = { type: BUSY_FRAME_TYPE, ids: busy, retryAfterMs: Math.min(1_000, 50 * Math.ceil(Math.max(backlog, budget) / budget)) };
-    return [JSON.stringify(reply)];
+    const retryAfterMs = Math.min(1_000, 50 * Math.ceil(Math.max(backlog, budget) / budget));
+    const reply: BusyReply = { type: BUSY_FRAME_TYPE, ids: busy, retryAfterMs };
+    return [busyFrame(reply.type, reply.ids, reply.retryAfterMs)];
   }
 
   /** #554: one open's estimated cost in backlog units. */
@@ -449,7 +698,11 @@ export class ReplicaDeliveryEngine {
   /** #554: the queued opens' estimated cost, every connection. */
   backlogUnits(): number {
     let units = 0;
-    for (const connection of this.connections.values()) for (const request of connection.pending) units += this.openUnits(request.path);
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) {
+      const pending = list[i]!.pending;
+      for (let j = 0; j < pending.length; j++) units += this.openUnits(pending[j]!.path);
+    }
     return units;
   }
 
@@ -495,10 +748,17 @@ export class ReplicaDeliveryEngine {
     const first = !!outlet.sendFirst && (this.behind.has(host) || outlet.queued(host) > 0) && !this.deferredQueries.get(connection.id)?.length;
     const work = first ? withoutWatermark(reply.work) : reply.work;
     const admits = first && outlet.admitsFirst ? outlet.admitsFirst.bind(outlet) : outlet.admits?.bind(outlet);
-    if (admits && !splitPayload(this.socketPayload(connection, work)).every((part) => admits(host, part))) {
-      this.options.live?.unsubscribe(connection.id, queryIdOf(socket));
-      if (!this.behind.has(host)) this.defer(host, this.delivered?.revision ?? 0);
-      return false;
+    if (admits) {
+      const splitParts = splitPayload(this.socketPayload(connection, work));
+      let allAdmitted = true;
+      for (let i = 0; i < splitParts.length; i++) {
+        if (!admits(host, splitParts[i]!)) { allAdmitted = false; break; }
+      }
+      if (!allAdmitted) {
+        this.options.live?.unsubscribe(connection.id, queryIdOf(socket));
+        if (!this.behind.has(host)) this.defer(host, this.delivered?.revision ?? 0);
+        return false;
+      }
     }
     if (first) void this.sendOne(host, this.socketPayload(connection, work), 0, false, true);
     else this.post(connection, work);
@@ -510,7 +770,7 @@ export class ReplicaDeliveryEngine {
     const pending = this.deferredQueries.get(socket.connectionId) ?? [];
     const query = { socket, id: queryIdOf(socket), snapshot };
     if (front) pending.unshift(query); else pending.push(query);
-    this.deferredQueries.set(socket.connectionId, pending);
+    this.setDeferredQueries(socket.connectionId, pending);
   }
 
   /**
@@ -518,19 +778,32 @@ export class ReplicaDeliveryEngine {
    * still finds no room defers the holder again and keeps its place (and the rest stay behind it).
    */
   private async replayQueries(host: string): Promise<void> {
-    for (const [id, queries] of [...this.deferredQueries]) {
-      const own = queries.filter((query) => query.socket.host === host);
+    const snapshotIds = this.deferredQueryIds.slice();
+    for (let s = 0; s < snapshotIds.length; s++) {
+      const id = snapshotIds[s]!;
+      const queries = this.deferredQueries.get(id);
+      if (!queries) continue;
+      const own: DeferredQuery[] = [];
+      const other: DeferredQuery[] = [];
+      for (let i = 0; i < queries.length; i++) {
+        const q = queries[i]!;
+        if (q.socket.host === host) own.push(q);
+        else other.push(q);
+      }
       if (!own.length) continue;
-      this.deferredQueries.set(id, queries.filter((query) => query.socket.host !== host));
+      this.setDeferredQueries(id, other);
       for (let index = 0; index < own.length; index++) {
         const query = own[index]!;
         if ((query.socket.subscriptionEpoch ?? 0) !== (this.epochs.get(id) ?? 0) || !this.connections.has(id)) continue;
         if (this.behind.has(host) || this.paused(host) || !(await this.runQuery(query.socket, query.snapshot))) {
-          for (const rest of own.slice(index).reverse()) this.keepQuery(rest.socket, rest.snapshot, true);
+          for (let r = own.length - 1; r >= index; r--) {
+            const rest = own[r]!;
+            this.keepQuery(rest.socket, rest.snapshot, true);
+          }
           break;
         }
       }
-      if (!this.deferredQueries.get(id)?.length) this.deferredQueries.delete(id);
+      if (!this.deferredQueries.get(id)?.length) this.deleteDeferredQueries(id);
       this.options.activity?.();
     }
   }
@@ -540,12 +813,30 @@ export class ReplicaDeliveryEngine {
     const connection = this.connection(socket, socket.tenant);
     if (!connection) return undefined;
     const computed = this.options.live?.computedRevisions(connection.id) ?? [];
-    const initial = socket.initialRequests?.find(ref => ref.kind === "query" && ref.epoch === connection.epoch);
-    const ops = replies.map((text): SocketOp => ["f", text]);
-    const initialCompletions = initial ? ops.flatMap((op, index) => { const c = initialCompletion(initial, op, index); return c ? [c] : []; }) : [];
+    let initial: InitialRequestRef | undefined;
+    const initReqs = socket.initialRequests;
+    if (initReqs) {
+      for (let i = 0; i < initReqs.length; i++) {
+        const ref = initReqs[i]!;
+        if (ref.kind === "query" && ref.epoch === connection.epoch) { initial = ref; break; }
+      }
+    }
+    const ops: SocketOp[] = new Array(replies.length);
+    for (let i = 0; i < replies.length; i++) ops[i] = ["f", replies[i]!];
+    const initialCompletions: InitialCompletion[] = [];
+    let hasAccepted = false;
+    if (initial) {
+      for (let i = 0; i < ops.length; i++) {
+        const c = initialCompletion(initial, ops[i]!, i);
+        if (c) {
+          initialCompletions.push(c);
+          if (c.outcome === "accepted") hasAccepted = true;
+        }
+      }
+    }
     // BUG-4: a deferred holder's watermark comes with its catch-up, never ahead of the replica commits it owes.
-    const certify = computed.length && initialCompletions.some(c=>c.outcome==="accepted") && !this.behind.has(connection.host);
-    return { connection, work: { ops, initialCompletions, ...(initial?{initialScope:initial}:{}), ...(certify ? { watermark: Math.min(...computed) } : {}) } };
+    const certify = computed.length > 0 && hasAccepted && !this.behind.has(connection.host);
+    return { connection, work: { ops, initialCompletions, ...(initial ? { initialScope: initial } : {}), ...(certify ? { watermark: Math.min(...computed) } : {}) } };
   }
 
   /** Initial LQ snapshots and their enqueue share the reducer/commit serialization turn. */
@@ -559,8 +850,14 @@ export class ReplicaDeliveryEngine {
         this.options.activity?.();
         // X17: time-only (no ids): the serial wait, the run, and whether the reply went out or was kept for a replay.
         if (spanTimingOn()) {
-        const kept = (this.deferredQueries.get(socket.connectionId) ?? []).some((q) => q.socket === socket);
-        span("tenant.query", { waitMs: started - queued, runMs: Date.now() - started, kept, behind: this.behind.has(socket.host), queuedAhead: this.options.outlet.queued(socket.host), recovery });
+          const list = this.deferredQueries.get(socket.connectionId);
+          let kept = false;
+          if (list) {
+            for (let i = 0; i < list.length; i++) {
+              if (list[i]!.socket === socket) { kept = true; break; }
+            }
+          }
+          span("tenant.query", { waitMs: started - queued, runMs: Date.now() - started, kept, behind: this.behind.has(socket.host), queuedAhead: this.options.outlet.queued(socket.host), recovery });
         }
       }
     });
@@ -570,13 +867,19 @@ export class ReplicaDeliveryEngine {
     return (async () => {
       if (socket.tenant && !this.observe(socket, false)) throw new Error("stale tenant subscription scope");
       const connection = this.connections.get(socket.connectionId);
-      for (const initial of socket.initialRequests ?? []) if (connection && initial.epoch === connection.epoch) connection.initials.set(initial.generation, initial);
+      const initReqs = socket.initialRequests;
+      if (connection && initReqs) {
+        for (let i = 0; i < initReqs.length; i++) {
+          const initial = initReqs[i]!;
+          if (initial.epoch === connection.epoch) setConnectionInitial(connection, initial);
+        }
+      }
       if (!recovery) this.retryBarriers(socket.host);
       if (!recovery && this.paused(socket.host)) {
         const pending = this.deferredQueries.get(socket.connectionId) ?? [];
         // This stores only the semantic request/plan, never a retained row result.
         pending.push({ socket, id: (socket as SocketView & { queryId?: string }).queryId ?? "", snapshot });
-        this.deferredQueries.set(socket.connectionId, pending);
+        this.setDeferredQueries(socket.connectionId, pending);
         return [];
       }
       if (recovery) return this.options.read((db) => [snapshot(db)]);
@@ -593,13 +896,16 @@ export class ReplicaDeliveryEngine {
     if ((socket.subscriptionEpoch ?? 0) < (this.epochs.get(socket.connectionId) ?? 0)) return false;
     const pending = this.deferredQueries.get(socket.connectionId);
     if (pending) {
-      const rest = pending.filter((query) => query.id !== id);
-      if (rest.length) this.deferredQueries.set(socket.connectionId, rest);
-      else this.deferredQueries.delete(socket.connectionId);
+      const rest: DeferredQuery[] = [];
+      for (let i = 0; i < pending.length; i++) {
+        if (pending[i]!.id !== id) rest.push(pending[i]!);
+      }
+      if (rest.length) this.setDeferredQueries(socket.connectionId, rest);
+      else this.deleteDeferredQueries(socket.connectionId);
     }
     this.options.live?.unsubscribe(socket.connectionId, id);
     const connection = this.connections.get(socket.connectionId);
-    for (const [generation,ref] of connection?.initials ?? []) if (ref.kind === "query" && ref.id === id) connection!.initials.delete(generation);
+    if (connection) deleteConnectionInitialsMatching(connection, "query", id);
     this.options.activity?.();
     return true;
   }
@@ -610,13 +916,13 @@ export class ReplicaDeliveryEngine {
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("invalid tenant subscription epoch");
     this.authority.set(connectionId, 1024 + connectionId.length * 8);
     this.epochs.set(connectionId, epoch);
-    this.deferredQueries.delete(connectionId);
+    this.deleteDeferredQueries(connectionId);
     const connection = this.connections.get(connectionId);
     if (!connection || epoch < connection.epoch) return;
     this.options.live?.clear(connectionId);
     this.drop(connection);
     this.accepted.delete(connectionId);
-    this.connections.delete(connectionId);
+    this.deleteConnection(connectionId);
     this.options.activity?.();
   }
 
@@ -625,10 +931,12 @@ export class ReplicaDeliveryEngine {
    * (0048 §1a): the holder discards the Member's sessions and sends `auth.error membership-changed`, then the watermark.
    */
   membershipChanged(host: string, memberId: string, revision: number): void {
-    for (const connection of [...this.connections.values()]) {
+    const snapshot = this.connectionList.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      const connection = snapshot[i]!;
       if (connection.session.member.id !== memberId || revision <= connection.session.admissionRevision) continue;
       this.drop(connection);
-      this.connections.delete(connection.id);
+      this.deleteConnection(connection.id);
     }
     void this.sendOne(host, this.payload([], {}, undefined, { revision, members: [memberId], accounts: [] }), 0, true); // membership-only (#543 re-review)
   }
@@ -647,9 +955,21 @@ export class ReplicaDeliveryEngine {
 
   /** BUG-2: true while any socket has a subscription, a pending open or a live query here (state only memory holds). */
   holdsSubscriptions(): boolean {
-    for (const queries of this.deferredQueries.values()) if (queries.length) return true;
-    for (const connection of this.connections.values()) {
-      if (connection.subscriptions.size || connection.pending.length || connection.inFlightHead || connection.pausedScan || connection.bootstraps.size || connection.initials.size) return true;
+    for (let i = 0; i < this.deferredQueryIds.length; i++) {
+      const queries = this.deferredQueries.get(this.deferredQueryIds[i]!);
+      if (queries && queries.length) return true;
+    }
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) {
+      const connection = list[i]!;
+      if (
+        connection.subscriptions.size ||
+        connection.pending.length ||
+        connection.inFlightHead ||
+        connection.pausedScan ||
+        connection.bootstraps.size ||
+        connection.initials.size
+      ) return true;
       if (this.options.live?.subscriptionIds(connection.id).length) return true;
     }
     return false;
@@ -658,6 +978,44 @@ export class ReplicaDeliveryEngine {
   /** Subscriptions of a connection (tests). */
   subscriptions(connectionId: string): ReadonlyMap<string, Subscription> {
     return this.connections.get(connectionId)?.subscriptions ?? new Map();
+  }
+
+  /** True when at least one active connection negotiated `replicaPackedPages: 1`. */
+  hasPackedSubscribers(): boolean {
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.negotiated.packedPages === true) return true;
+    }
+    return false;
+  }
+
+  /** Snapshot of all active connections for hoisted WLP1 commit fan-out (both packed and legacy). */
+  packedConnections(): PackedConnectionSnapshot[] {
+    const list = this.connectionList;
+    const out: PackedConnectionSnapshot[] = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const conn = list[i]!;
+      out[i] = {
+        connectionId: conn.id,
+        host: conn.host,
+        session: conn.session,
+        packedPages: conn.negotiated.packedPages === true,
+        subscriptions: conn.subscriptions,
+      };
+    }
+    return out;
+  }
+
+  /** Advances accepted revision tracking after a gateway accepts a WLP1 binary delivery batch. */
+  noteWlp1Accepted(connectionIds: readonly string[], seq: number): void {
+    for (let i = 0; i < connectionIds.length; i++) {
+      const id = connectionIds[i]!;
+      const conn = this.connections.get(id);
+      if (conn === undefined) continue;
+      if (seq > conn.sentRevision) conn.sentRevision = seq;
+      const prev = this.accepted.get(id) ?? 0;
+      if (seq > prev) this.accepted.set(id, seq);
+    }
   }
 
   /**
@@ -671,7 +1029,17 @@ export class ReplicaDeliveryEngine {
 
   /** A commit was published (K03 `ChangeWake`): deliver everything up to `revision`. */
   wake(revision: number): void {
-    for (const host of new Set([...this.recovering.keys(), ...this.fencing.keys()])) this.retryBarriers(host);
+    const seen = new Set<string>();
+    const toRetry: string[] = [];
+    for (let i = 0; i < this.recoveringHosts.length; i++) {
+      const h = this.recoveringHosts[i]!;
+      if (!seen.has(h)) { seen.add(h); toRetry.push(h); }
+    }
+    for (let i = 0; i < this.fencingHosts.length; i++) {
+      const h = this.fencingHosts[i]!;
+      if (!seen.has(h)) { seen.add(h); toRetry.push(h); }
+    }
+    for (let i = 0; i < toRetry.length; i++) this.retryBarriers(toRetry[i]!);
     this.wanted = Math.max(this.wanted, revision);
     this.kick();
     this.options.activity?.();
@@ -693,11 +1061,12 @@ export class ReplicaDeliveryEngine {
     if (!registered || epoch > registered.epoch || registered.session.member.id !== session.member.id
       || registered.session.admissionRevision !== session.admissionRevision) {
       if (this.attachRefused(socket.host, session)) {
-        if (registered) { this.drop(registered); this.accepted.delete(registered.id); this.connections.delete(registered.id); }
+        if (registered) { this.drop(registered); this.accepted.delete(registered.id); this.deleteConnection(registered.id); }
         throw new MemberAccessChangedError();
       }
     }
-    this.authority.set(socket.connectionId, 1024 + (socket.connectionId.length + socket.host.length + (socket.replica?.scope.length??0) + (socket.replica?.visibilityScope.length??0) + JSON.stringify(session).length) * 8);
+    const sessionChars = registered && registered.session === session ? registered.sessionChars : serializedJsonLength(session);
+    this.authority.set(socket.connectionId, 1024 + (socket.connectionId.length + socket.host.length + (socket.replica?.scope.length ?? 0) + (socket.replica?.visibilityScope.length ?? 0) + sessionChars) * 8);
     this.epochs.set(socket.connectionId, epoch);
     let connection = this.connections.get(socket.connectionId);
     if (connection && epoch > connection.epoch) {
@@ -709,14 +1078,15 @@ export class ReplicaDeliveryEngine {
     if (!connection) {
       this.accepted.delete(socket.connectionId);
       connection = {
-        id: socket.connectionId, host: socket.host, session, negotiated: socket.negotiated, epoch,
+        id: socket.connectionId, host: socket.host, session, sessionChars, negotiated: socket.negotiated, epoch,
         scope: replica?.scope ?? "", visibilityScope: replica?.visibilityScope ?? "",
-        subscriptions: new Map(), pending: [], inFlightHead: undefined, pausedScan: undefined, bootstraps: new Map(), initials: new Map(), openingCohort: false, sentRevision: 0, tokens: new Map(),
+        subscriptions: new Map(), subList: [], pending: [], inFlightHead: undefined, pausedScan: undefined, bootstraps: new Map(), initials: new Map(), initialList: [], openingCohort: false, sentRevision: 0, tokens: new Map(),
       };
-      this.connections.set(socket.connectionId, connection);
+      this.addConnection(connection);
     } else {
       connection.host = socket.host;
       connection.session = session;
+      connection.sessionChars = sessionChars;
       connection.negotiated = socket.negotiated;
       if (replica) { connection.scope = replica.scope; connection.visibilityScope = replica.visibilityScope; }
     }
@@ -749,10 +1119,12 @@ export class ReplicaDeliveryEngine {
     // clock; drop engine connections on this holder only (the payload reaches only this holder; a stale session on
     // another holder is refused at its own attach or was dropped by the commit loop). The watermark stays the clock.
     const filter = session.admissionRevision + 1;
-    for (const connection of [...this.connections.values()]) {
+    const snapshot = this.connectionList.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      const connection = snapshot[i]!;
       if (connection.host !== host || connection.session.member.id !== session.member.id || connection.session.admissionRevision >= filter) continue;
       this.drop(connection);
-      this.connections.delete(connection.id);
+      this.deleteConnection(connection.id);
     }
     void this.sendOne(host, this.payload([], {}, undefined, {
       revision: filter, members: [session.member.id], accounts: [], watermark: Math.max(current.revision, filter),
@@ -761,8 +1133,10 @@ export class ReplicaDeliveryEngine {
   }
 
   private drop(connection: Connection, clearLive = true): void {
-    for (const subscription of connection.subscriptions.values()) subscription.mask.clear();
+    const subs = connection.subList;
+    for (let i = 0; i < subs.length; i++) subs[i]!.mask.clear();
     connection.subscriptions.clear();
+    subs.length = 0;
     if (clearLive) this.options.live?.clear(connection.id);
     this.waitingOpens -= connection.pending.length;
     connection.pending.length = 0;
@@ -808,10 +1182,9 @@ export class ReplicaDeliveryEngine {
   }
 
   private remove(connection: Connection, id: string): void {
-    const subscription = connection.subscriptions.get(id);
+    const subscription = deleteConnectionSub(connection, id);
     if (!subscription) return;
     subscription.mask.clear();
-    connection.subscriptions.delete(id);
     connection.tokens.delete(id);
   }
 
@@ -820,7 +1193,12 @@ export class ReplicaDeliveryEngine {
     const existing = connection.tokens.get(subscription.id);
     if (existing) return existing;
     const base = `~${streamIdentity(subscription.path, subscription.argsText)}`;
-    const taken = new Set([...connection.tokens].filter(([id]) => connection.subscriptions.has(id)).map(([, token]) => token));
+    const taken = new Set<string>();
+    const subs = connection.subList;
+    for (let i = 0; i < subs.length; i++) {
+      const t = connection.tokens.get(subs[i]!.id);
+      if (t !== undefined) taken.add(t);
+    }
     let token = base;
     for (let n = 2; taken.has(token); n++) token = `${base}.${n}`;
     connection.tokens.set(subscription.id, token);
@@ -890,6 +1268,7 @@ export class ReplicaDeliveryEngine {
     if (!deferred) {
       deferred = { from, outbox: [], waiting: false, attempts: 0 };
       this.behind.set(host, deferred);
+      this.behindHosts.push(host);
       this.startTicker();
     }
     this.awaitRoom(host, deferred);
@@ -908,26 +1287,41 @@ export class ReplicaDeliveryEngine {
     if (this.ticker !== undefined) return;
     this.ticker = this.clock.setTimeout(() => {
       this.ticker = undefined;
-      if (!this.behind.size) { this.watch.clear(); return; }
+      if (!this.behind.size) { this.watch.clear(); this.watchHosts.length = 0; return; }
       const outlet = this.options.outlet;
       let wake = false;
-      const hosts = new Set([...this.behind.keys(), ...[...this.connections.values()].map((c) => c.host)]);
-      for (const host of this.watch.keys()) if (!hosts.has(host)) this.watch.delete(host);
-      for (const host of hosts) {
-        if (this.paused(host)) { this.watch.delete(host); continue; }
+      const hosts = new Set<string>();
+      const hostList: string[] = [];
+      for (let i = 0; i < this.behindHosts.length; i++) {
+        const h = this.behindHosts[i]!;
+        if (!hosts.has(h)) { hosts.add(h); hostList.push(h); }
+      }
+      for (let i = 0; i < this.connectionList.length; i++) {
+        const h = this.connectionList[i]!.host;
+        if (!hosts.has(h)) { hosts.add(h); hostList.push(h); }
+      }
+      for (let i = this.watchHosts.length - 1; i >= 0; i--) {
+        const host = this.watchHosts[i]!;
+        if (!hosts.has(host)) this.deleteWatch(host);
+      }
+      for (let i = 0; i < hostList.length; i++) {
+        const host = hostList[i]!;
+        if (this.paused(host)) { this.deleteWatch(host); continue; }
         const progress = outlet.progress?.(host) ?? 0;
         const state = this.watch.get(host);
         if (outlet.queued(host) > 0 && state && progress === state.seen) state.ticks += 1;
-        else this.watch.set(host, { ticks: 0, seen: progress });
+        else this.setWatch(host, { ticks: 0, seen: progress });
         if ((this.watch.get(host)?.ticks ?? 0) >= STALL_TICKS) {
-          this.watch.delete(host);
+          this.deleteWatch(host);
           this.undefer(host);
           outlet.abandon?.(host);
           this.requestRecovery(host);
           wake = true;
         }
       }
-      for (const host of this.behind.keys()) if (outlet.claimTick?.(host, STALL_TICKS)) wake = true;
+      for (let i = 0; i < this.behindHosts.length; i++) {
+        if (outlet.claimTick?.(this.behindHosts[i]!, STALL_TICKS)) wake = true;
+      }
       if (wake) this.kick();
       this.startTicker();
     }, Math.max(1, this.stallMs() / STALL_TICKS));
@@ -942,6 +1336,7 @@ export class ReplicaDeliveryEngine {
     const deferred = this.behind.get(host);
     if (!deferred) return;
     this.behind.delete(host);
+    removeFromList(this.behindHosts, host);
     this.options.outlet.unclaim?.(host);
   }
 
@@ -960,7 +1355,11 @@ export class ReplicaDeliveryEngine {
 
   /** A deferred holder that now has room, or that stalled past the bound. */
   private dueHolder(): string | undefined {
-    for (const [host, deferred] of this.behind) {
+    const hosts = this.behindHosts.slice();
+    for (let i = 0; i < hosts.length; i++) {
+      const host = hosts[i]!;
+      const deferred = this.behind.get(host);
+      if (!deferred) continue;
       if (this.paused(host)) { this.undefer(host); continue; }
       if (this.ready(host, deferred)) return host;
       this.awaitRoom(host, deferred);
@@ -990,7 +1389,11 @@ export class ReplicaDeliveryEngine {
     }
     const through = this.delivered?.revision ?? deferred.from;
     if (deferred.from >= through) { this.undefer(host); await this.replayQueries(host); return; }
-    const ids = new Set([...this.connections.values()].filter((c) => c.host === host).map((c) => c.id));
+    const ids = new Set<string>();
+    for (let i = 0; i < this.connectionList.length; i++) {
+      const c = this.connectionList[i]!;
+      if (c.host === host) ids.add(c.id);
+    }
     const chunk = await this.options.read((db) => {
       const clock = readClock(sqlOf(db));
       if (clock.retained > deferred.from) return undefined; // the log no longer covers it
@@ -999,25 +1402,42 @@ export class ReplicaDeliveryEngine {
       const payloads: Array<[string, ReplicaDelivery, number]> = [];
       if (live?.size) {
         const sockets: Record<string, SocketWork> = {};
-        for (const [id, frames] of live) {
+        const liveEntries = Array.from(live.entries());
+        for (let i = 0; i < liveEntries.length; i++) {
+          const [id, frames] = liveEntries[i]!;
           const connection = this.connections.get(id);
-          if (connection) sockets[id] = { ops: frames.map((text): SocketOp => ["f", text]), subscriptionEpoch: connection.epoch } as ScopedSocketWork;
+          if (connection) {
+            const ops: SocketOp[] = [];
+            for (let f = 0; f < frames.length; f++) ops.push(["f", frames[f]!]);
+            sockets[id] = { ops, subscriptionEpoch: connection.epoch } as ScopedSocketWork;
+          }
         }
         payloads.push([host, this.payload([], sockets), 0]);
       }
-      for (const transaction of readTransactions(sqlOf(db), clock.epoch, deferred.from, to)) payloads.push(...this.deliverTransaction(db, transaction, host));
+      const txns = readTransactions(sqlOf(db), clock.epoch, deferred.from, to);
+      for (let i = 0; i < txns.length; i++) {
+        const delivered = this.deliverTransaction(db, txns[i]!, host);
+        for (let j = 0; j < delivered.length; j++) payloads.push(delivered[j]!);
+      }
       return { payloads, to };
     });
     if (this.behind.get(host) !== deferred) return;
     if (!chunk) { this.undefer(host); this.requestRecovery(host); return; }
     deferred.from = chunk.to;
-    for (const [, payload, revision] of chunk.payloads) this.queueDeferred(deferred, payload, revision);
+    const chunkPayloads = chunk.payloads;
+    for (let i = 0; i < chunkPayloads.length; i++) {
+      const entry = chunkPayloads[i]!;
+      this.queueDeferred(deferred, entry[1], entry[2]);
+    }
   }
 
   /** Appends `payload` to a deferred holder's outbox in parts under the RPC cap; the revision rides the last part. */
   private queueDeferred(deferred: Deferred, payload: ReplicaDelivery, revision: number): void {
     const parts = splitPayload(payload);
-    parts.forEach((part, index) => deferred.outbox.push({ payload: part, revision: index === parts.length - 1 ? revision : 0 }));
+    const lastIdx = parts.length - 1;
+    for (let index = 0; index < parts.length; index++) {
+      deferred.outbox.push({ payload: parts[index]!, revision: index === lastIdx ? revision : 0 });
+    }
   }
 
   private socketPayload(connection: Connection, work: SocketWork, binary?: readonly Uint8Array[]): ReplicaDelivery {
@@ -1036,7 +1456,8 @@ export class ReplicaDeliveryEngine {
       for (let left = deadline - clock.now(), attempt = 0; left > 0 && !this.paused(connection.host) && !outlet.admits(connection.host, payload); left = deadline - clock.now()) {
         let timer: unknown;
         const queued = outlet.queued(connection.host) > 0;
-        const bound = new Promise<void>((resolve) => { timer = clock.setTimeout(resolve, queued ? left : Math.min(backoff(attempt++), left)); });
+        const waitMs = queued ? left : Math.min(backoff(attempt++), left);
+        const bound = waitTimer(clock, waitMs, (h) => { timer = h; });
         await (queued ? Promise.race([outlet.idle(connection.host), bound]) : bound);
         clock.clearTimeout(timer);
       }
@@ -1047,14 +1468,11 @@ export class ReplicaDeliveryEngine {
   /** Round robin over connections with pending opens, paused scans, or ready bootstrap completions. */
   private nextOpenConnection(): Connection | undefined {
     const ids: string[] = [];
-    const iter = this.connections.keys();
-    for (;;) {
-      const next = iter.next();
-      if (next.done) break;
-      const id = next.value;
-      const c = this.connections.get(id)!;
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i]!;
       if (this.paused(c.host) || this.behind.has(c.host)) continue;
-      if (c.pending.length > 0 || c.pausedScan !== undefined || this.hasReadyBootstrap(c)) ids.push(id);
+      if (c.pending.length > 0 || c.pausedScan !== undefined || this.hasReadyBootstrap(c)) ids.push(c.id);
     }
     if (!ids.length) return undefined;
     ids.sort(byId);
@@ -1199,7 +1617,7 @@ export class ReplicaDeliveryEngine {
 
     const opened: Record<string, string> = {};
     if (item.subscription) {
-      connection.subscriptions.set(item.subscription.id, item.subscription);
+      setConnectionSub(connection, item.subscription);
       this.options.activity?.();
       connection.tokens.delete(item.subscription.id);
       opened[item.subscription.id] = item.subscription.path;
@@ -1211,7 +1629,7 @@ export class ReplicaDeliveryEngine {
       ops.push(["x"]);
       this.post(connection, { ops: ops.splice(0), ...(request.initial ? { initialScope: request.initial } : {}) }, binary);
       this.drop(connection);
-      this.connections.delete(connection.id);
+      this.deleteConnection(connection.id);
       return;
     }
 
@@ -1262,11 +1680,9 @@ export class ReplicaDeliveryEngine {
 
   private hasMixedEpochs(connection: Connection): boolean {
     let first: string | undefined;
-    const subIter = connection.subscriptions.values();
-    for (;;) {
-      const next = subIter.next();
-      if (next.done) break;
-      const epoch = next.value.cursor.epoch;
+    const subs = connection.subList;
+    for (let i = 0; i < subs.length; i++) {
+      const epoch = subs[i]!.cursor.epoch;
       if (first === undefined) first = epoch;
       else if (epoch !== first) return true;
     }
@@ -1283,17 +1699,14 @@ export class ReplicaDeliveryEngine {
 
   private takeBootstrapWatermark(connection: Connection): SocketOp | undefined {
     if (!connection.openingCohort || this.cohortRemaining(connection)) return undefined;
-    let minRev = Number.POSITIVE_INFINITY;
-    let count = 0;
-    const iter = connection.subscriptions.values();
-    for (;;) {
-      const next = iter.next();
-      if (next.done) break;
-      count += 1;
-      const rev = next.value.cursor.revision;
+    const subs = connection.subList;
+    if (subs.length === 0) return undefined;
+    let minRev = subs[0]!.cursor.revision;
+    for (let i = 1; i < subs.length; i++) {
+      const rev = subs[i]!.cursor.revision;
       if (rev < minRev) minRev = rev;
     }
-    if (count > 0 && minRev >= connection.sentRevision) {
+    if (minRev >= connection.sentRevision) {
       connection.sentRevision = minRev;
       connection.openingCohort = false;
       return ["f", watermarkFrame(minRev)];
@@ -1388,7 +1801,7 @@ export class ReplicaDeliveryEngine {
     const current = () => this.connections.get(connection.id) === connection && (!request.initial || connection.initials.has(request.initial.generation));
     const flush = async () => {
       if (!ops.length || !current()) return;
-      await this.postWhenRoom(connection, { ops: ops.splice(0), ...(request.initial?{initialScope:request.initial}:{}) });
+      await this.postWhenRoom(connection, { ops: ops.splice(0), ...(request.initial ? { initialScope: request.initial } : {}) });
     };
     const progress: ScanProgress = { statements: 0, rowsRead: 0 };
     const subscription = await openReplica(request, {
@@ -1400,7 +1813,7 @@ export class ReplicaDeliveryEngine {
       visibilityScope: connection.visibilityScope,
       registry: this.registry,
       read: this.options.read,
-      emit: (frames) => { for (const text of frames) ops.push(["f", text]); },
+      emit: (frames) => { for (let i = 0; i < frames.length; i++) ops.push(["f", frames[i]!]); },
       drain: async () => { const t = Date.now(); await flush(); await this.options.outlet.idle(connection.host); drained(Date.now() - t); },
       progress,
     });
@@ -1414,42 +1827,74 @@ export class ReplicaDeliveryEngine {
     const opened: Record<string, string> = {};
     if (subscription) {
       // The connection may have closed or reopened the id while this open ran.
-      connection.subscriptions.set(subscription.id, subscription);
+      setConnectionSub(connection, subscription);
       this.options.activity?.();
       connection.tokens.delete(subscription.id);
       opened[subscription.id] = subscription.path;
     }
     // Mixed database epochs cannot share a numeric certificate: Rust ends the connection, and the client's
     // reconnect re-admits every subscription in the current epoch (lib.rs 1859-1866).
-    if (!connection.pending.length && connection.openingCohort && new Set([...connection.subscriptions.values()].map((s) => s.cursor.epoch).concat(this.options.live?.epochs(connection.id) ?? [])).size > 1) {
-      ops.push(["x"]);
-      this.post(connection, { ops: ops.splice(0), ...(request.initial?{initialScope:request.initial}:{}) });
-      this.drop(connection);
-      this.connections.delete(connection.id);
-      return;
+    if (!connection.pending.length && connection.openingCohort) {
+      let firstEpoch: string | undefined;
+      let mixedEpoch = false;
+      const subs = connection.subList;
+      for (let i = 0; i < subs.length; i++) {
+        const ep = subs[i]!.cursor.epoch;
+        if (firstEpoch === undefined) firstEpoch = ep;
+        else if (ep !== firstEpoch) { mixedEpoch = true; break; }
+      }
+      if (!mixedEpoch) {
+        const liveEpochs = this.options.live?.epochs(connection.id);
+        if (liveEpochs) {
+          for (let i = 0; i < liveEpochs.length; i++) {
+            const ep = liveEpochs[i]!;
+            if (firstEpoch === undefined) firstEpoch = ep;
+            else if (ep !== firstEpoch) { mixedEpoch = true; break; }
+          }
+        }
+      }
+      if (mixedEpoch) {
+        ops.push(["x"]);
+        this.post(connection, { ops: ops.splice(0), ...(request.initial ? { initialScope: request.initial } : {}) });
+        this.drop(connection);
+        this.deleteConnection(connection.id);
+        return;
+      }
     }
     // Bootstrap watermark (`bootstrap_watermark_after_sent_snapshots`): once the cohort's snapshots are all out.
     let bootstrap: SocketOp | undefined;
-    if (!connection.pending.length && connection.openingCohort) {
-      const revisions = [...connection.subscriptions.values()].map((s) => s.cursor.revision);
-      if (revisions.length) {
-        const revision = Math.min(...revisions);
-        if (revision >= connection.sentRevision) {
-          bootstrap = ["f", watermarkFrame(revision)];
-          connection.sentRevision = revision;
-          connection.openingCohort = false;
+    if (!connection.pending.length && connection.openingCohort && connection.subList.length > 0) {
+      const subs = connection.subList;
+      let revision = subs[0]!.cursor.revision;
+      for (let i = 1; i < subs.length; i++) {
+        const r = subs[i]!.cursor.revision;
+        if (r < revision) revision = r;
+      }
+      if (revision >= connection.sentRevision) {
+        bootstrap = ["f", watermarkFrame(revision)];
+        connection.sentRevision = revision;
+        connection.openingCohort = false;
+      }
+    }
+    const initialCompletions: InitialCompletion[] = [];
+    let allAccepted = true;
+    if (request.initial) {
+      for (let i = 0; i < ops.length; i++) {
+        const c = initialCompletion(request.initial, ops[i]!, i);
+        if (c) {
+          initialCompletions.push(c);
+          if (c.outcome !== "accepted") allAccepted = false;
         }
       }
     }
-    const initialCompletions = request.initial ? ops.flatMap((op, index) => { const c = initialCompletion(request.initial!, op, index); return c ? [c] : []; }) : [];
     // X17s: initial-only work may carry a watermark only after its request was accepted (protocol.ts
     // `initialDeliveryOnly`). When the cohort's last open was refused (`replica.needHashes`, an error), the outlet
     // refused the whole payload and the engine reset every replica of the socket `change-feed-lagged`. The watermark
     // certifies the cohort's other subscriptions, not this request: it then follows as ordinary work, in order.
-    const certified = !request.initial || (initialCompletions.length > 0 && initialCompletions.every((c) => c.outcome === "accepted"));
+    const certified = !request.initial || (initialCompletions.length > 0 && allAccepted);
     if (bootstrap && certified) ops.push(bootstrap);
     const after: SocketWork | undefined = bootstrap && !certified ? { ops: [bootstrap] } : undefined;
-    const last: SocketWork = { ops: ops.splice(0), initialCompletions, ...(request.initial?{initialScope:request.initial}:{}), ...(subscription ? { opened } : { removed: [request.id] }) };
+    const last: SocketWork = { ops: ops.splice(0), initialCompletions, ...(request.initial ? { initialScope: request.initial } : {}), ...(subscription ? { opened } : { removed: [request.id] }) };
     const outlet = this.options.outlet;
     if (outlet.admits && !this.paused(connection.host) && (this.behind.has(connection.host) || !outlet.admits(connection.host, this.socketPayload(connection, last)))) {
       // BUG-4: no room on this holder's channel. Its commits wait with this work (it was read at `delivered`); the
@@ -1500,16 +1945,22 @@ export class ReplicaDeliveryEngine {
       // A new epoch with the log intact (an import that kept the revisions) is delivered as Rust's feed delivers it:
       // transactions carry the new epoch, subscriptions keep their cursor's (lib.rs, feed task).
       const payloads: Array<[string, ReplicaDelivery, number]> = [];
-      for (const host of new Set([...this.connections.values()].map((c) => c.host))) {
+      const seenHosts = new Set<string>();
+      for (let i = 0; i < this.connectionList.length; i++) {
+        const host = this.connectionList[i]!.host;
+        if (seenHosts.has(host)) continue;
+        seenHosts.add(host);
         if (this.behind.has(host) || this.paused(host)) continue;
         if (this.options.outlet.queued(host) >= MAX_QUEUED_PAYLOADS || this.options.outlet.backlogged?.(host)) this.defer(host, this.delivered.revision);
       }
       const transactions = readTransactions(sqlOf(db), clock.epoch, this.delivered.revision, clock.revision);
       let previous = this.delivered.revision;
-      for (const transaction of transactions) {
+      for (let i = 0; i < transactions.length; i++) {
+        const transaction = transactions[i]!;
         this.registry.apply(transaction, previous);
         previous = transaction.revision;
-        payloads.push(...this.deliverTransaction(db, transaction));
+        const delivered = this.deliverTransaction(db, transaction);
+        for (let j = 0; j < delivered.length; j++) payloads.push(delivered[j]!);
       }
       this.delivered = { epoch: clock.epoch, revision: clock.revision };
       return { payloads, clock };
@@ -1519,19 +1970,42 @@ export class ReplicaDeliveryEngine {
   /** Every subscription of every connection gets `replica.reset` (lib.rs 2367-2386, replica.rs 1340-1355). */
   private resetAll(reason: string, live?: ReadonlyMap<string, string[]>): Array<[string, ReplicaDelivery, number]> {
     const byHost = new Map<string, Record<string, SocketWork>>();
-    for (const host of [...this.behind.keys()]) this.undefer(host); // every subscription resets; deferred work is moot
-    for (const connection of this.connections.values()) {
-      const ops: SocketOp[] = [...(live?.get(connection.id) ?? []).map((text): SocketOp => ["f", text]), ...[...connection.subscriptions.values()].sort((a, b) => byId(a.id, b.id)).map((s) => ["f", resetFrame(s.id, s.path, reason)] as const)];
-      const removed = [...connection.subscriptions.keys()];
+    const hostOrder: string[] = [];
+    const deferredHosts = this.behindHosts.slice();
+    for (let i = 0; i < deferredHosts.length; i++) this.undefer(deferredHosts[i]!); // every subscription resets; deferred work is moot
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) {
+      const connection = list[i]!;
+      const ops: SocketOp[] = [];
+      const liveFrames = live?.get(connection.id);
+      if (liveFrames) {
+        for (let f = 0; f < liveFrames.length; f++) ops.push(["f", liveFrames[f]!]);
+      }
+      const subs = connection.subList.slice().sort((a, b) => byId(a.id, b.id));
+      const removed: string[] = [];
+      for (let s = 0; s < subs.length; s++) {
+        const sub = subs[s]!;
+        removed.push(sub.id);
+        ops.push(["f", resetFrame(sub.id, sub.path, reason)]);
+      }
       this.stats.resets += removed.length;
       this.drop(connection, false);
       connection.sentRevision = 0;
       if (!ops.length) continue;
       let sockets = byHost.get(connection.host);
-      if (!sockets) byHost.set(connection.host, (sockets = {}));
+      if (!sockets) {
+        sockets = {};
+        byHost.set(connection.host, sockets);
+        hostOrder.push(connection.host);
+      }
       sockets[connection.id] = { ops, removed, subscriptionEpoch: connection.epoch } as ScopedSocketWork;
     }
-    return [...byHost].map(([host, sockets]) => [host, this.payload([], sockets), 0]);
+    const out: Array<[string, ReplicaDelivery, number]> = new Array(hostOrder.length);
+    for (let i = 0; i < hostOrder.length; i++) {
+      const host = hostOrder[i]!;
+      out[i] = [host, this.payload([], byHost.get(host)!), 0];
+    }
+    return out;
   }
 
   /** One committed transaction for every connection: frames per socket, shared texts once. */
@@ -1539,14 +2013,29 @@ export class ReplicaDeliveryEngine {
     if (!only) this.stats.commits += 1;
     // Ruling 0048(a): evaluate first, then prepend frames to each socket's replica work. A catch-up (`only`) sends
     // its own re-snapshot of the holder's live queries ahead of the chunk instead.
-    const deferred = only ? new Set<string>() : new Set([...this.connections.values()].filter((c) => this.behind.has(c.host)).map((c) => c.id));
-    const live = only ? undefined : this.options.live?.applyFeedSnapshot(db, {
-      kind: "transaction", epoch: transaction.epoch, revision: transaction.revision,
-      changes: transaction.changes.map((change) => ({ ...change,
-        oldValue: change.oldValue && typeof change.oldValue === "object" && !Array.isArray(change.oldValue) ? change.oldValue : null,
-        newValue: change.newValue && typeof change.newValue === "object" && !Array.isArray(change.newValue) ? change.newValue : null,
-      })),
-    }, undefined, undefined, deferred.size ? deferred : undefined); // BUG-4: a deferred holder's are re-run in its catch-up
+    const deferred = new Set<string>();
+    if (!only) {
+      for (let i = 0; i < this.connectionList.length; i++) {
+        const c = this.connectionList[i]!;
+        if (this.behind.has(c.host)) deferred.add(c.id);
+      }
+    }
+    let live: ReadonlyMap<string, string[]> | undefined;
+    if (!only && this.options.live) {
+      const rawChanges = transaction.changes;
+      const mapped = new Array(rawChanges.length);
+      for (let i = 0; i < rawChanges.length; i++) {
+        const change = rawChanges[i]!;
+        mapped[i] = {
+          ...change,
+          oldValue: change.oldValue && typeof change.oldValue === "object" && !Array.isArray(change.oldValue) ? change.oldValue : null,
+          newValue: change.newValue && typeof change.newValue === "object" && !Array.isArray(change.newValue) ? change.newValue : null,
+        };
+      }
+      live = this.options.live.applyFeedSnapshot(db, {
+        kind: "transaction", epoch: transaction.epoch, revision: transaction.revision, changes: mapped,
+      }, undefined, undefined, deferred.size ? deferred : undefined); // BUG-4: a deferred holder's are re-run in its catch-up
+    }
     const collapsed = new CollapsedChanges(transaction.changes);
     const membership = membershipChanges(transaction);
     // One set of reads per transaction, shared by every subscription of every connection (no SQL per subscriber).
@@ -1557,31 +2046,62 @@ export class ReplicaDeliveryEngine {
     });
     const eventShare = new EventShare(new EvalMemo());
     const byHost = new Map<string, { sockets: Record<string, SocketWork>; shared: string[]; index: Map<string, number> }>();
+    const hostOrder: string[] = [];
     const hostPool = (host: string) => {
       let entry = byHost.get(host);
       if (!entry) {
         entry = { sockets: {}, shared: [], index: new Map() };
         byHost.set(host, entry);
+        hostOrder.push(host);
       }
       return entry;
     };
-    for (const connection of [...this.connections.values()].sort((a, b) => byId(a.id, b.id))) {
+    const sortedConnections = this.connectionList.slice().sort((a, b) => byId(a.id, b.id));
+    for (let i = 0; i < sortedConnections.length; i++) {
+      const connection = sortedConnections[i]!;
       if (only !== undefined && connection.host !== only) continue;
       const session = connection.session;
       if (membership && transaction.revision > session.admissionRevision
         && (membership.members.includes(session.member.id) || membership.accounts.includes(session.identity.account.id))) {
         // The holder discards the session and sends `auth.error membership-changed` then the watermark.
         this.drop(connection);
-        this.connections.delete(connection.id);
+        this.deleteConnection(connection.id);
         continue;
       }
       // BUG-4: a deferred holder gets this commit (and its watermark) from the log in its catch-up.
       if (only === undefined && this.behind.has(connection.host)) continue;
-      const queryFrames = live?.get(connection.id) ?? [];
+      const queryFrames = live?.get(connection.id);
+      const useWlp1 = only === undefined && connection.negotiated.packedPages === true && this.options.wlp1Active?.() === true;
+      if (useWlp1) {
+        // WLP1 binary fan-out handles replica deltas for packedPages sockets; keep live queries and scope presence intact.
+        connection.sentRevision = Math.max(connection.sentRevision, transaction.revision);
+        const pool = hostPool(connection.host);
+        const ops: SocketOp[] = [];
+        if (queryFrames) {
+          for (let q = 0; q < queryFrames.length; q++) ops.push(["f", queryFrames[q]!]);
+        }
+        let watermark = transaction.revision;
+        const computed = this.options.live?.computedRevisions(connection.id);
+        if (computed) {
+          for (let c = 0; c < computed.length; c++) {
+            const rev = computed[c]!;
+            if (rev < watermark) watermark = rev;
+          }
+        }
+        pool.sockets[connection.id] = { ops, watermark, subscriptionEpoch: connection.epoch } as ScopedSocketWork;
+        continue;
+      }
       const { frames, removed } = applyTransaction(connection.subscriptions, transaction, collapsed, reads, eventShare, this.options.tenantId);
-      for (const subscription of removed) {
-        subscription.mask.clear();
-        connection.tokens.delete(subscription.id);
+      let removedIds: string[] | undefined;
+      if (removed.length) {
+        removedIds = [];
+        for (let r = 0; r < removed.length; r++) {
+          const subscription = removed[r]!;
+          subscription.mask.clear();
+          connection.tokens.delete(subscription.id);
+          removeFromList(connection.subList, subscription);
+          removedIds.push(subscription.id);
+        }
       }
       connection.sentRevision = Math.max(connection.sentRevision, transaction.revision);
       const pool = hostPool(connection.host);
@@ -1590,15 +2110,38 @@ export class ReplicaDeliveryEngine {
         if (at === undefined) { at = pool.shared.length; pool.shared.push(text); pool.index.set(text, at); }
         return at;
       };
-      const ops: SocketOp[] = [...queryFrames.map((text): SocketOp => ["f", text]), ...frames.map((frame) => this.op(connection, frame, share))];
-      const watermark = Math.min(transaction.revision, ...(this.options.live?.computedRevisions(connection.id) ?? []));
-      pool.sockets[connection.id] = { ops, watermark, subscriptionEpoch: connection.epoch, ...(removed.length ? { removed: removed.map((s) => s.id) } : {}) } as ScopedSocketWork;
+      const qLen = queryFrames ? queryFrames.length : 0;
+      const ops: SocketOp[] = [];
+      for (let q = 0; q < qLen; q++) ops.push(["f", queryFrames![q]!]);
+      for (let f = 0; f < frames.length; f++) ops.push(this.op(connection, frames[f]!, share));
+      const computed = this.options.live?.computedRevisions(connection.id);
+      let watermark = transaction.revision;
+      if (computed) {
+        for (let c = 0; c < computed.length; c++) {
+          if (computed[c]! < watermark) watermark = computed[c]!;
+        }
+      }
+      pool.sockets[connection.id] = { ops, watermark, subscriptionEpoch: connection.epoch, ...(removedIds ? { removed: removedIds } : {}) } as ScopedSocketWork;
     }
 
     // A commit's watermark reaches every holder, including those with no work this time; each gets only its texts.
     const out: Array<[string, ReplicaDelivery, number]> = [];
-    const hosts = only !== undefined ? new Set([only]) : new Set([...byHost.keys(), ...this.knownHosts].filter((host) => !this.behind.has(host)));
-    for (const host of hosts) {
+    const targetHosts: string[] = [];
+    if (only !== undefined) {
+      targetHosts.push(only);
+    } else {
+      const seen = new Set<string>();
+      for (let i = 0; i < hostOrder.length; i++) {
+        const h = hostOrder[i]!;
+        if (!this.behind.has(h) && !seen.has(h)) { seen.add(h); targetHosts.push(h); }
+      }
+      for (let i = 0; i < this.knownHosts.length; i++) {
+        const h = this.knownHosts[i]!;
+        if (!this.behind.has(h) && !seen.has(h)) { seen.add(h); targetHosts.push(h); }
+      }
+    }
+    for (let i = 0; i < targetHosts.length; i++) {
+      const host = targetHosts[i]!;
       const entry = byHost.get(host);
       out.push([host, this.payload(entry ? entry.shared : [], entry ? entry.sockets : {}, transaction.revision, membership && { revision: transaction.revision, ...membership }), transaction.revision]);
     }
@@ -1650,13 +2193,15 @@ export class ReplicaDeliveryEngine {
    */
   private async sendAll(payloads: Array<[string, ReplicaDelivery, number]>): Promise<void> {
     const outlet = this.options.outlet;
-    for (const [host, payload, revision] of payloads) {
+    for (let i = 0; i < payloads.length; i++) {
+      const entry = payloads[i]!;
+      const host = entry[0], payload = entry[1], revision = entry[2];
       if (this.paused(host)) { void this.send(host, payload, revision); continue; }
       let deferred = this.behind.get(host);
       if (!deferred && outlet.admits) {
         const parts = splitPayload(payload);
         let fits = true;
-        for (const part of parts) if (!outlet.admits(host, part)) { fits = false; break; }
+        for (let p = 0; p < parts.length; p++) if (!outlet.admits(host, parts[p]!)) { fits = false; break; }
         if (!fits) deferred = this.defer(host, this.delivered?.revision ?? 0);
       }
       if (deferred) this.queueDeferred(deferred, payload, revision);
@@ -1671,16 +2216,19 @@ export class ReplicaDeliveryEngine {
       return Promise.resolve();
     }
     const parts = splitPayload(payload);
-    for (const part of parts.slice(0, -1)) void this.sendOne(host, part, 0);
-    return this.sendOne(host, parts[parts.length - 1]!, revision);
+    const lastIdx = parts.length - 1;
+    for (let i = 0; i < lastIdx; i++) void this.sendOne(host, parts[i]!, 0);
+    return this.sendOne(host, parts[lastIdx]!, revision);
   }
 
   private accept(host: string, payload: ReplicaDelivery, receipt: ReplicaReceipt, revision: number): void {
     if (this.paused(host) || Object.keys(receipt.scopeRequired ?? {}).length) return;
     const missing = new Set(receipt.missing ?? []);
-    for (const connection of this.connections.values()) {
+    const snapshot = this.connectionList.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      const connection = snapshot[i]!;
       if (connection.host !== host) continue;
-      if (missing.has(connection.id)) { this.drop(connection); this.connections.delete(connection.id); continue; }
+      if (missing.has(connection.id)) { this.drop(connection); this.deleteConnection(connection.id); continue; }
       const work = payload.sockets[connection.id] as ScopedSocketWork | undefined;
       if (!work || work.subscriptionEpoch !== connection.epoch) continue;
       const watermark = work.watermark;
@@ -1690,7 +2238,10 @@ export class ReplicaDeliveryEngine {
   }
 
   private paused(host: string): boolean {
-    return [this.recovering.get(host), this.fencing.get(host)].some((state) => state && !state.catchup);
+    const rec = this.recovering.get(host);
+    if (rec && !rec.catchup) return true;
+    const fence = this.fencing.get(host);
+    return Boolean(fence && !fence.catchup);
   }
 
   /** Exactly one coalesced allowance per fresh external client/commit event.
@@ -1707,18 +2258,44 @@ export class ReplicaDeliveryEngine {
   /** Fails `only` (connection id -> its initial requests), else every pending initial request of `host`'s sockets. */
   private failInitials(host: string, only?: Readonly<Record<string, InitialRequestRef[]>>): Promise<void> {
     const requests: Record<string, InitialRequestRef[]> = Object.create(null);
-    if (only) Object.assign(requests, only);
-    else for (const connection of this.connections.values()) if (connection.host === host && connection.initials.size) requests[connection.id] = [...connection.initials.values()];
-    if (!Object.keys(requests).length) return Promise.resolve();
+    if (only) {
+      Object.assign(requests, only);
+    } else {
+      const list = this.connectionList;
+      for (let i = 0; i < list.length; i++) {
+        const connection = list[i]!;
+        if (connection.host === host && connection.initialList.length) {
+          requests[connection.id] = connection.initialList.slice();
+        }
+      }
+    }
+    const reqIds = Object.keys(requests);
+    if (!reqIds.length) return Promise.resolve();
     // Normal admission only. A recovery-required/capacity/old-holder failure
     // stays explicitly undeliverable; it cannot bypass the shared byte fence.
-    const payload: ReplicaDelivery = { v: REPLICA_DELIVERY_VERSION, instance: this.instance, shared: [], sockets: {},
-      initialFailure: { v: 1, reason: "delivery-recovery-failed", requests: Object.fromEntries(Object.entries(requests)) } };
-    return this.options.outlet.send(host, payload).then(receipt => {
+    const plainRequests: Record<string, InitialRequestRef[]> = {};
+    for (let i = 0; i < reqIds.length; i++) {
+      const id = reqIds[i]!;
+      plainRequests[id] = requests[id]!;
+    }
+    const payload: ReplicaDelivery = {
+      v: REPLICA_DELIVERY_VERSION, instance: this.instance, shared: [], sockets: {},
+      initialFailure: { v: 1, reason: "delivery-recovery-failed", requests: plainRequests },
+    };
+    return this.options.outlet.send(host, payload).then((receipt) => {
       if (receipt?.initialFailureAck !== 1) throw new Error("GONVEX_DELIVERY_INITIAL_FAILURE_UNSUPPORTED");
-      for (const [id, refs] of Object.entries(requests)) for (const ref of refs) {
-        const connection = this.connections.get(id), current = connection?.initials.get(ref.generation);
-        if (current?.epoch === ref.epoch && current.kind === ref.kind && current.id === ref.id && current.path === ref.path) connection!.initials.delete(ref.generation);
+      for (let i = 0; i < reqIds.length; i++) {
+        const id = reqIds[i]!;
+        const refs = requests[id]!;
+        const connection = this.connections.get(id);
+        if (!connection) continue;
+        for (let j = 0; j < refs.length; j++) {
+          const ref = refs[j]!;
+          const current = connection.initials.get(ref.generation);
+          if (current?.epoch === ref.epoch && current.kind === ref.kind && current.id === ref.id && current.path === ref.path) {
+            deleteConnectionInitial(connection, ref.generation);
+          }
+        }
       }
     });
   }
@@ -1732,18 +2309,38 @@ export class ReplicaDeliveryEngine {
    */
   private failInvalidInitial(host: string, payload: ReplicaDelivery): Promise<void> {
     const requests: Record<string, InitialRequestRef[]> = Object.create(null);
-    for (const [id, work] of Object.entries(payload.sockets)) {
+    const socketIds = Object.keys(payload.sockets);
+    const refs = new Map<number, InitialRequestRef>();
+    let count = 0;
+    for (let s = 0; s < socketIds.length; s++) {
+      const id = socketIds[s]!;
+      const work = payload.sockets[id]!;
       const connection = this.connections.get(id);
       if (!connection || (work as ScopedSocketWork).subscriptionEpoch !== connection.epoch) continue;
-      for (const subscription of Object.keys(work.opened ?? {})) this.remove(connection, subscription);
-      const refs = new Map<number, InitialRequestRef>();
-      for (const ref of [work.initialScope, ...(work.initialCompletions ?? []).map((c) => c.request)]) {
-        const current = ref && connection.initials.get(ref.generation);
-        if (current && current.epoch === ref.epoch && current.kind === ref.kind && current.id === ref.id && current.path === ref.path) refs.set(ref.generation, current);
+      if (work.opened) {
+        const openedIds = Object.getOwnPropertyNames(work.opened);
+        for (let o = 0; o < openedIds.length; o++) this.remove(connection, openedIds[o]!);
       }
-      if (refs.size) requests[id] = [...refs.values()];
+      refs.clear();
+      const collected: InitialRequestRef[] = [];
+      const addMatching = (ref: InitialRequestRef | undefined) => {
+        if (!ref) return;
+        const current = connection.initials.get(ref.generation);
+        if (current && current.epoch === ref.epoch && current.kind === ref.kind && current.id === ref.id && current.path === ref.path && !refs.has(ref.generation)) {
+          refs.set(ref.generation, current);
+          collected.push(current);
+        }
+      };
+      addMatching(work.initialScope);
+      const completions = work.initialCompletions;
+      if (completions) {
+        for (let c = 0; c < completions.length; c++) addMatching(completions[c]!.request);
+      }
+      if (collected.length) {
+        requests[id] = collected;
+        count += collected.length;
+      }
     }
-    const count = Object.values(requests).reduce((n, refs) => n + refs.length, 0);
     this.stats.initialInvariantFailures += 1;
     console.error(`delivery: invalid initial work for ${host} (initial-invariant): failing ${count} initial request(s), not the holder`);
     span("tenant.initialInvalid", { reason: "initial-invariant", requests: count });
@@ -1772,38 +2369,52 @@ export class ReplicaDeliveryEngine {
 
   private dropHost(host: string): void {
     this.undefer(host);
-    for (const connection of this.connections.values()) if (connection.host === host) {
-      this.stats.resets += connection.subscriptions.size;
-      this.drop(connection);
-      this.accepted.delete(connection.id);
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) {
+      const connection = list[i]!;
+      if (connection.host === host) {
+        this.stats.resets += connection.subscriptions.size;
+        this.drop(connection);
+        this.accepted.delete(connection.id);
+      }
     }
   }
 
-  private captureRecoveryInitials(host:string,scopes?:Readonly<Record<string,number>>):RecoveryInitialCapture<Connection> {
-    const entries=[...this.connections.values()].filter(connection=>connection.host===host
-      &&(!scopes||(Object.hasOwn(scopes,connection.id)&&scopes[connection.id]===connection.epoch)))
-      .map(connection=>({id:connection.id,owner:connection,epoch:connection.epoch,refs:connection.initials}));
-    const capture=captureRecoveryInitials(entries);
-    this.stats.recoveryInitialsOffered+=capture.offered;
-    this.stats.recoveryInitialsOmitted+=capture.omitted;
+  private captureRecoveryInitials(host: string, scopes?: Readonly<Record<string, number>>): RecoveryInitialCapture<Connection> {
+    const entries: Array<{ id: string; owner: Connection; epoch: number; refs: Map<number, InitialRequestRef> }> = [];
+    const list = this.connectionList;
+    for (let i = 0; i < list.length; i++) {
+      const connection = list[i]!;
+      if (connection.host === host && (!scopes || (Object.hasOwn(scopes, connection.id) && scopes[connection.id] === connection.epoch))) {
+        entries.push({ id: connection.id, owner: connection, epoch: connection.epoch, refs: connection.initials });
+      }
+    }
+    const capture = captureRecoveryInitials(entries);
+    this.stats.recoveryInitialsOffered += capture.offered;
+    this.stats.recoveryInitialsOmitted += capture.omitted;
     return capture;
   }
-  private applyRecoveryInitialFacts(capture:RecoveryInitialCapture<Connection>,receipt:ReplicaReceipt):void {
-    const cleanup=recoveryInitialCleanup(capture,receipt.initialCompletions,id=>{
-      const connection=this.connections.get(id);
-      return connection?{id,owner:connection,epoch:connection.epoch,refs:connection.initials}:undefined;
+
+  private applyRecoveryInitialFacts(capture: RecoveryInitialCapture<Connection>, receipt: ReplicaReceipt): void {
+    const cleanup = recoveryInitialCleanup(capture, receipt.initialCompletions, (id) => {
+      const connection = this.connections.get(id);
+      return connection ? { id, owner: connection, epoch: connection.epoch, refs: connection.initials } : undefined;
     });
-    if(!cleanup){this.stats.recoveryInitialFactsRejected++;return;}
+    if (!cleanup) { this.stats.recoveryInitialFactsRejected++; return; }
     // One synchronous validated plan; these processing facts grant NO progress.
-    for(const {id,request} of cleanup)this.connections.get(id)!.initials.delete(request.generation);
-    this.stats.recoveryInitialsCleared+=cleanup.length;
+    for (let i = 0; i < cleanup.length; i++) {
+      const item = cleanup[i]!;
+      const conn = this.connections.get(item.id);
+      if (conn) deleteConnectionInitial(conn, item.request.generation);
+    }
+    this.stats.recoveryInitialsCleared += cleanup.length;
   }
 
   /** The challenge's authoritative epochs stamp EMPTY work only. */
   private requestScopeFence(host: string, supplied?: Readonly<Record<string, number>>): void {
     if (this.recovering.has(host) || this.fencing.get(host)?.pending) return;
     const state: HostBarrier = { pending: true, retryAt: 0, catchup: false };
-    this.fencing.set(host, state);
+    this.setBarrier(this.fencing, this.fencingHosts, host, state);
     void this.options.serial(async () => {
       this.dropHost(host);
       this.options.outlet.discard(host);
@@ -1812,38 +2423,58 @@ export class ReplicaDeliveryEngine {
       const challenged = await challenge;
       const scopes = challenged?.scopeRequired;
       if (!scopes) throw new Error("delivery scope challenge was not understood");
-      const capture=this.captureRecoveryInitials(host,scopes);
+      const capture = this.captureRecoveryInitials(host, scopes);
       const sockets: Record<string, SocketWork> = {};
-      for (const [id, epoch] of Object.entries(scopes)) {
+      const scopeIds = Object.keys(scopes);
+      for (let i = 0; i < scopeIds.length; i++) {
+        const id = scopeIds[i]!;
+        const epoch = scopes[id]!;
         if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("invalid delivery scope challenge");
-        sockets[id] = { ops: [], subscriptionEpoch: epoch,
-          ...(capture.requests[id]?{recoveryInitials:capture.requests[id]}:{}) } as ScopedSocketWork;
+        sockets[id] = {
+          ops: [], subscriptionEpoch: epoch,
+          ...(capture.requests[id] ? { recoveryInitials: capture.requests[id] } : {}),
+        } as ScopedSocketWork;
       }
       const receipt = await this.options.outlet.send(host, this.payload([], sockets));
       if (!receipt || Object.keys(receipt.scopeRequired ?? {}).length) throw new Error("delivery scope fence was not applied");
       const missing = new Set(receipt.missing ?? []);
-      for (const [id, epoch] of Object.entries(scopes)) if (!missing.has(id) && receipt.scopeAck?.[id] !== epoch) throw new Error("delivery scope fence was not acknowledged");
-      this.applyRecoveryInitialFacts(capture,receipt);
-      await this.finishBarrier(host, state, this.fencing);
-    }).catch(error => this.barrierFailed(host, state, this.fencing, error));
+      for (let i = 0; i < scopeIds.length; i++) {
+        const id = scopeIds[i]!;
+        const epoch = scopes[id]!;
+        if (!missing.has(id) && receipt.scopeAck?.[id] !== epoch) throw new Error("delivery scope fence was not acknowledged");
+      }
+      this.applyRecoveryInitialFacts(capture, receipt);
+      await this.finishBarrier(host, state, this.fencing, this.fencingHosts);
+    }).catch((error) => this.barrierFailed(host, state, this.fencing, error));
   }
 
   /** Catch-up is enqueued in one invocation turn; later normal sends stay behind its RPC acknowledgment. */
-  private async finishBarrier(host: string, state: HostBarrier, owners: Map<string, HostBarrier>): Promise<void> {
+  private async finishBarrier(host: string, state: HostBarrier, owners: Map<string, HostBarrier>, ownerHosts: string[]): Promise<void> {
     const catchup = await this.options.serial(async () => {
       if (owners.get(host) !== state) throw new Error("delivery barrier superseded");
       const result = await this.options.read((db) => {
-        const ids = new Set([...this.connections.values()].filter((c) => c.host === host).map((c) => c.id));
+        const ids = new Set<string>();
+        const idList: string[] = [];
+        for (let i = 0; i < this.connectionList.length; i++) {
+          const c = this.connectionList[i]!;
+          if (c.host === host) { ids.add(c.id); idList.push(c.id); }
+        }
         const frames = this.options.live?.applyFeedSnapshot(db, { kind: "reset" }, undefined, ids);
         const clock = readClock(sqlOf(db));
         const sockets: Record<string, SocketWork> = {};
-        for (const id of ids) {
+        for (let i = 0; i < idList.length; i++) {
+          const id = idList[i]!;
           const computed = this.options.live?.computedRevisions(id) ?? [];
-          sockets[id] = { ops: (frames?.get(id) ?? []).map((text) => ["f", text] as const), subscriptionEpoch: this.connections.get(id)!.epoch, watermark: computed.length ? Math.min(...computed) : 0 } as ScopedSocketWork;
+          const liveFrames = frames?.get(id);
+          const ops: SocketOp[] = [];
+          if (liveFrames) {
+            for (let f = 0; f < liveFrames.length; f++) ops.push(["f", liveFrames[f]!]);
+          }
+          sockets[id] = { ops, subscriptionEpoch: this.connections.get(id)!.epoch, watermark: computed.length ? Math.min(...computed) : 0 } as ScopedSocketWork;
         }
         // Catch-up concerns only the freshly authorized known connections.
         // A global zero watermark would challenge unrelated quiet sockets.
-        return { payload: Object.keys(sockets).length ? this.payload([], sockets) : undefined, revision: clock.revision };
+        return { payload: idList.length ? this.payload([], sockets) : undefined, revision: clock.revision };
       });
       // All actual receivers already acknowledged the real reset/rebuild.
       // With no remaining recipient/work, no receipt or progress is invented.
@@ -1853,11 +2484,19 @@ export class ReplicaDeliveryEngine {
       // but cannot be delivered before catch-up was acknowledged. Floors stay
       // zero until the barrier's receipt resolves and ownership is cleared.
       state.catchup = true;
-      for (const [id, queries] of [...this.deferredQueries]) {
-        const own = queries.filter((query) => query.socket.host === host);
+      const deferredSnapshot = this.deferredQueryIds.slice();
+      for (let d = 0; d < deferredSnapshot.length; d++) {
+        const id = deferredSnapshot[d]!;
+        const queries = this.deferredQueries.get(id);
+        if (!queries) continue;
+        const own: DeferredQuery[] = [];
+        for (let q = 0; q < queries.length; q++) {
+          if (queries[q]!.socket.host === host) own.push(queries[q]!);
+        }
         if (!own.length) continue;
-        this.deferredQueries.delete(id);
-        for (const query of own) {
+        this.deleteDeferredQueries(id);
+        for (let q = 0; q < own.length; q++) {
+          const query = own[q]!;
           if ((query.socket.subscriptionEpoch ?? 0) !== this.epochs.get(id)) continue;
           const replies = await this.options.read((db) => [query.snapshot(db)]);
           this.queryReply(query.socket, replies);
@@ -1867,13 +2506,13 @@ export class ReplicaDeliveryEngine {
       return { ...result, receipt };
     });
     if (!catchup.payload) {
-      if (owners.get(host) === state) { owners.delete(host); this.kick(); }
+      if (owners.get(host) === state) { this.deleteBarrier(owners, ownerHosts, host); this.kick(); }
       return;
     }
     const accepted = await catchup.receipt;
     if (!accepted || Object.keys(accepted.scopeRequired ?? {}).length) throw new Error("delivery catch-up was discarded or unscoped");
     if (owners.get(host) !== state) return;
-    owners.delete(host);
+    this.deleteBarrier(owners, ownerHosts, host);
     this.accept(host, catchup.payload, accepted, catchup.revision);
     this.kick();
   }
@@ -1882,65 +2521,102 @@ export class ReplicaDeliveryEngine {
     const existing = this.recovering.get(host);
     if (existing?.pending) return;
     const state: HostBarrier = { pending: true, retryAt: 0, catchup: false };
-    this.fencing.delete(host);
-    this.recovering.set(host, state); // Suppress immediately, before the serialized reset job can run.
+    this.deleteBarrier(this.fencing, this.fencingHosts, host);
+    this.setBarrier(this.recovering, this.recoveringHosts, host, state); // Suppress immediately, before the serialized reset job can run.
     void this.options.serial(async () => {
       this.dropHost(host);
-      const capture=this.captureRecoveryInitials(host);
-      const payload: RecoveryDelivery = { ...this.payload([], {}), recovery: { reason: "change-feed-lagged" },
-        ...(capture.offered?{recoveryInitials:capture.requests}:{}) };
-      if (this.options.outlet.reset) return { recovery: this.options.outlet.reset(host, payload),capture };
+      const capture = this.captureRecoveryInitials(host);
+      const payload: RecoveryDelivery = {
+        ...this.payload([], {}), recovery: { reason: "change-feed-lagged" },
+        ...(capture.offered ? { recoveryInitials: capture.requests } : {}),
+      };
+      if (this.options.outlet.reset) return { recovery: this.options.outlet.reset(host, payload), capture };
       this.options.outlet.discard(host);
-      return { recovery: this.options.outlet.send(host, payload),capture };
-    }).then(async ({ recovery,capture }) => {
+      return { recovery: this.options.outlet.send(host, payload), capture };
+    }).then(async ({ recovery, capture }) => {
       const receipt = await recovery as RecoveryReceipt | undefined;
       if (receipt?.recoveryAck !== 1) throw new Error("GONVEX_DELIVERY_RECOVERY_UNSUPPORTED");
-      this.applyRecoveryInitialFacts(capture,receipt);
-      await this.finishBarrier(host, state, this.recovering);
-    }).catch(error => this.barrierFailed(host, state, this.recovering, error));
+      this.applyRecoveryInitialFacts(capture, receipt);
+      await this.finishBarrier(host, state, this.recovering, this.recoveringHosts);
+    }).catch((error) => this.barrierFailed(host, state, this.recovering, error));
   }
 
   private sendOne(host: string, payload: ReplicaDelivery, revision: number, membershipOnly = false, first = false): Promise<void> {
     if (!membershipOnly && this.paused(host)) return Promise.resolve();
     if (invalidInitialWork(payload)) return this.failInvalidInitial(host, payload);
     this.stats.payloads += 1;
-    const owners = new Map(Object.keys(payload.sockets).map(id => [id, this.connections.get(id)]));
+    const socketIds = Object.keys(payload.sockets);
+    const owners = new Map<string, Connection | undefined>();
+    for (let i = 0; i < socketIds.length; i++) {
+      const id = socketIds[i]!;
+      owners.set(id, this.connections.get(id));
+    }
     const outlet = this.options.outlet;
     return (first && outlet.sendFirst ? outlet.sendFirst(host, payload) : outlet.send(host, payload)).then((receipt) => {
       if (Object.keys(receipt?.scopeRequired ?? {}).length) { this.requestScopeFence(host, receipt!.scopeRequired); return; }
       if (!receipt) return; // discarded work certifies nothing
-      const expected = new Map(Object.entries(payload.sockets).filter(([,work])=>work.initialCompletions?.length));
+      const expected = new Map<string, SocketWork>();
+      const expectedIds: string[] = [];
+      for (let i = 0; i < socketIds.length; i++) {
+        const id = socketIds[i]!;
+        const work = payload.sockets[id]!;
+        if (work.initialCompletions?.length) {
+          expected.set(id, work);
+          expectedIds.push(id);
+        }
+      }
       const answered = receipt.initialCompletions ?? {};
-      if (Object.keys(answered).some(id=>!expected.has(id))) throw new Error("unmatched initial completion receipt");
+      const answeredIds = Object.keys(answered);
+      for (let i = 0; i < answeredIds.length; i++) {
+        if (!expected.has(answeredIds[i]!)) throw new Error("unmatched initial completion receipt");
+      }
       const sockets: Record<string, SocketWork> = { ...payload.sockets };
       let initialProgress = true;
-      for (const [id, work] of expected) {
-        const offered = new Map(work.initialCompletions!.map(c=>[c.request.generation,c]));
+      const offered = new Map<number, InitialCompletion>();
+      const seen = new Set<number>();
+      for (let i = 0; i < expectedIds.length; i++) {
+        const id = expectedIds[i]!;
+        const work = expected.get(id)!;
+        offered.clear();
+        seen.clear();
+        const completions = work.initialCompletions!;
+        for (let c = 0; c < completions.length; c++) {
+          const comp = completions[c]!;
+          offered.set(comp.request.generation, comp);
+        }
         const statuses = answered[id];
         if (!Array.isArray(statuses) || statuses.length !== offered.size) throw new Error("GONVEX_INITIAL_COMPLETION_UNSUPPORTED");
-        const seen = new Set<number>();
         let progress = true;
         const current = this.connections.get(id), sameOwner = !!current && current === owners.get(id) && current.epoch === work.subscriptionEpoch;
-        for (const status of statuses) {
+        for (let s = 0; s < statuses.length; s++) {
+          const status = statuses[s]!;
           const completion = offered.get(status.generation);
           if (!completion || seen.has(status.generation) || (status.status !== "enqueued" && status.status !== "obsolete")) throw new Error("invalid initial completion receipt");
           seen.add(status.generation);
           if (completion.outcome !== "accepted" || status.status !== "enqueued" || !sameOwner) progress = false;
         }
         if (!progress) {
-          const {watermark:_watermark,...without}=work; sockets[id]=without; initialProgress=false;
+          const { watermark: _watermark, ...without } = work;
+          sockets[id] = without;
+          initialProgress = false;
         }
       }
       // No obsolete/refused completion may donate its watermark to another
       // accepted completion in a mixed/split initial payload.
-      const {watermark:_global,...withoutGlobal}=payload;
-      this.accept(host, initialProgress ? payload : {...withoutGlobal,sockets}, receipt, initialProgress ? revision : 0);
-      for (const [id, work] of expected) {
+      const { watermark: _global, ...withoutGlobal } = payload;
+      this.accept(host, initialProgress ? payload : { ...withoutGlobal, sockets }, receipt, initialProgress ? revision : 0);
+      for (let i = 0; i < expectedIds.length; i++) {
+        const id = expectedIds[i]!;
+        const work = expected.get(id)!;
         const current = this.connections.get(id);
         if (!current || current !== owners.get(id) || current.epoch !== work.subscriptionEpoch) continue;
-        for (const completion of work.initialCompletions!) {
+        const completions = work.initialCompletions!;
+        for (let c = 0; c < completions.length; c++) {
+          const completion = completions[c]!;
           const ref = current.initials.get(completion.request.generation);
-          if (ref?.epoch === completion.request.epoch && ref.kind === completion.request.kind && ref.id === completion.request.id && ref.path === completion.request.path) current.initials.delete(ref.generation);
+          if (ref?.epoch === completion.request.epoch && ref.kind === completion.request.kind && ref.id === completion.request.id && ref.path === completion.request.path) {
+            deleteConnectionInitial(current, ref.generation);
+          }
         }
       }
     }).catch((error) => {
@@ -1948,8 +2624,10 @@ export class ReplicaDeliveryEngine {
       this.requestRecovery(host);
     });
   }
+}
 
-
+function waitTimer(clock: DeliveryClock, ms: number, onHandle: (handle: unknown) => void): Promise<void> {
+  return new Promise<void>((resolve) => { onHandle(clock.setTimeout(resolve, ms)); });
 }
 
 /**
@@ -1958,20 +2636,42 @@ export class ReplicaDeliveryEngine {
  */
 function invalidInitialWork(payload: ReplicaDelivery): boolean {
   if (payload.initialFailure || payload.recovery) return false;
-  if (!Object.values(payload.sockets).some((work) => work.initialScope || work.initialCompletions?.length)) return false;
+  const socketIds = Object.keys(payload.sockets);
+  let hasInitial = false;
+  for (let i = 0; i < socketIds.length; i++) {
+    const work = payload.sockets[socketIds[i]!]!;
+    if (work.initialScope || work.initialCompletions?.length) { hasInitial = true; break; }
+  }
+  if (!hasInitial) return false;
   return !initialDeliveryOnly(payload);
 }
 
 /** lib.rs `membership_affects`: a `members` change in the access columns, by Member id and account id. */
 function membershipChanges(transaction: FeedTransaction): { members: string[]; accounts: string[] } | undefined {
   const members = new Set<string>(), accounts = new Set<string>();
-  for (const change of transaction.changes) {
+  const changes = transaction.changes;
+  for (let i = 0; i < changes.length; i++) {
+    const change = changes[i]!;
     if (change.table !== "members") continue;
-    if (!change.changedColumns.some((c) => c === "account_id" || c === "status" || c === "role" || c === "permissions" || c === "membership_revision")) continue;
-    for (const row of [change.oldValue, change.newValue]) {
-      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-      if (typeof row.id === "string") members.add(row.id);
-      if (typeof row.account_id === "string") accounts.add(row.account_id);
+    const cols = change.changedColumns;
+    let relevant = false;
+    for (let c = 0; c < cols.length; c++) {
+      const col = cols[c];
+      if (col === "account_id" || col === "status" || col === "role" || col === "permissions" || col === "membership_revision") {
+        relevant = true;
+        break;
+      }
+    }
+    if (!relevant) continue;
+    const oldRow = change.oldValue;
+    if (oldRow && typeof oldRow === "object" && !Array.isArray(oldRow)) {
+      if (typeof oldRow.id === "string") members.add(oldRow.id);
+      if (typeof oldRow.account_id === "string") accounts.add(oldRow.account_id);
+    }
+    const newRow = change.newValue;
+    if (newRow && typeof newRow === "object" && !Array.isArray(newRow)) {
+      if (typeof newRow.id === "string") members.add(newRow.id);
+      if (typeof newRow.account_id === "string") accounts.add(newRow.account_id);
     }
   }
   return members.size || accounts.size ? { members: [...members], accounts: [...accounts] } : undefined;

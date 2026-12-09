@@ -106,4 +106,60 @@ describe("edge-auth stateless Ed25519 session tokens", () => {
     expect(rev2.prune(nowSec + 61)).toBe(1);
     expect(await verifySessionToken(token, keyring, { nowSec, revocations: rev2 })).toMatchObject({ ok: true });
   });
+
+  it("signs and verifies visibilityClass and isAdmin claims and rejects tampering", async () => {
+    const signing = await generateEdgeSigningKey("k-vis-1");
+    const keyring = new Map<string, EdgeVerifyKey>([["k-vis-1", { kid: "k-vis-1", publicKey: signing.publicKey }]]);
+    const nowSec = 1_795_000_000;
+
+    const adminTok = await mintSessionToken(signing, {
+      jti: "tok-admin",
+      projectId: "p1",
+      tenantId: "t1",
+      accountId: "a1",
+      memberId: "m1",
+      role: "admin",
+      membershipRev: 3,
+      permsLo: 1,
+      permsHi: 0,
+      anonymous: false,
+      iatSec: nowSec,
+      expSec: nowSec + 300,
+      visibilityClass: "admin",
+      isAdmin: true,
+    });
+    const adminRes = await verifySessionToken(adminTok, keyring, { nowSec: nowSec + 5 });
+    expect(adminRes.ok).toBe(true);
+    if (!adminRes.ok) throw new Error("expected ok");
+    expect(adminRes.claims.visibilityClass).toBe("admin");
+    expect(adminRes.claims.isAdmin).toBe(true);
+
+    const classTok = await mintSessionToken(signing, {
+      jti: "tok-class",
+      projectId: "p1",
+      tenantId: "t1",
+      accountId: "a2",
+      memberId: "m2",
+      role: "member",
+      membershipRev: 2,
+      permsLo: 0,
+      permsHi: 0,
+      anonymous: false,
+      iatSec: nowSec,
+      expSec: nowSec + 300,
+      visibilityClass: "class-0123456789abcdef",
+      isAdmin: false,
+    });
+    const classRes = await verifySessionToken(classTok, keyring, { nowSec: nowSec + 5 });
+    expect(classRes.ok).toBe(true);
+    if (!classRes.ok) throw new Error("expected ok");
+    expect(classRes.claims.visibilityClass).toBe("class-0123456789abcdef");
+    expect(classRes.claims.isAdmin).toBeUndefined();
+
+    // Tampering with the visibilityClass string breaks the Ed25519 signature.
+    const pos = classTok.length - 95;
+    const tampered = classTok.slice(0, pos) + (classTok[pos] === "a" ? "b" : "a") + classTok.slice(pos + 1);
+    const bad = await verifySessionToken(tampered, keyring, { nowSec: nowSec + 5 });
+    expect(bad.ok).toBe(false);
+  });
 });

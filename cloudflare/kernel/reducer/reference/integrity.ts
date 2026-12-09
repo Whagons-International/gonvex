@@ -270,9 +270,6 @@ function nextVersions(sql: CaptureSql, count: number): bigint {
   return BigInt(String(last));
 }
 
-/** reference_integrity.rs `next_version`. */
-const nextVersion = (sql: CaptureSql) => nextVersions(sql, 1);
-
 /**
  * reference_integrity.rs `apply_target_delta` for every nonzero delta of one
  * row (distinct targets). A positive delta adds owners and enforces
@@ -323,6 +320,26 @@ function addTargets(sql: CaptureSql, counts: Iterable<readonly [Target, number]>
          WHERE enforced_table IS NULL
            AND (target_table,target_id,target_state) IN (SELECT value->>0, value->>1, value->>2 FROM json_each(?1))`,
       [items],
+    );
+  }
+}
+
+/** Enforces any un-enforced edges whose target received a positive delta (net-zero delete+reinsert in same batch). */
+function enforceExistingTargets(sql: CaptureSql, targets: readonly Target[]): void {
+  if (targets.length === 0) return;
+  const sorted = sortedUnique([...targets]);
+  for (const chunk of chunks(sorted)) {
+    sql.run(
+      `UPDATE _gonvex_reference_edges
+         SET enforced_table=target_table,enforced_id=target_id,enforced_state=target_state
+         WHERE enforced_table IS NULL
+           AND (target_table,target_id,target_state) IN (
+             SELECT j.value->>0, j.value->>1, j.value->>2
+             FROM json_each(?1) j
+             JOIN _gonvex_reference_targets t
+               ON t.table_name=j.value->>0 AND t.row_id=j.value->>1 AND t.state=j.value->>2
+           )`,
+      [list(chunk)],
     );
   }
 }
@@ -378,6 +395,11 @@ class Ledger {
   private readonly configurations = new Map<string, Configuration | null>();
   /** Edges of source rows, by (table, row): read once per page and kept current. */
   private readonly edges = new Map<string, Edge[]>();
+  /** Page-level write batch: coalesces per-row edge and target updates into O(1) batched SQL statements per page. */
+  private batching = false;
+  private readonly touchedSources = new Map<string, { table: string; rowId: string; initialEdges: Edge[]; hadDelete: Set<string> }>();
+  private readonly batchedTargetDeltas = new Map<string, [Target, number]>();
+  private readonly batchedPositiveTargets = new Map<string, Target>();
 
   private constructor(
     private readonly sql: CaptureSql,
@@ -433,6 +455,95 @@ class Ledger {
     this.configurations.set(tupleKey([binding, rowId]), value);
   }
 
+  /** Prefetches configuration rows for a page of `(binding, rowId)` pairs in one statement per chunk. */
+  prefetchConfigurations(pairs: readonly (readonly [string, string])[]): void {
+    if (pairs.length === 0) return;
+    const wanted = sortedUnique(pairs.filter(([binding, id]) => !this.configurations.has(tupleKey([binding, id]))) as (readonly [string, string])[]);
+    for (const chunk of chunks(wanted)) {
+      for (const pair of chunk) this.configurations.set(tupleKey(pair), null);
+      const rows = this.sql.run(
+        `SELECT c.binding_name, c.row_id, c.document, CAST(c.version AS TEXT)
+         FROM json_each(?1) j JOIN _gonvex_reference_configurations c ON c.binding_name=j.value->>0 AND c.row_id=j.value->>1`,
+        [list(chunk)],
+      ).rows;
+      for (const row of rows) {
+        this.configurations.set(tupleKey([String(row[0]), String(row[1])]), {
+          document: String(row[2]),
+          version: BigInt(String(row[3])),
+        });
+      }
+    }
+  }
+
+  /** Enables page-level write batching; call `flushBatch()` at page end or before any barrier. */
+  beginBatch(): void {
+    this.batching = true;
+  }
+
+  /** Flushes all buffered edge deletes, edge inserts, and target deltas in batched `json_each` statements. */
+  flushBatch(): void {
+    if (this.touchedSources.size > 0) {
+      const allDeletes: [string, string, string, string, string][] = [];
+      const allInserts: [string, string, string, string, string, string][] = [];
+      for (const [sourceKey, info] of this.touchedSources) {
+        const finalEdges = this.edges.get(sourceKey) ?? [];
+        const finalKeys = new Set<string>();
+        for (const edge of finalEdges) finalKeys.add(tupleKey(edge));
+        const initialKeys = new Set<string>();
+        for (const edge of info.initialEdges) {
+          const k = tupleKey(edge);
+          initialKeys.add(k);
+          if (info.hadDelete.has(k) || !finalKeys.has(k)) {
+            allDeletes.push([info.rowId, edge[0], edge[1], edge[2], edge[3]]);
+          }
+        }
+        for (const edge of finalEdges) {
+          const k = tupleKey(edge);
+          if (!initialKeys.has(k) || info.hadDelete.has(k)) {
+            allInserts.push([edge[0], info.table, info.rowId, edge[1], edge[2], edge[3]]);
+          }
+        }
+      }
+      this.touchedSources.clear();
+      for (const chunk of chunks(allDeletes)) {
+        this.sql.run(
+          `DELETE FROM _gonvex_reference_edges
+             WHERE (source_id,rule_name,target_table,target_id,target_state)
+               IN (SELECT value->>0, value->>1, value->>2, value->>3, value->>4 FROM json_each(?1))`,
+          [list(chunk)],
+        );
+      }
+      for (const chunk of chunks(allInserts)) {
+        this.sql.run(
+          `INSERT INTO _gonvex_reference_edges
+             (rule_name,source_table,source_id,target_table,target_id,target_state,
+              enforced_table,enforced_id,enforced_state)
+             SELECT value->>0, value->>1, value->>2, value->>3, value->>4, value->>5, value->>3, value->>4, value->>5
+             FROM json_each(?1) WHERE true ON CONFLICT DO NOTHING`,
+          [list(chunk)],
+        );
+      }
+    }
+    if (this.batchedTargetDeltas.size > 0 || this.batchedPositiveTargets.size > 0) {
+      const nonZero: [Target, number][] = [];
+      const netZeroPositive: Target[] = [];
+      for (const [key, entry] of this.batchedTargetDeltas) {
+        if (entry[1] !== 0) nonZero.push(entry);
+        else if (this.batchedPositiveTargets.has(key)) netZeroPositive.push(entry[0]);
+      }
+      this.batchedTargetDeltas.clear();
+      this.batchedPositiveTargets.clear();
+      if (nonZero.length > 0) applyTargetDeltas(this.sql, nonZero);
+      if (netZeroPositive.length > 0) enforceExistingTargets(this.sql, netZeroPositive);
+    }
+  }
+
+  /** Ends page-level write batching after flushing all remaining buffered writes. */
+  endBatch(): void {
+    this.flushBatch();
+    this.batching = false;
+  }
+
   /** Reads the edges of these source rows in one statement per chunk. */
   prefetchEdges(sources: readonly (readonly [string, string])[]): void {
     const wanted = sortedUnique(sources.filter(([table, id]) => !this.edges.has(tupleKey([table, id]))) as (readonly [string, string])[]);
@@ -486,30 +597,24 @@ class Ledger {
   private syncRow(table: string, rowId: string | null, document: Json | undefined, previous: Json | undefined): void {
     const desired = this.desired(table, document);
     if (rowId !== null) {
+      const sourceKey = tupleKey([table, rowId]);
+      const existing = this.existingEdges(table, rowId);
       // Preserve unchanged edges: an inventoried legacy violation must
       // not be silently repaired or re-enforced by an unrelated update.
       const wanted = new Set(desired.map(tupleKey));
-      const stale = this.existingEdges(table, rowId).filter((edge) => !wanted.has(tupleKey(edge)));
-      for (const chunk of chunks(stale)) {
-        this.sql.run(
-          `DELETE FROM _gonvex_reference_edges WHERE source_id=?1
-             AND (rule_name,target_table,target_id,target_state) IN (SELECT value->>0, value->>1, value->>2, value->>3 FROM json_each(?2))`,
-          [rowId, list(chunk)],
-        );
+      let info = this.touchedSources.get(sourceKey);
+      if (!info) {
+        info = { table, rowId, initialEdges: existing.slice(), hadDelete: new Set() };
+        this.touchedSources.set(sourceKey, info);
       }
-      for (const chunk of chunks(desired)) {
-        this.sql.run(
-          `INSERT INTO _gonvex_reference_edges
-             (rule_name,source_table,source_id,target_table,target_id,target_state,
-              enforced_table,enforced_id,enforced_state)
-             SELECT value->>0, ?1, ?2, value->>1, value->>2, value->>3, value->>1, value->>2, value->>3
-             FROM json_each(?3) WHERE true ON CONFLICT DO NOTHING`,
-          [table, rowId, list(chunk)],
-        );
+      for (const edge of existing) {
+        const k = tupleKey(edge);
+        if (!wanted.has(k)) info.hadDelete.add(k);
       }
-      this.edges.set(tupleKey([table, rowId]), desired);
+      this.edges.set(sourceKey, desired);
     }
     this.syncTargets(table, previous, document);
+    if (!this.batching) this.flushBatch();
   }
 
   /** Desired edges of one row, sorted and unique. */
@@ -628,6 +733,10 @@ class Ledger {
     const previousId = previous === undefined ? null : fieldText(previous, table.key);
     const documentId = document === undefined ? null : fieldText(document, table.key);
     const bindings = this.bindingsOf(source);
+    if (bindings.length > 0 && this.batching) {
+      // Flush buffered edge/target mutations before any configuration SQL (e.g. legacy edge check).
+      this.flushBatch();
+    }
     if (previousId !== null && bindings.length > 0 && (document === undefined || documentId !== previousId)) {
       this.sql.run(
         "DELETE FROM _gonvex_reference_configurations WHERE row_id=?1 AND binding_name IN (SELECT value FROM json_each(?2))",
@@ -647,32 +756,43 @@ class Ledger {
         );
         if (Number(legacy) !== 0) throw violation("configuration has unresolved legacy dependents");
       }
+      const changedBindings: [string, string][] = [];
       for (const binding of bindings) {
         const projected = configuration(document, binding.columns);
         const stored = this.configuration(binding.name, documentId);
         const parsed = stored === null ? undefined : tryParse(stored.document);
         if (parsed !== undefined && equal(parsed, projected)) continue;
-        const version = nextVersion(this.sql);
-        const text = stringify(projected);
+        changedBindings.push([binding.name, stringify(projected)]);
+      }
+      if (changedBindings.length > 0) {
+        const lastVersion = nextVersions(this.sql, changedBindings.length);
+        const firstVersion = lastVersion - BigInt(changedBindings.length) + 1n;
+        const rowsToUpsert: [string, string, string, string][] = [];
+        for (let i = 0; i < changedBindings.length; i++) {
+          const [bindingName, text] = changedBindings[i]!;
+          const version = firstVersion + BigInt(i);
+          rowsToUpsert.push([bindingName, documentId, text, version.toString()]);
+          this.remember(bindingName, documentId, { document: text, version });
+        }
         this.sql.run(
           `INSERT INTO _gonvex_reference_configurations(binding_name,row_id,document,version)
-             VALUES(?1,?2,?3,CAST(?4 AS INTEGER)) ON CONFLICT(binding_name,row_id)
+             SELECT value->>0, value->>1, value->>2, CAST(value->>3 AS INTEGER) FROM json_each(?1) WHERE true
+             ON CONFLICT(binding_name,row_id)
              DO UPDATE SET document=excluded.document,version=excluded.version`,
-          [binding.name, documentId, text, version.toString()],
+          [list(rowsToUpsert)],
         );
-        this.remember(binding.name, documentId, { document: text, version });
       }
     }
-    const deltas = new Map<string, [Target, number]>();
     const add = (target: Target, delta: number) => {
       const key = tupleKey(target);
-      const entry = deltas.get(key);
-      if (entry === undefined) deltas.set(key, [target, delta]);
+      if (delta > 0) this.batchedPositiveTargets.set(key, target);
+      const entry = this.batchedTargetDeltas.get(key);
+      if (entry === undefined) this.batchedTargetDeltas.set(key, [target, delta]);
       else entry[1] += delta;
     };
     for (const target of this.rowTargets(source, document)) add(target, 1);
     for (const target of previousTargets) add(target, -1);
-    applyTargetDeltas(this.sql, [...deltas.values()].filter(([, delta]) => delta !== 0));
+    if (!this.batching) this.flushBatch();
   }
 }
 
@@ -707,15 +827,36 @@ export function flushReferences(sql: CaptureSql): FlushStats {
     };
     const staged = page.map((row) => ({ table: String(row[1]), old: parse(row[2]), next: parse(row[3]) }));
     const sources: [string, string][] = [];
+    const configPairs: [string, string][] = [];
+    const hasBindings = ledger.bindings.length > 0;
     for (const { table, old, next } of staged) {
       if (old instanceof JsonError || next instanceof JsonError) continue;
-      sources.push(...ledger.changedSources(table, old, next));
+      const changed = ledger.changedSources(table, old, next);
+      for (const src of changed) sources.push(src);
+      if (hasBindings) {
+        const bindingsOf = ledger.bindingsOf(table);
+        for (const binding of bindingsOf) {
+          for (const [, id] of changed) configPairs.push([binding.name, id]);
+        }
+      }
     }
     ledger.prefetchEdges(sources);
-    for (const { table, old, next } of staged) {
-      if (old instanceof JsonError) throw violation(`invalid staged row image: ${old.message}`);
-      if (next instanceof JsonError) throw violation(`invalid staged row image: ${next.message}`);
-      ledger.changed(table, old, next);
+    if (configPairs.length > 0) ledger.prefetchConfigurations(configPairs);
+    ledger.beginBatch();
+    try {
+      for (const { table, old, next } of staged) {
+        if (old instanceof JsonError) {
+          ledger.flushBatch();
+          throw violation(`invalid staged row image: ${old.message}`);
+        }
+        if (next instanceof JsonError) {
+          ledger.flushBatch();
+          throw violation(`invalid staged row image: ${next.message}`);
+        }
+        ledger.changed(table, old, next);
+      }
+    } finally {
+      ledger.endBatch();
     }
     processed += page.length;
     last = String(page[page.length - 1]![0]);
@@ -876,25 +1017,53 @@ function declareIn(sql: CaptureSql, catalog: Json): void {
   const dangling = Number(scalar(sql.run("SELECT count(*) FROM pragma_foreign_key_check('_gonvex_reference_edges')")) ?? 0);
   if (dangling > 0) throw violation("FOREIGN KEY constraint failed: a declared reference would dangle");
   for (const table of previousTables) dropStagingTriggers(sql, table);
-  for (const ledgerTable of ["edges", "targets", "rules", "keys", "configurations", "bindings", "tables"]) {
-    sql.run(`DELETE FROM _gonvex_reference_${ledgerTable}`);
-  }
+  sql.run("DELETE FROM _gonvex_reference_edges");
+  sql.run("DELETE FROM _gonvex_reference_targets");
+  sql.run("DELETE FROM _gonvex_reference_rules");
+  sql.run("DELETE FROM _gonvex_reference_keys");
+  sql.run("DELETE FROM _gonvex_reference_configurations");
+  sql.run("DELETE FROM _gonvex_reference_bindings");
+  sql.run("DELETE FROM _gonvex_reference_tables");
+
+  const tableRows: [string, string, string][] = [];
+  const keyRows: [string, string, string][] = [];
+  const knownKeys = new Set<string>();
   for (const entry of tables) {
     const name = fieldText(entry, "name") ?? "";
     const key = fieldText(entry, "key") ?? "";
-    sql.run("INSERT INTO _gonvex_reference_tables(table_name,key_column,live_when) VALUES(?1,?2,?3)", [name, key, fieldText(entry, "live") ?? ""]);
-    const keys: [string, string][] = [[name, key]];
+    tableRows.push([name, key, fieldText(entry, "live") ?? ""]);
+    keyRows.push([name, name, key]);
+    knownKeys.add(name);
     const aliases = get(entry, "targetKeys");
-    for (const alias of Array.isArray(aliases) ? aliases : []) keys.push([fieldText(alias, "name") ?? "", fieldText(alias, "column") ?? ""]);
-    for (const [token, column] of keys) {
-      sql.run("INSERT INTO _gonvex_reference_keys(table_name,token_name,key_column) VALUES(?1,?2,?3)", [name, token, column]);
+    if (Array.isArray(aliases)) {
+      for (const alias of aliases) {
+        const token = fieldText(alias, "name") ?? "";
+        keyRows.push([name, token, fieldText(alias, "column") ?? ""]);
+        knownKeys.add(token);
+      }
     }
+  }
+  if (tableRows.length > 0) {
+    sql.run(
+      `INSERT INTO _gonvex_reference_tables(table_name,key_column,live_when)
+         SELECT value->>0, value->>1, value->>2 FROM json_each(?1)`,
+      [list(tableRows)],
+    );
+  }
+  if (keyRows.length > 0) {
+    sql.run(
+      `INSERT INTO _gonvex_reference_keys(table_name,token_name,key_column)
+         SELECT value->>0, value->>1, value->>2 FROM json_each(?1)`,
+      [list(keyRows)],
+    );
   }
 
   const bindingsValue = get(catalog, "bindings");
   let bindings: Json[] = [];
   if (Array.isArray(bindingsValue)) bindings = bindingsValue;
   else if (bindingsValue !== undefined) throw violation("invalid configuration bindings");
+  const bindingRows: [string, string, string][] = [];
+  const knownBindings = new Set<string>();
   for (const entry of bindings) {
     const name = fieldText(entry, "name") ?? "";
     const source = fieldText(entry, "source") ?? "";
@@ -907,16 +1076,28 @@ function declareIn(sql: CaptureSql, catalog: Json): void {
       if (!columnExists(sql, source, text)) throw violation(`configuration binding ${name} needs existing columns`);
       columnNames.push(text);
     }
-    sql.run("INSERT INTO _gonvex_reference_bindings(name,source_table,columns_) VALUES(?1,?2,?3)", [name, source, stringify(columnNames)]);
+    bindingRows.push([name, source, stringify(columnNames)]);
+    knownBindings.add(name);
+  }
+  if (bindingRows.length > 0) {
+    sql.run(
+      `INSERT INTO _gonvex_reference_bindings(name,source_table,columns_)
+         SELECT value->>0, value->>1, value->>2 FROM json_each(?1)`,
+      [list(bindingRows)],
+    );
   }
 
+  const ruleRows: [string | null, string | null, string][] = [];
   for (const rule of references) {
-    validateRule(sql, rule, tableNames);
-    sql.run("INSERT INTO _gonvex_reference_rules(name,source_table,declaration) VALUES(?1,?2,?3)", [
-      fieldText(rule, "name"),
-      fieldText(rule, "source"),
-      stringify(rule),
-    ]);
+    validateRule(rule, tableNames, knownBindings, knownKeys);
+    ruleRows.push([fieldText(rule, "name"), fieldText(rule, "source"), stringify(rule)]);
+  }
+  if (ruleRows.length > 0) {
+    sql.run(
+      `INSERT INTO _gonvex_reference_rules(name,source_table,declaration)
+         SELECT value->>0, value->>1, value->>2 FROM json_each(?1)`,
+      [list(ruleRows)],
+    );
   }
 
   // Inventory: configurations and target tokens for every table first, then
@@ -980,7 +1161,12 @@ function declareIn(sql: CaptureSql, catalog: Json): void {
   );
 }
 
-function validateRule(sql: CaptureSql, rule: Json, tableNames: ReadonlySet<string>): void {
+function validateRule(
+  rule: Json,
+  tableNames: ReadonlySet<string>,
+  knownBindings: ReadonlySet<string>,
+  knownKeys: ReadonlySet<string>,
+): void {
   const name = fieldText(rule, "name");
   const label = name ?? "";
   const has = (key: string) => get(rule, key) !== undefined;
@@ -1014,7 +1200,7 @@ function validateRule(sql: CaptureSql, rule: Json, tableNames: ReadonlySet<strin
     else throw violation(`reference ${label} needs configuration lookup steps`);
     for (const step of steps) {
       const binding = fieldText(step, "binding") ?? "";
-      const declared = Number(scalar(sql.run("SELECT EXISTS(SELECT 1 FROM _gonvex_reference_bindings WHERE name=?1)", [binding]))) !== 0;
+      const declared = knownBindings.has(binding);
       const from = fieldText(step, "from") ?? "container";
       if (!declared || fieldText(step, "key") === null || !["container", "document", "configuration"].includes(from)) {
         throw violation(`reference ${label} needs a declared configuration binding and key`);
@@ -1031,7 +1217,7 @@ function validateRule(sql: CaptureSql, rule: Json, tableNames: ReadonlySet<strin
   if (has("target")) targets.push(fieldText(rule, "target"));
   if (isObject(targetsValue)) targets.push(...[...targetsValue.values()].map((target) => textOf(target)));
   for (const target of targets) {
-    const known = Number(scalar(sql.run("SELECT EXISTS(SELECT 1 FROM _gonvex_reference_keys WHERE token_name=?1)", [target]))) !== 0;
+    const known = target !== null && knownKeys.has(target);
     if (!known) throw violation(`reference ${compiled.name} has unknown target ${target ?? ""}`);
   }
 }

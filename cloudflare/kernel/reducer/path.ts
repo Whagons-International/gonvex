@@ -20,6 +20,7 @@
 // written together just before commit.
 
 import type { CommitNotice } from "../capture/finalize.ts";
+import type { TxLogCommitSummary } from "../tx-log/index";
 import { directSql, type CaptureSql } from "../capture/sql.ts";
 import { validateValue, SchemaError, type TenantModuleHost, type Identity, type InvocationInfo } from "../host/src/index.js";
 import type { ReducerCallRequest } from "../session/decode";
@@ -52,6 +53,8 @@ export interface CommittedCall {
   readonly outboxWritten: boolean;
   /** The revision changed `members` (Rust `members_changed`: the membership projector has work). */
   readonly membersChanged: boolean;
+  /** Compact triggerless/dual `_gonvex_tx_changes` summary when TxLog capture was active. */
+  readonly txLog?: TxLogCommitSummary | undefined;
 }
 
 export interface ReducerPathOptions {
@@ -341,12 +344,19 @@ export class ReducerPath {
     };
     if (!report.ok) return fail({ message: report.error!.message, class: report.error!.class });
     const notice = commit?.notice;
+    const txLog = commit?.txLog;
     const byKind = report.stats.byKind;
     const outboxWritten = (byKind["actionEnqueue"] ?? 0) + (byKind["scheduleAfter"] ?? 0) + (byKind["scheduleAt"] ?? 0) > 0;
     if (commit?.committed) {
-      this.options.onCommit?.({ notice, outboxWritten, membersChanged: notice?.tables.includes("members") ?? false });
+      this.options.onCommit?.({
+        notice,
+        outboxWritten,
+        membersChanged: notice?.tables.includes("members") ?? false,
+        ...(txLog !== undefined ? { txLog } : {}),
+      });
     }
-    return { ok: true, result: report.value ?? "null", committedRevision: notice?.revision };
+    const committedRevision = notice?.revision ?? (txLog !== undefined && txLog.changes.length > 0 ? txLog.seq : undefined);
+    return { ok: true, result: report.value ?? "null", committedRevision };
   }
 
   private async runDisarming(call: Parameters<TenantModuleHost["run"]>[0]): ReturnType<TenantModuleHost["run"]> {

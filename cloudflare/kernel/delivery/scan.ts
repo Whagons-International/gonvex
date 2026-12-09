@@ -55,17 +55,22 @@ export function scanPlan(
     parameters.push(resolved.direct["account.id"] ?? "");
     predicates.push(`EXISTS (SELECT 1 FROM members AS _gonvex_member WHERE _gonvex_member.account_id = $${parameters.length} AND _gonvex_member.status = 'active')`);
   }
-  for (const column of definition.excludeWhenSet) predicates.push(`r.${quote(column)} IS NULL`);
-  for (const [column, argument] of definition.equalFilters) {
+  for (let i = 0; i < definition.excludeWhenSet.length; i++) {
+    predicates.push(`r.${quote(definition.excludeWhenSet[i]!)} IS NULL`);
+  }
+  for (let i = 0; i < definition.equalFilters.length; i++) {
+    const [column, argument] = definition.equalFilters[i]!;
     if (!Object.hasOwn(rawArgs, argument)) throw errors.invalidArguments();
     const value = rawArgs[argument]!;
     parameters.push(value);
     predicates.push(`r.${quote(column)} ${value === null ? "IS" : "="} $${parameters.length}`);
   }
-  const columns = definition.columns.map((column) => {
+  const columns: (readonly [string, JsonKind])[] = new Array(definition.columns.length);
+  for (let i = 0; i < definition.columns.length; i++) {
+    const column = definition.columns[i]!;
     quote(column);
-    return [column, kinds.get(column) ?? "text"] as const;
-  });
+    columns[i] = [column, kinds.get(column) ?? "text"] as const;
+  }
   quote(definition.key);
   const orderColumn = definition.orderBy ? (quote(definition.orderBy), definition.orderBy) : undefined;
   return {
@@ -188,7 +193,9 @@ export async function scanWindow(
           options.progress.statements += 1;
           options.progress.rowsRead += result.rowsRead;
         }
-        for (const row of result.rows) {
+        const rows = result.rows;
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r]!;
           const text = row[0];
           after = [row[1] ?? null, row[2] ?? null];
           const admitted = collector.push(typeof text === "string" ? text : String(text));

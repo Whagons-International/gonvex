@@ -31,17 +31,22 @@ import type { JsonKind } from "../storage/values.ts";
 import { HandleCache } from "../visibility/class.ts";
 import type { JsonObject, JsonValue } from "../visibility/json.ts";
 import type { VisibilityPlan } from "../visibility/plan.ts";
-import { resolveMember, resolveWithParents, resolvedDependencyColumns } from "../visibility/principal.ts";
+import { resolveMember, resolveWithParents } from "../visibility/principal.ts";
 import type { ResolvedVisibility } from "../visibility/resolved.ts";
 import type { VisibilityRegistry } from "../visibility/tenant.ts";
 import { Aggregate, canonical, hashesDigest, utf8Length } from "./canonical.ts";
 import { bounded, type ReplicaDefinition, type ReplicaModule } from "./definition.ts";
 import {
+  createSnapshotPageStamp,
   deltaFrame,
+  deltaFrameRawUpserts,
   errorFrame,
   needHashesFrame,
   readyFrame,
   snapshotFrame,
+  snapshotFrameRaw,
+  snapshotPage,
+  stampSnapshotPage,
   type Cursor,
   type PageMetadata,
 } from "./frames.ts";
@@ -58,22 +63,37 @@ import {
   type ScanProgress,
   type ScannedRow,
 } from "./scan.ts";
-import { retainedRowBytes, snapshotCache, type CachedSnapshot } from "./snapshot-cache.ts";
+import {
+  decodeAllRowsJson,
+  decodeInlineHashesJson,
+  decodePageSlice,
+  decodeRowHash,
+  decodeRowKey,
+  decodeRowText,
+  packSnapshotRows,
+  snapshotCache,
+  wholeSetDigestOf,
+  type CachedSnapshot,
+  type PackedRows,
+} from "./snapshot-cache.ts";
 import { span } from "./spans.ts";
 import {
   CHUNK_BYTES,
   INLINE_HASH_LIMIT,
   MAX_SNAPSHOT_FRAME_BYTES,
+  PAGE_BYTES,
+  PAGE_ROWS,
   PageWriter,
   RETAIN_BYTES,
   argsText,
   cacheableVisibility,
+  collectWatchTables,
   cursorResumable,
   noteSchema,
   snapshotKey,
   sqlOf,
   tablesChanged,
-  visibilityFingerprintOf,
+  visibilityClassFingerprint,
   type OpenRequest,
   type Subscription,
 } from "./subscription.ts";
@@ -81,6 +101,7 @@ import {
   ReplicaError,
   collectionFiltersAdmit,
   errors,
+  isObject,
   projectRow,
   visible,
   type ReplicaWindow,
@@ -362,24 +383,12 @@ function sameCursor(a: OpenRequest["cursor"], b: Cursor): boolean {
   return a !== undefined && a.epoch === b.epoch && a.revision === b.revision;
 }
 
-function uniqueSorted(items: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i]!;
-    if (!seen.has(item)) {
-      seen.add(item);
-      out.push(item);
-    }
+function validateArgs(definition: ReplicaDefinition, rawArgs: JsonValue): void {
+  if (!isObject(rawArgs)) throw errors.invalidArguments();
+  const filters = definition.equalFilters;
+  for (let i = 0; i < filters.length; i++) {
+    if (!Object.hasOwn(rawArgs, filters[i]![1])) throw errors.invalidArguments();
   }
-  out.sort();
-  return out;
-}
-
-function watchTablesFor(plan: VisibilityPlan, resolved: ResolvedVisibility, table: string): string[] {
-  const deps = [...resolvedDependencyColumns(plan, resolved).tables()];
-  deps.push(table, "members");
-  return uniqueSorted(deps);
 }
 
 function probeSnapshotCacheSync(
@@ -393,35 +402,58 @@ function probeSnapshotCacheSync(
   clock: Clock,
   readOnly: boolean,
 ): { readonly key: string | undefined; readonly fingerprint: string; readonly schema: number; readonly cached: CachedSnapshot | undefined; readonly why: string } {
-  const rawKey = cacheableVisibility(plan) ? snapshotKey(request, input) : undefined;
-  if (rawKey === undefined) return { key: undefined, fingerprint: "", schema: -1, cached: undefined, why: "uncacheable" };
-  let key: string | undefined = rawKey;
-  let cached = snapshotCache.get(input.registry, key);
-  if (readOnly && !cached) return { key, fingerprint: "", schema: -1, cached: undefined, why: "absent" };
-  const fingerprint = visibilityFingerprintOf(resolved);
+  if (!cacheableVisibility(plan)) {
+    return { key: undefined, fingerprint: "", schema: -1, cached: undefined, why: "uncacheable" };
+  }
+  const fingerprint = visibilityClassFingerprint(plan, resolved, bounded(definition));
+  const key = snapshotKey(request, input, fingerprint, input.paged);
+  if (key === undefined) return { key: undefined, fingerprint: "", schema: -1, cached: undefined, why: "uncacheable" };
+  let lookupKey = key;
+  let cached = snapshotCache.get(input.registry, lookupKey);
+  // Warm/resumable opens and packed WLP1 bootstraps do not depend on JSON framing mode:
+  // reuse an entry cached under the other framing mode if present.
+  const framingAgnostic = readOnly || (input.packedBootstrap && request.bootstrapId !== undefined);
+  if (framingAgnostic && !cached) {
+    const altKey = snapshotKey(request, input, fingerprint, !input.paged);
+    if (altKey !== undefined) {
+      const alt = snapshotCache.get(input.registry, altKey);
+      if (alt) {
+        lookupKey = altKey;
+        cached = alt;
+      }
+    }
+  }
+  if (readOnly && !cached) return { key, fingerprint, schema: -1, cached: undefined, why: "absent" };
   let why = cached ? "" : "absent";
-  if (cached && cached.fingerprint !== fingerprint) { cached = undefined; why = "fingerprint"; }
-  if (cached && (cached.epoch !== clock.epoch || cached.revision < clock.retained || cached.revision > clock.revision)) { cached = undefined; why = "history"; }
+  if (cached && cached.fingerprint !== fingerprint) {
+    cached = undefined;
+    why = "fingerprint";
+  }
+  if (cached && (cached.epoch !== clock.epoch || cached.revision < clock.retained || cached.revision > clock.revision)) {
+    snapshotCache.delete(input.registry, lookupKey);
+    cached = undefined;
+    why = "history";
+  }
   if (readOnly && !cached) return { key, fingerprint, schema: -1, cached: undefined, why };
 
-  const tables = watchTablesFor(plan, resolved, definition.table);
   const schema = storage.schemaGeneration;
-  const captured = input.registry.principals.capturedTables(memo);
-  let allCaptured = true;
+  const tables = collectWatchTables(plan, resolved, definition.table, true);
+  const captured = input.registry.principals.capturedTables(memo as unknown as StorageSession);
   for (let i = 0; i < tables.length; i++) {
-    if (!captured.has(tables[i]!)) { allCaptured = false; break; }
+    if (!captured.has(tables[i]!)) {
+      return { key: undefined, fingerprint, schema, cached: undefined, why: "uncaptured" };
+    }
   }
-  let verdict = "ok";
-  if (!allCaptured) verdict = "uncaptured";
-  else if (cached && cached.schema !== schema) verdict = "schema";
-  else if (cached !== undefined && cached.revision < clock.revision) {
-    if (cached.revision < clock.retained) verdict = "history";
-    else verdict = tablesChanged(storage, cached.revision, clock.revision, tables) ? "changed" : "ok";
+  if (cached && cached.schema !== schema) {
+    snapshotCache.delete(input.registry, lookupKey);
+    return { key, fingerprint, schema, cached: undefined, why: "schema" };
   }
-
-  if (verdict === "uncaptured") { key = undefined; cached = undefined; }
-  else if (verdict === "schema") { cached = undefined; why = "schema"; }
-  else if (verdict !== "ok" && cached) { cached = undefined; why = verdict; }
+  if (cached && cached.revision < clock.revision) {
+    if (tablesChanged(storage, cached.revision, clock.revision, tables)) {
+      snapshotCache.delete(input.registry, lookupKey);
+      return { key, fingerprint, schema, cached: undefined, why: "changed" };
+    }
+  }
   return { key, fingerprint, schema, cached, why };
 }
 
@@ -429,24 +461,48 @@ function storeSnapshotCache(
   registry: VisibilityRegistry,
   cacheMeta: { readonly key: string | undefined; readonly fingerprint: string; readonly schema: number },
   clock: Clock,
+  request: OpenRequest,
+  input: CohortSliceInput,
+  definition: ReplicaDefinition,
+  digest: Aggregate,
   kept: readonly ScannedRow[],
   window: ReplicaWindow,
-): void {
-  if (cacheMeta.key === undefined) return;
-  const slim = new Array<ScannedRow>(kept.length);
-  for (let i = 0; i < kept.length; i++) {
-    const row = kept[i]!;
-    slim[i] = { key: row.key, text: row.text, hash: row.hash, value: {}, bytes: row.bytes };
-  }
-  snapshotCache.set(registry, cacheMeta.key, {
+): CachedSnapshot | undefined {
+  if (cacheMeta.key === undefined) return undefined;
+  const cursor: Cursor = { epoch: clock.epoch, revision: clock.revision };
+  const pageMeta: PageMetadata = {
+    path: request.path,
+    definition,
+    scope: input.scope,
+    visibilityScope: input.visibilityScope,
+    truncated: window.truncated,
+  };
+  const final = digest.digest();
+  const reserve = input.paged
+    ? utf8Length(snapshotPage({ id: request.id, cursor, meta: pageMeta, snapshotId: "00000000-0000-0000-0000-000000000000", sequence: 9999, last: true, rows: [], digest: final })) + 1
+    : 0;
+  const packed = packSnapshotRows(kept, {
+    paged: input.paged,
+    maxPageBodyBytes: Math.max(1, PAGE_BYTES - reserve),
+    pageRows: PAGE_ROWS,
+    inlineHashLimit: INLINE_HASH_LIMIT,
+  });
+  const entry: CachedSnapshot = {
     epoch: clock.epoch,
     revision: clock.revision,
     fingerprint: cacheMeta.fingerprint,
     schema: cacheMeta.schema,
-    rows: slim,
+    packed: packed.packed,
+    aggregate: packed.aggregate,
+    wholeSetDigest: packed.wholeSetDigest,
+    inlineHashesBytes: packed.inlineHashesBytes,
+    pageSlices: packed.pageSlices,
+    maxPageBodyBytes: packed.maxPageBodyBytes,
     window: { ...window },
-    bytes: retainedRowBytes(slim),
-  });
+    bytes: packed.bytes,
+  };
+  snapshotCache.set(registry, cacheMeta.key, entry);
+  return entry;
 }
 
 function inferPageCols(
@@ -481,23 +537,13 @@ function inferPageCols(
   return { cols, colKinds };
 }
 
-/**
- * Encodes a collection's admitted rows into a single WLP1 binary frame stream (`F_PAGE`* + `F_END`).
- * Returns the binary message bytes, page count, and resolved `colKinds` for the metadata header.
- */
-export function encodeWlp1BootstrapTable(
+function encodeWlp1Objects(
   tableId: number,
   columns: readonly string[],
   catalog: ReadonlyMap<string, JsonKind>,
-  rows: readonly ScannedRow[],
+  objects: readonly JsonObject[],
   revision: number,
 ): { readonly bytes: Uint8Array; readonly pages: number; readonly colKinds: readonly ColumnKind[] } {
-  const objects = new Array<JsonObject>(rows.length);
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]!;
-    // Snapshot-cache hits store `value: {}` to avoid retaining parsed objects; parse once from `row.text`.
-    objects[i] = Object.keys(row.value).length > 0 || row.text === "{}" ? row.value : (JSON.parse(row.text) as JsonObject);
-  }
   const { cols, colKinds } = inferPageCols(columns, catalog, objects);
   const ver = revision & 0x7fffffff;
   const parts: Uint8Array[] = [];
@@ -522,6 +568,142 @@ export function encodeWlp1BootstrapTable(
   }
   parts.push(encodeFrame({ k: F_END, seq: revision }));
   return { bytes: concatFrames(parts), pages: pageCount, colKinds };
+}
+
+/**
+ * Encodes a collection's admitted rows into a single WLP1 binary frame stream (`F_PAGE`* + `F_END`).
+ * Returns the binary message bytes, page count, and resolved `colKinds` for the metadata header.
+ */
+export function encodeWlp1BootstrapTable(
+  tableId: number,
+  columns: readonly string[],
+  catalog: ReadonlyMap<string, JsonKind>,
+  rows: readonly ScannedRow[],
+  revision: number,
+): { readonly bytes: Uint8Array; readonly pages: number; readonly colKinds: readonly ColumnKind[] } {
+  const objects = new Array<JsonObject>(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    objects[i] = Object.keys(row.value).length > 0 || row.text === "{}" ? row.value : (JSON.parse(row.text) as JsonObject);
+  }
+  return encodeWlp1Objects(tableId, columns, catalog, objects, revision);
+}
+
+/** Encodes a binary-packed `SnapshotCache` entry's rows directly into a WLP1 binary stream. */
+function encodeWlp1PackedTable(
+  tableId: number,
+  columns: readonly string[],
+  catalog: ReadonlyMap<string, JsonKind>,
+  packed: PackedRows,
+  revision: number,
+): { readonly bytes: Uint8Array; readonly pages: number; readonly colKinds: readonly ColumnKind[] } {
+  const objects = new Array<JsonObject>(packed.count);
+  for (let i = 0; i < packed.count; i++) {
+    objects[i] = JSON.parse(decodeRowText(packed, i)) as JsonObject;
+  }
+  return encodeWlp1Objects(tableId, columns, catalog, objects, revision);
+}
+
+function finalizeCachedColdFrames(
+  storage: StorageSession,
+  request: OpenRequest,
+  input: CohortSliceInput,
+  definition: ReplicaDefinition,
+  cursor: Cursor,
+  digest: Aggregate,
+  window: ReplicaWindow,
+  cached: CachedSnapshot,
+  packedTableId: number | undefined,
+): { readonly ops: SocketOp[]; readonly binary: Uint8Array[]; readonly binaryBytes: number; readonly packedTable: boolean } {
+  const meta: PageMetadata = {
+    path: request.path,
+    definition,
+    scope: input.scope,
+    visibilityScope: input.visibilityScope,
+    truncated: window.truncated,
+  };
+  const finalDigest = digest.digest();
+  const packed = cached.packed;
+
+  if (packedTableId !== undefined && request.bootstrapId !== undefined) {
+    const encoded = encodeWlp1PackedTable(
+      packedTableId,
+      definition.columns,
+      storage.catalogOf(definition.table).columns,
+      packed,
+      cursor.revision,
+    );
+    const header = bootstrapTableFrame({
+      bootstrapId: request.bootstrapId,
+      id: request.id,
+      path: request.path,
+      tableId: packedTableId,
+      table: definition.table,
+      key: definition.key,
+      columns: definition.columns,
+      colKinds: encoded.colKinds,
+      cursor,
+      digest: finalDigest,
+      rows: packed.count,
+      pages: encoded.pages,
+      truncated: window.truncated,
+      definition,
+      scope: input.scope,
+      visibilityScope: input.visibilityScope,
+    });
+    const ops: SocketOp[] = [
+      ["f", header],
+      ["b", 0],
+      ["f", readyFrame(request.id, cursor, finalDigest, definition, request.path, window.truncated)],
+    ];
+    return { ops, binary: [encoded.bytes], binaryBytes: encoded.bytes.byteLength, packedTable: true };
+  }
+
+  if (!input.paged) {
+    const inline = packed.count <= INLINE_HASH_LIMIT;
+    const frame = snapshotFrameRaw({
+      id: request.id,
+      rowsJson: decodeAllRowsJson(packed),
+      cursor,
+      meta,
+      ...(inline ? { digest: wholeSetDigestOf(cached), hashesJson: decodeInlineHashesJson(cached) } : {}),
+    });
+    if (utf8Length(frame) >= MAX_SNAPSHOT_FRAME_BYTES) {
+      throw new ReplicaError("replica snapshot exceeds the outbound frame limit; negotiate replicaSnapshotPages");
+    }
+    return {
+      ops: [["f", frame], ["f", readyFrame(request.id, cursor, finalDigest, definition, request.path, window.truncated)]],
+      binary: [],
+      binaryBytes: 0,
+      packedTable: false,
+    };
+  }
+
+  const snapshotId = crypto.randomUUID();
+  const stamp = createSnapshotPageStamp(snapshotId, request.id, cursor, meta, finalDigest);
+  const slices = cached.pageSlices;
+  if (slices && slices.length > 0) {
+    const maxSeq = slices.length - 1;
+    const callerReserve = utf8Length(stampSnapshotPage(stamp, maxSeq, true, "")) + 1;
+    if (cached.maxPageBodyBytes + callerReserve <= PAGE_BYTES) {
+      const ops: SocketOp[] = new Array<SocketOp>(slices.length + 1);
+      for (let p = 0; p < slices.length; p++) {
+        ops[p] = ["f", stampSnapshotPage(stamp, p, p === maxSeq, decodePageSlice(packed, slices[p]!))];
+      }
+      ops[slices.length] = ["f", readyFrame(request.id, cursor, finalDigest, definition, request.path, window.truncated)];
+      return { ops, binary: [], binaryBytes: 0, packedTable: false };
+    }
+  }
+
+  const pages = new PageWriter({ id: request.id, cursor, meta }, finalDigest);
+  for (let i = 0; i < packed.count; i++) {
+    pages.push(decodeRowText(packed, i));
+  }
+  const pageFrames = pages.finish(finalDigest);
+  const ops: SocketOp[] = new Array<SocketOp>(pageFrames.length + 1);
+  for (let i = 0; i < pageFrames.length; i++) ops[i] = ["f", pageFrames[i]!];
+  ops[pageFrames.length] = ["f", readyFrame(request.id, cursor, finalDigest, definition, request.path, window.truncated)];
+  return { ops, binary: [], binaryBytes: 0, packedTable: false };
 }
 
 function finalizeColdFrames(
@@ -805,8 +987,10 @@ function completeScanState(
   const cursor: Cursor = { epoch: state.clock.epoch, revision: state.clock.revision };
   if (state.mode === "cold") {
     if (state.kept !== undefined) {
-      storeSnapshotCache(input.registry, state.cacheMeta, state.clock, state.kept, window);
-      const out = finalizeColdFrames(storage, state.request, input, state.definition, cursor, state.digest, window, state.kept, state.packedTableId);
+      const stored = storeSnapshotCache(input.registry, state.cacheMeta, state.clock, state.request, input, state.definition, state.digest, state.kept, window);
+      const out = state.packedTableId !== undefined || stored === undefined
+        ? finalizeColdFrames(storage, state.request, input, state.definition, cursor, state.digest, window, state.kept, state.packedTableId)
+        : finalizeCachedColdFrames(storage, state.request, input, state.definition, cursor, state.digest, window, stored, undefined);
       const sub = makeSubscription(state.request, state.definition, state.plan, input.visibilityScope, cursor, state.resolved, state.digest, window);
       return {
         completed: {
@@ -1069,9 +1253,9 @@ function continueCohortSlice(
       const definition = fn.replica;
       const plan = module.visibility.get(definition.table);
       if (!plan) throw errors.visibilityMissing(definition.table);
+      validateArgs(definition, request.args);
 
       const resolved = memo.resolve({ session: input.session, module, registry: input.registry }, definition, plan, clock, preparedAcl);
-      const scan = scanPlan(definition, plan, resolved, request.args, storage.catalogOf(definition.table).columns);
       const resumable = cursorResumable(request.cursor, cursor, clock.retained);
       const digest = new Aggregate(sum ? "sum128-v1" : "xor1");
       const requested =
@@ -1092,14 +1276,11 @@ function continueCohortSlice(
           result: probe.cached ? "hit" : probe.key === undefined ? "uncacheable" : `miss:${probe.why}`,
         });
         if (probe.cached) {
-          const cachedRows = probe.cached.rows;
-          for (let i = 0; i < cachedRows.length; i++) {
-            digest.add(cachedRows[i]!.hash);
-            sliceBytes += cachedRows[i]!.text.length;
-          }
-          sliceRows += cachedRows.length;
+          digest.restore(probe.cached.aggregate);
+          sliceRows += probe.cached.packed.count;
+          sliceBytes += probe.cached.packed.rowBytes.byteLength;
           const window: ReplicaWindow = { ...probe.cached.window };
-          const out = finalizeColdFrames(storage, request, input, definition, cursor, digest, window, cachedRows, packedTableId);
+          const out = finalizeCachedColdFrames(storage, request, input, definition, cursor, digest, window, probe.cached, packedTableId);
           completed.push({
             request,
             subscription: makeSubscription(request, definition, plan, input.visibilityScope, cursor, resolved, digest, window),
@@ -1111,6 +1292,7 @@ function continueCohortSlice(
           });
           continue;
         }
+        const scan = scanPlan(definition, plan, resolved, request.args, storage.catalogOf(definition.table).columns);
         const state: PausedScan = {
           request,
           definition,
@@ -1123,7 +1305,7 @@ function continueCohortSlice(
           digest,
           kept: [],
           keptBytes: 0,
-          watchTables: watchTablesFor(plan, resolved, definition.table),
+          watchTables: collectWatchTables(plan, resolved, definition.table, true),
           cacheMeta: { key: probe.key, fingerprint: probe.fingerprint, schema: probe.schema },
           mode: "cold",
           progress,
@@ -1145,7 +1327,7 @@ function continueCohortSlice(
         }
       } else if (requested === "aggregate") {
         const after = request.cursor?.revision ?? 0;
-        const depTables = uniqueSorted([...resolvedDependencyColumns(plan, resolved).tables(), definition.table]);
+        const depTables = collectWatchTables(plan, resolved, definition.table, false);
         const changes: LogChange[] = [];
         if (after < clock.revision) {
           readChangeRows(sqlOf(storage), after, clock.revision, depTables, (c) => changes.push(c));
@@ -1165,7 +1347,7 @@ function continueCohortSlice(
         const probe = probeSnapshotCacheSync(storage, memo, request, input, definition, plan, resolved, clock, true);
         if (probe.cached) {
           snapshotCache.stats.hits += 1;
-          for (let i = 0; i < probe.cached.rows.length; i++) digest.add(probe.cached.rows[i]!.hash);
+          digest.restore(probe.cached.aggregate);
           const window: ReplicaWindow = { ...probe.cached.window };
           const res = finalizeAggregateResume(request, definition, plan, resolved, cursor, digest, window, changes);
           completed.push({
@@ -1179,6 +1361,7 @@ function continueCohortSlice(
           });
           continue;
         }
+        const scan = scanPlan(definition, plan, resolved, request.args, storage.catalogOf(definition.table).columns);
         const state: PausedScan = {
           request,
           definition,
@@ -1191,7 +1374,7 @@ function continueCohortSlice(
           digest,
           kept: undefined,
           keptBytes: 0,
-          watchTables: watchTablesFor(plan, resolved, definition.table),
+          watchTables: collectWatchTables(plan, resolved, definition.table, true),
           cacheMeta: { key: undefined, fingerprint: "", schema: -1 },
           mode: "aggregate",
           aggregateChanges: changes,
@@ -1212,18 +1395,17 @@ function continueCohortSlice(
         const probe = probeSnapshotCacheSync(storage, memo, request, input, definition, plan, resolved, clock, true);
         if (probe.cached) {
           snapshotCache.stats.hits += 1;
-          const hashes = new Map<string, string>();
-          for (let i = 0; i < probe.cached.rows.length; i++) {
-            const r = probe.cached.rows[i]!;
-            digest.add(r.hash);
-            hashes.set(r.key, r.hash);
-          }
+          digest.restore(probe.cached.aggregate);
+          const currentWholeDigest = wholeSetDigestOf(probe.cached);
           const window: ReplicaWindow = { ...probe.cached.window };
-          const res = finalizeWholeSetResume(request, definition, cursor, digest, window, hashes);
+          const accepted = request.digest === currentWholeDigest;
+          const ops: SocketOp[] = accepted
+            ? [["f", readyFrame(request.id, cursor, digest.digest(), definition, request.path, window.truncated)]]
+            : [["f", needHashesFrame(request.id, request.path)]];
           completed.push({
             request,
-            subscription: res.accepted ? makeSubscription(request, definition, plan, input.visibilityScope, cursor, resolved, digest, window) : undefined,
-            ops: res.ops,
+            subscription: accepted ? makeSubscription(request, definition, plan, input.visibilityScope, cursor, resolved, digest, window) : undefined,
+            ops,
             binary: [],
             progress,
             binaryBytes: 0,
@@ -1231,6 +1413,7 @@ function continueCohortSlice(
           });
           continue;
         }
+        const scan = scanPlan(definition, plan, resolved, request.args, storage.catalogOf(definition.table).columns);
         const state: PausedScan = {
           request,
           definition,
@@ -1243,7 +1426,7 @@ function continueCohortSlice(
           digest,
           kept: undefined,
           keptBytes: 0,
-          watchTables: watchTablesFor(plan, resolved, definition.table),
+          watchTables: collectWatchTables(plan, resolved, definition.table, true),
           cacheMeta: { key: undefined, fingerprint: "", schema: -1 },
           mode: "wholeSet",
           hashes: new Map(),
@@ -1264,27 +1447,49 @@ function continueCohortSlice(
         const probe = probeSnapshotCacheSync(storage, memo, request, input, definition, plan, resolved, clock, true);
         if (probe.cached) {
           snapshotCache.stats.hits += 1;
-          const upserts: JsonObject[] = [];
+          digest.restore(probe.cached.aggregate);
+          const packed = probe.cached.packed;
+          const upsertTexts: string[] = [];
           const seen = new Set<string>();
           let retained = 0;
-          for (let i = 0; i < probe.cached.rows.length; i++) {
-            const row = probe.cached.rows[i]!;
-            digest.add(row.hash);
-            if (request.hashes[row.key] !== row.hash) {
-              upserts.push(JSON.parse(row.text) as JsonObject);
-              retained += row.text.length;
+          for (let i = 0; i < packed.count; i++) {
+            const key = decodeRowKey(packed, i);
+            const hash = decodeRowHash(packed, i);
+            if (request.hashes[key] !== hash) {
+              const text = decodeRowText(packed, i);
+              upsertTexts.push(text);
+              retained += text.length;
             }
-            seen.add(row.key);
+            seen.add(key);
             if (retained > MAX_SNAPSHOT_FRAME_BYTES) {
               throw new ReplicaError("replica reconcile delta exceeds the outbound frame limit");
             }
           }
           const window: ReplicaWindow = { ...probe.cached.window };
-          const res = finalizeReconcileResume(request, definition, cursor, digest, window, upserts, seen);
+          const deleted: string[] = [];
+          for (let i = 0; i < request.keys.length; i++) {
+            const k = request.keys[i]!;
+            if (!seen.has(k)) deleted.push(k);
+          }
+          const ops: SocketOp[] = [];
+          if (upsertTexts.length || deleted.length || !sameCursor(request.cursor, cursor)) {
+            ops.push([
+              "f",
+              deltaFrameRawUpserts(request.id, {
+                path: request.path,
+                cursor,
+                upsertTexts,
+                deleted,
+                digest: digest.digest(),
+                truncated: window.truncated,
+              }),
+            ]);
+          }
+          ops.push(["f", readyFrame(request.id, cursor, digest.digest(), definition, request.path, window.truncated)]);
           completed.push({
             request,
             subscription: makeSubscription(request, definition, plan, input.visibilityScope, cursor, resolved, digest, window),
-            ops: res.ops,
+            ops,
             binary: [],
             progress,
             binaryBytes: 0,
@@ -1292,6 +1497,7 @@ function continueCohortSlice(
           });
           continue;
         }
+        const scan = scanPlan(definition, plan, resolved, request.args, storage.catalogOf(definition.table).columns);
         const state: PausedScan = {
           request,
           definition,
@@ -1304,7 +1510,7 @@ function continueCohortSlice(
           digest,
           kept: undefined,
           keptBytes: 0,
-          watchTables: watchTablesFor(plan, resolved, definition.table),
+          watchTables: collectWatchTables(plan, resolved, definition.table, true),
           cacheMeta: { key: undefined, fingerprint: "", schema: -1 },
           mode: "reconcile",
           reconcile: { upserts: [], seen: new Set(), retained: 0 },

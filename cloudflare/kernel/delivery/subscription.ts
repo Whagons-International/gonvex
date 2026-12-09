@@ -7,25 +7,51 @@
 // collected beyond `RETAIN_BYTES`: a larger window is scanned twice, once for
 // its digest and boundary and once to stream its pages.
 
+import { sha256Hex } from "../capture/digest.ts";
 import type { TenantSession } from "../session/ports.ts";
 import type { StorageSession } from "../storage/index.ts";
 import { HandleCache } from "../visibility/class.ts";
-import type { JsonObject, JsonValue } from "../visibility/json.ts";
-import type { VisibilityPlan } from "../visibility/plan.ts";
+import { get, serdeJson, sortedText, truthy, type JsonObject, type JsonValue } from "../visibility/json.ts";
+import { inheritedTables, type VisibilityExpression, type VisibilityPlan } from "../visibility/plan.ts";
 import { resolveMember, resolveWithParents, resolvedDependencyColumns } from "../visibility/principal.ts";
 import type { ResolvedVisibility } from "../visibility/resolved.ts";
 import type { VisibilityRegistry } from "../visibility/tenant.ts";
-import { Aggregate, hashesDigest, utf8Length } from "./canonical.ts";
+import { Aggregate, canonical, hashesDigest, stableJson, utf8Length } from "./canonical.ts";
 import { bounded, type ReplicaDefinition, type ReplicaModule } from "./definition.ts";
-import { boundedSqlVisibility, tableChangeRelevance } from "./rules.ts";
-import { deltaFrame, errorFrame, needHashesFrame, readyFrame, snapshotFrame, snapshotPage, type Cursor, type PageMetadata } from "./frames.ts";
+import {
+  argsText,
+  createSnapshotPageStamp,
+  deltaFrame,
+  deltaFrameRawUpserts,
+  errorFrame,
+  needHashesFrame,
+  readyFrame,
+  snapshotFrame,
+  snapshotFrameRaw,
+  snapshotPage,
+  stampSnapshotPage,
+  type Cursor,
+  type PageMetadata,
+} from "./frames.ts";
 import { CollapsedChanges, readChangeRows, readClock, type LogChange, type LogSql } from "./log.ts";
-import { scanPlan, scanWindow, type ScannedRow, type ScanProgress } from "./scan.ts";
-import { collectionFiltersAdmit, errors, projectRow, ReplicaError, visible, type ReplicaWindow } from "./window.ts";
-import { canonical, stableJson } from "./canonical.ts";
-import { retainedRowBytes, snapshotCache, type CachedSnapshot } from "./snapshot-cache.ts";
-import { inheritedTables } from "../visibility/plan.ts";
+import { boundedSqlVisibility, tableChangeRelevance } from "./rules.ts";
+import { scanPlan, scanWindow, type ScanPlan, type ScannedRow, type ScanProgress } from "./scan.ts";
+import {
+  decodeAllRowsJson,
+  decodeInlineHashesJson,
+  decodePageSlice,
+  decodeRowHash,
+  decodeRowKey,
+  decodeRowText,
+  packSnapshotRows,
+  snapshotCache,
+  wholeSetDigestOf,
+  type CachedSnapshot,
+} from "./snapshot-cache.ts";
 import { span } from "./spans.ts";
+import { collectionFiltersAdmit, errors, isObject, projectRow, ReplicaError, visible, type ReplicaWindow } from "./window.ts";
+
+export { argsText };
 
 /** Legacy snapshot pages (replica.rs `SNAPSHOT_PAGE_BYTES`, `SNAPSHOT_PAGE_ROWS`). */
 export const PAGE_BYTES = 256 * 1024;
@@ -100,18 +126,131 @@ export function cacheableVisibility(plan: VisibilityPlan): boolean {
   return plan.version !== 2 || inheritedTables(plan).length === 0;
 }
 
-/** X17d: the resolution the rows were admitted under, parents included (defence in depth: a missed table is a miss). */
-export function visibilityFingerprintOf(resolved: ResolvedVisibility): string {
-  const parts = [resolved.fingerprint];
-  for (const [table, parent] of [...resolved.inherited].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) parts.push(`${table}=${visibilityFingerprintOf(parent.resolved)}`);
-  return parts.join("|");
+/**
+ * Reduces a visibility expression to its row-dependent residual under `resolved`.
+ *
+ * Two members with the same reduced residual admit the exact same set of rows
+ * for every possible table state:
+ * - Row-independent atoms (`public`, `role`, `permission`, materialized `nonEmpty`)
+ *   evaluate to booleans and short-circuit `and`/`or`/`not`.
+ * - Materialized `inSet` atoms embed their exact sorted token list (empty -> `false`).
+ * - `eqContext` atoms embed the exact `resolved.direct[context]` value (so per-member
+ *   `eqContext(..., "member.id")` never collides across members, while `role("admin")
+ *   OR eqContext(..., "member.id")` short-circuits to `true` for admins and shares!).
+ * - Legacy unmaterialized SQL sets (`plan.version !== 2 && isBounded`) fail closed by
+ *   embedding `resolved.direct`.
+ */
+function residualVisibility(
+  expression: VisibilityExpression,
+  plan: VisibilityPlan,
+  resolved: ResolvedVisibility,
+  isBounded: boolean,
+): JsonValue {
+  switch (expression.operator) {
+    case "public":
+      return true;
+    case "role":
+      return typeof expression.value === "string" && resolved.role === expression.value;
+    case "permission":
+      return typeof expression.value === "string" && truthy(get(resolved.permissions, expression.value));
+    case "nonEmpty": {
+      if (plan.version === 2 || !isBounded) {
+        return (resolved.sets.get(expression.set)?.size ?? 0) > 0;
+      }
+      return ["nonEmptySql", expression.set, { ...resolved.direct }];
+    }
+    case "eq":
+      return ["eq", expression.column, expression.value ?? null];
+    case "eqContext":
+      return ["eqC", expression.column, resolved.direct[expression.context] ?? null];
+    case "inSet": {
+      if (plan.version === 2 || !isBounded) {
+        const tokens = resolved.sets.get(expression.set);
+        if (!tokens || tokens.size === 0) return false;
+        return ["in", expression.column, sortedText(tokens)];
+      }
+      return ["inSql", expression.column, expression.set, { ...resolved.direct }];
+    }
+    case "not": {
+      const child = expression.children[0];
+      if (!child) return false;
+      const evaluated = residualVisibility(child, plan, resolved, isBounded);
+      return typeof evaluated === "boolean" ? !evaluated : ["not", evaluated];
+    }
+    case "and": {
+      const kept: JsonValue[] = [];
+      const kids = expression.children;
+      for (let i = 0; i < kids.length; i++) {
+        const evaluated = residualVisibility(kids[i]!, plan, resolved, isBounded);
+        if (evaluated === false) return false;
+        if (evaluated !== true) kept.push(evaluated);
+      }
+      if (kept.length === 0) return true;
+      if (kept.length === 1) return kept[0]!;
+      return ["and", ...kept];
+    }
+    case "or": {
+      const kept: JsonValue[] = [];
+      const kids = expression.children;
+      for (let i = 0; i < kids.length; i++) {
+        const evaluated = residualVisibility(kids[i]!, plan, resolved, isBounded);
+        if (evaluated === true) return true;
+        if (evaluated !== false) kept.push(evaluated);
+      }
+      if (kept.length === 0) return false;
+      if (kept.length === 1) return kept[0]!;
+      return ["or", ...kept];
+    }
+    default:
+      // Fail closed on any inherited or unknown operator: bind to the member's full fingerprint.
+      return ["member", resolved.fingerprint];
+  }
+}
+
+/**
+ * Class-keyed visibility fingerprint: identical for any two members whose resolved
+ * visibility admits the exact same rows on `plan`; guaranteed distinct whenever any
+ * role, permission, token set, or context consulted by the residual predicate differs.
+ */
+export function visibilityClassFingerprint(
+  plan: VisibilityPlan,
+  resolved: ResolvedVisibility,
+  isBounded: boolean,
+): string {
+  const residual = residualVisibility(plan.predicate, plan, resolved, isBounded);
+  return sha256Hex(serdeJson([plan.version ?? 1, plan.table, plan.key, residual]));
 }
 
 /** X17d: whether any transaction in (since, through] wrote one of `tables` (one indexed probe, no change rows read). */
 export function tablesChanged(db: StorageSession, since: number, through: number, tables: readonly string[]): boolean {
-  if (!tables.length) return false;
-  const marks = tables.map((_, index) => `$${index + 3}`).join(",");
-  return db.run(`SELECT 1 FROM _gonvex_sync_changes WHERE revision > $1 AND revision <= $2 AND table_name IN (${marks}) LIMIT 1`, [since, through, ...tables] as never).rows.length > 0;
+  const len = tables.length;
+  if (!len) return false;
+  let marks = "$3";
+  for (let i = 1; i < len; i++) marks += `,$${i + 3}`;
+  const params: unknown[] = new Array(len + 2);
+  params[0] = since;
+  params[1] = through;
+  for (let i = 0; i < len; i++) params[i + 2] = tables[i];
+  return db.run(`SELECT 1 FROM _gonvex_sync_changes WHERE revision > $1 AND revision <= $2 AND table_name IN (${marks}) LIMIT 1`, params).rows.length > 0;
+}
+
+/** Sorted, deduplicated table list covering dependency/permission tables, the target table, and optionally `members`. */
+export function collectWatchTables(plan: VisibilityPlan, resolved: ResolvedVisibility, targetTable: string, includeMembers: boolean): string[] {
+  const seen = new Set<string>();
+  const deps = resolvedDependencyColumns(plan, resolved).tables();
+  const out: string[] = [];
+  const pushUnique = (table: string) => {
+    if (!seen.has(table)) {
+      seen.add(table);
+      out.push(table);
+    }
+  };
+  const depArr = Array.from(deps);
+  for (let i = 0; i < depArr.length; i++) pushUnique(depArr[i]!);
+  pushUnique(targetTable);
+  if (includeMembers) pushUnique("members");
+  out.sort();
+  return out;
 }
 
 /** #528 re-review 3: the schema generation each registry's schema-derived caches were last checked against. */
@@ -132,23 +271,31 @@ function moduleId(module: object | undefined): number {
 }
 
 /**
- * X17d: the snapshot cache key: what a cold scan's rows depend on besides the data (the table versions are checked
- * separately). Undefined when the session has no member (nothing is cached).
+ * Class-keyed snapshot cache key: combines module generation, tenant id, collection path,
+ * canonical args, resolved visibility class fingerprint, and framing mode (NO `member.id`,
+ * NO `scope`/`visibilityScope`). Undefined when the session has no member.
  */
-export function snapshotKey(request: OpenRequest, context: Pick<OpenContext, "session" | "module" | "scope" | "visibilityScope">): string | undefined {
-  const member = context.session.member;
-  if (!member?.id) return undefined;
-  return [moduleId(context.module), context.session.route.tenantId, request.path, stableJson((request.args ?? {}) as JsonValue), member.id, member.role,
-    stableJson((member.permissions ?? null) as JsonValue), String(member.membershipRevision ?? ""), context.scope, context.visibilityScope].join("\u0000");
+export function snapshotKey(
+  request: OpenRequest,
+  context: Pick<OpenContext, "session" | "module" | "paged">,
+  classFingerprint: string,
+  paged = context.paged,
+): string | undefined {
+  if (!context.session.member?.id) return undefined;
+  return [
+    moduleId(context.module),
+    context.session.route.tenantId,
+    request.path,
+    stableJson((request.args ?? {}) as JsonValue),
+    classFingerprint,
+    paged ? "paged" : "snapshot",
+  ].join("\u0000");
 }
 
 /** `cursor_resumable`: only within the retained history of the current epoch. */
 export function cursorResumable(client: OpenRequest["cursor"], current: Cursor, retained: number): boolean {
   return client !== undefined && client.epoch === current.epoch && client.revision <= current.revision && client.revision >= retained;
 }
-
-/** Stable JSON text of arguments (serde with `preserve_order`: the client's key order). */
-export const argsText = (args: JsonValue): string => JSON.stringify(args) ?? "null";
 
 type DigestRequest = "aggregate" | "wholeSet" | "reconcile";
 
@@ -199,7 +346,22 @@ function requestedSumDigest(request: OpenRequest, negotiated: boolean): boolean 
   return sum;
 }
 
-export function resolveCollection(db: StorageSession, context: Pick<OpenContext, "module" | "registry" | "session">, definition: ReplicaDefinition, plan: VisibilityPlan, revision: number, knownClock?: ReturnType<typeof readClock>): ResolvedVisibility {
+function validateArgs(definition: ReplicaDefinition, rawArgs: JsonValue): void {
+  if (!isObject(rawArgs)) throw errors.invalidArguments();
+  const filters = definition.equalFilters;
+  for (let i = 0; i < filters.length; i++) {
+    if (!Object.hasOwn(rawArgs, filters[i]![1])) throw errors.invalidArguments();
+  }
+}
+
+export function resolveCollection(
+  db: StorageSession,
+  context: Pick<OpenContext, "module" | "registry" | "session">,
+  definition: ReplicaDefinition,
+  plan: VisibilityPlan,
+  revision: number,
+  knownClock?: ReturnType<typeof readClock>,
+): ResolvedVisibility {
   const module = context.module!;
   if (plan.version === 2) {
     const acl = context.registry.acl.ensure(db, module.visibility, [plan]);
@@ -256,7 +418,21 @@ export async function openReplica(request: OpenRequest, context: OpenContext): P
   }
 }
 
-async function probeSnapshotCache(
+interface CacheProbeResult {
+  readonly key: string | undefined;
+  readonly fingerprint: string;
+  readonly schema: number;
+  readonly cached: CachedSnapshot | undefined;
+  readonly why: string;
+}
+
+/**
+ * Synchronous SnapshotCache probe inside the open's initial `context.read` transaction.
+ * Eliminates a second `storage.invoke("query")` round-trip and allows skipping `scanPlan`
+ * altogether on cache hits.
+ */
+function probeSnapshotCacheSync(
+  db: StorageSession,
   request: OpenRequest,
   context: OpenContext,
   definition: ReplicaDefinition,
@@ -264,43 +440,64 @@ async function probeSnapshotCache(
   resolved: ResolvedVisibility,
   clock: ReturnType<typeof readClock>,
   readOnly: boolean,
-): Promise<{ key: string | undefined; fingerprint: string; schema: number; cached: CachedSnapshot | undefined; why: string }> {
-  let key = cacheableVisibility(plan) ? snapshotKey(request, context) : undefined;
+): CacheProbeResult {
+  if (!cacheableVisibility(plan)) {
+    return { key: undefined, fingerprint: "", schema: -1, cached: undefined, why: "uncacheable" };
+  }
+  const fingerprint = visibilityClassFingerprint(plan, resolved, bounded(definition));
+  let key = snapshotKey(request, context, fingerprint, context.paged);
   if (key === undefined) return { key: undefined, fingerprint: "", schema: -1, cached: undefined, why: "uncacheable" };
-  let cached = snapshotCache.get(context.registry, key);
+  let lookupKey = key;
+  let cached = snapshotCache.get(context.registry, lookupKey);
+  // Warm/resumable opens do not depend on framing mode: reuse an entry cached under the other mode if present.
+  if (readOnly && !cached) {
+    const altKey = snapshotKey(request, context, fingerprint, !context.paged);
+    if (altKey !== undefined) {
+      const alt = snapshotCache.get(context.registry, altKey);
+      if (alt) {
+        lookupKey = altKey;
+        cached = alt;
+      }
+    }
+  }
   // Warm/resumable opens do not populate the cache (we don't retain full row payloads on digest-only scans);
   // bail out early before any SQL probe when nothing is cached.
-  if (readOnly && !cached) return { key, fingerprint: "", schema: -1, cached: undefined, why: "absent" };
-  const fingerprint = visibilityFingerprintOf(resolved);
+  if (readOnly && !cached) return { key, fingerprint, schema: -1, cached: undefined, why: "absent" };
   let why = cached ? "" : "absent";
-  if (cached && cached.fingerprint !== fingerprint) { cached = undefined; why = "fingerprint"; }
-  if (cached && (cached.epoch !== clock.epoch || cached.revision < clock.retained || cached.revision > clock.revision)) { cached = undefined; why = "history"; }
+  if (cached && cached.fingerprint !== fingerprint) {
+    cached = undefined;
+    why = "fingerprint";
+  }
+  if (cached && (cached.epoch !== clock.epoch || cached.revision < clock.retained || cached.revision > clock.revision)) {
+    snapshotCache.delete(context.registry, lookupKey);
+    cached = undefined;
+    why = "history";
+  }
   if (readOnly && !cached) return { key, fingerprint, schema: -1, cached: undefined, why };
-  const tables = [...new Set([...resolvedDependencyColumns(plan, resolved).tables(), definition.table, "members"])].sort();
-  let schema = -1;
+
+  const schema = db.schemaGeneration;
+  noteSchema(context.registry, schema);
+  const tables = collectWatchTables(plan, resolved, definition.table, true);
   // #528 re-review: the change-log probe only sees tables the log records under their own name. A table with
   // capture `metadata`/`derived`, `owned` storage or logical-record storage changes without a row under its name
   // (a legacy bounded plan keeps its sets in SQL, so the fingerprint cannot see them either): such a collection is
   // neither stored nor served, as the principal cache refuses the same inputs (principal-cache.ts `store`).
-  const since = cached?.revision;
-  const verdict = await context.read((db) => {
-    // #528 re-review 3: a release's migrations (capture changes, rebuilds) run while the previous module stays
-    // active, so the registry's cached captured set can be stale. The tenant's schema generation moves on every
-    // committed schema change (the migrator's `schemaChanged`, module DDL): a change forgets the registry's
-    // schema-derived caches (principal cache included), and an entry from another generation is a miss.
-    schema = db.schemaGeneration;
-    noteSchema(context.registry, schema);
-    const captured = context.registry.principals.capturedTables(db);
-    if (!tables.every((table) => captured.has(table))) return "uncaptured";
-    if (cached && cached.schema !== schema) return "schema";
-    if (since === undefined || since >= clock.revision) return "ok";
-    // Re-read the retention bound in the probe's own read: a prune since the first read may have removed rows.
-    if (since < readClock(sqlOf(db)).retained) return "history";
-    return tablesChanged(db, since, clock.revision, tables) ? "changed" : "ok";
-  });
-  if (verdict === "uncaptured") { key = undefined; cached = undefined; }
-  else if (verdict === "schema") { cached = undefined; why = "schema"; }
-  else if (verdict !== "ok" && cached) { cached = undefined; why = verdict; }
+  const captured = context.registry.principals.capturedTables(db);
+  for (let i = 0; i < tables.length; i++) {
+    if (!captured.has(tables[i]!)) {
+      return { key: undefined, fingerprint, schema, cached: undefined, why: "uncaptured" };
+    }
+  }
+  if (cached && cached.schema !== schema) {
+    snapshotCache.delete(context.registry, lookupKey);
+    return { key, fingerprint, schema, cached: undefined, why: "schema" };
+  }
+  if (cached && cached.revision < clock.revision) {
+    if (tablesChanged(db, cached.revision, clock.revision, tables)) {
+      snapshotCache.delete(context.registry, lookupKey);
+      return { key, fingerprint, schema, cached: undefined, why: "changed" };
+    }
+  }
   return { key, fingerprint, schema, cached, why };
 }
 
@@ -314,8 +511,13 @@ async function open(request: OpenRequest, context: OpenContext): Promise<Subscri
   const definition = fn.replica;
   const plan = module.visibility.get(definition.table);
   if (!plan) throw errors.visibilityMissing(definition.table);
+  validateArgs(definition, request.args);
 
-  // The read: clock, principal, scan statement.
+  const requested: DigestRequest = request.digest && !request.fullIntegrity && Object.keys(request.hashes).length === 0
+    ? (request.digest.startsWith("xor1:") || sum ? "aggregate" : "wholeSet")
+    : "reconcile";
+
+  // Single synchronous read: clock, principal, cache probe, and (only on cache miss) scan statement + aggregate changes.
   const begun = await context.read((db) => {
     // #528 re-review 3/4: a schema generation this registry has not seen yet (a migration ran while this module stayed
     // active) re-reads the principal cache and the captured set before anything resolves through them. ACL indexes
@@ -323,108 +525,174 @@ async function open(request: OpenRequest, context: OpenContext): Promise<Subscri
     noteSchema(context.registry, db.schemaGeneration);
     const clock = readClock(sqlOf(db));
     const resolved = resolveCollection(db, context, definition, plan, clock.revision, clock);
-    const scan = scanPlan(definition, plan, resolved, request.args, db.catalogOf(definition.table).columns);
-    return { clock, resolved, scan };
+    const resumable = cursorResumable(request.cursor, clock, clock.retained);
+
+    let aggregateChanges: LogChange[] | undefined;
+    let aggregateNeedHashes = false;
+    if (resumable && requested === "aggregate") {
+      const after = request.cursor?.revision ?? 0;
+      const tables = collectWatchTables(plan, resolved, definition.table, false);
+      const changes: LogChange[] = [];
+      if (after < clock.revision) {
+        readChangeRows(sqlOf(db), after, clock.revision, tables, (c) => changes.push(c));
+      }
+      aggregateChanges = changes;
+      if (boundedSqlVisibility(definition, plan, resolved) || tableChangeRelevance(definition.table, plan, resolved, changes)[1]) {
+        aggregateNeedHashes = true;
+      }
+    }
+
+    const probe: CacheProbeResult = aggregateNeedHashes
+      ? { key: undefined, fingerprint: "", schema: -1, cached: undefined, why: "needHashes" }
+      : probeSnapshotCacheSync(db, request, context, definition, plan, resolved, clock, resumable);
+
+    const scan: ScanPlan | undefined = (!probe.cached && !aggregateNeedHashes)
+      ? scanPlan(definition, plan, resolved, request.args, db.catalogOf(definition.table).columns)
+      : undefined;
+
+    return { clock, resolved, resumable, probe, scan, aggregateChanges, aggregateNeedHashes };
   });
-  const { clock, resolved, scan } = begun;
+
+  const { clock, resolved, resumable, probe, scan } = begun;
   const cursor: Cursor = { epoch: clock.epoch, revision: clock.revision };
-  const resumable = cursorResumable(request.cursor, cursor, clock.retained);
   const digest = new Aggregate(sum ? "sum128-v1" : "xor1");
-  const requested: DigestRequest = request.digest && !request.fullIntegrity && Object.keys(request.hashes).length === 0
-    ? (request.digest.startsWith("xor1:") || sum ? "aggregate" : "wholeSet")
-    : "reconcile";
   const meta = (truncated: boolean): PageMetadata => ({ path: request.path, definition, scope: context.scope, visibilityScope: context.visibilityScope, truncated });
-  const scanAll = (visit: (row: ScannedRow) => boolean | void, light = false) => scanWindow(context.read, definition, scan, visit, {
+  const scanAll = (visit: (row: ScannedRow) => boolean | void, light = false) => scanWindow(context.read, definition, scan!, visit, {
     chunkBytes: CHUNK_BYTES, between: context.drain, light, ...(context.progress ? { progress: context.progress } : {}),
   });
   let window: ReplicaWindow;
 
   if (!resumable) {
-    // X17d: the same member's last cold snapshot of this collection, if nothing it reads has changed since.
-    const { key, fingerprint, schema, cached, why } = await probeSnapshotCache(request, context, definition, plan, resolved, clock, false);
+    const { key, fingerprint, schema, cached, why } = probe;
     if (cached) snapshotCache.stats.hits++; else if (key !== undefined) snapshotCache.stats.misses++;
     span("tenant.snapshotCache", { path: request.path, result: cached ? "hit" : key === undefined ? "uncacheable" : `miss:${why}` });
-    window = await coldSnapshot(request, context, scanAll, digest, cursor, meta, cached,
-      key === undefined ? undefined : (rows) => {
-        const slim = rows.map((row) => ({ key: row.key, text: row.text, hash: row.hash, value: {}, bytes: row.bytes }));
-        return (scanned) => snapshotCache.set(context.registry, key, { epoch: clock.epoch, revision: clock.revision, fingerprint, schema, rows: slim, window: scanned, bytes: retainedRowBytes(slim) });
-      });
+    window = await coldSnapshot(
+      request, context, scanAll, digest, cursor, meta, cached,
+      key === undefined ? undefined : (rows, scanned, maxPageBodyBytes) => {
+        const packed = packSnapshotRows(rows, {
+          paged: context.paged,
+          maxPageBodyBytes,
+          pageRows: PAGE_ROWS,
+          inlineHashLimit: INLINE_HASH_LIMIT,
+        });
+        const entry: CachedSnapshot = {
+          epoch: clock.epoch,
+          revision: clock.revision,
+          fingerprint,
+          schema,
+          packed: packed.packed,
+          aggregate: packed.aggregate,
+          wholeSetDigest: packed.wholeSetDigest,
+          inlineHashesBytes: packed.inlineHashesBytes,
+          pageSlices: packed.pageSlices,
+          maxPageBodyBytes: packed.maxPageBodyBytes,
+          window: scanned,
+          bytes: packed.bytes,
+        };
+        snapshotCache.set(context.registry, key, entry);
+        return entry;
+      },
+    );
   } else if (requested === "aggregate") {
-    const after = request.cursor?.revision ?? 0;
-    const dependencies = resolvedDependencyColumns(plan, resolved);
-    const tables = [...new Set([...dependencies.tables(), definition.table])].sort();
-    const changes: LogChange[] = [];
-    if (after < clock.revision) await context.read((db) => { readChangeRows(sqlOf(db), after, clock.revision, tables, (c) => changes.push(c)); });
-    if (boundedSqlVisibility(definition, plan, resolved) || tableChangeRelevance(definition.table, plan, resolved, changes)[1]) {
+    if (begun.aggregateNeedHashes) {
       context.emit([needHashesFrame(request.id, request.path)]);
       return undefined;
     }
-    const { cached } = await probeSnapshotCache(request, context, definition, plan, resolved, clock, true);
+    const { cached } = probe;
     if (cached) {
       snapshotCache.stats.hits++;
-      for (const row of cached.rows) digest.add(row.hash);
-      window = cached.window;
+      digest.restore(cached.aggregate);
+      window = { ...cached.window };
     } else {
       window = await scanAll((row) => { digest.add(row.hash); });
     }
     const prior = digest.clone();
     const upserts = new Map<string, JsonObject>();
+    const upsertIds: string[] = [];
     const deleted = new Set<string>();
+    const deletedIds: string[] = [];
     const image = (row: JsonValue): { row: JsonObject; hash: string } | undefined => {
       if (row === null || !collectionFiltersAdmit(row, request.args, definition) || !visible(plan, resolved, row)) return undefined;
       const projection = projectRow(row, definition);
       return { row: projection, hash: canonical(projection).hash };
     };
-    for (const change of new CollapsedChanges(changes).table(definition.table)) {
+    const collapsed = new CollapsedChanges(begun.aggregateChanges ?? []).table(definition.table);
+    for (let i = 0; i < collapsed.length; i++) {
+      const change = collapsed[i]!;
       const old = image(change.old);
       const next = image(change.new);
       if (next) prior.remove(next.hash);
       if (old) prior.add(old.hash);
-      if (old && next && old.hash !== next.hash) upserts.set(change.rowId, next.row);
-      else if (!old && next) upserts.set(change.rowId, next.row);
-      else if (old && !next) deleted.add(change.rowId);
+      if ((old && next && old.hash !== next.hash) || (!old && next)) {
+        if (!upserts.has(change.rowId)) upsertIds.push(change.rowId);
+        upserts.set(change.rowId, next.row);
+      } else if (old && !next) {
+        if (!deleted.has(change.rowId)) {
+          deleted.add(change.rowId);
+          deletedIds.push(change.rowId);
+        }
+      }
     }
     if ((window.truncated && (upserts.size || deleted.size)) || request.digest !== prior.digest()) {
       context.emit([needHashesFrame(request.id, request.path)]);
       return undefined;
     }
     if (upserts.size || deleted.size || !sameCursor(request.cursor, cursor)) {
-      const ids = [...upserts.keys()].sort();
-      context.emit([deltaFrame(request.id, { path: request.path, cursor, upserts: ids.map((id) => upserts.get(id)!), deleted: [...deleted].sort(), digest: digest.digest(), truncated: window.truncated })]);
+      upsertIds.sort();
+      deletedIds.sort();
+      const upsertRows: JsonObject[] = new Array(upsertIds.length);
+      for (let i = 0; i < upsertIds.length; i++) upsertRows[i] = upserts.get(upsertIds[i]!)!;
+      context.emit([deltaFrame(request.id, { path: request.path, cursor, upserts: upsertRows, deleted: deletedIds, digest: digest.digest(), truncated: window.truncated })]);
     }
   } else if (requested === "wholeSet") {
-    const hashes = new Map<string, string>();
-    const { cached } = await probeSnapshotCache(request, context, definition, plan, resolved, clock, true);
+    const { cached } = probe;
+    let currentWholeDigest: string;
     if (cached) {
       snapshotCache.stats.hits++;
-      for (const row of cached.rows) { digest.add(row.hash); hashes.set(row.key, row.hash); }
-      window = cached.window;
+      digest.restore(cached.aggregate);
+      currentWholeDigest = wholeSetDigestOf(cached);
+      window = { ...cached.window };
     } else {
+      const hashes = new Map<string, string>();
       window = await scanAll((row) => { digest.add(row.hash); hashes.set(row.key, row.hash); });
+      currentWholeDigest = hashesDigest(hashes);
     }
-    if (request.digest !== hashesDigest(hashes)) {
+    if (request.digest !== currentWholeDigest) {
       context.emit([needHashesFrame(request.id, request.path)]);
       return undefined;
     }
   } else {
     // The client sent its keys and hashes: only rows whose hash differs, and keys SQL no longer returns.
-    const upserts: JsonObject[] = [];
     const seen = new Set<string>();
     let retained = 0;
-    const { cached } = await probeSnapshotCache(request, context, definition, plan, resolved, clock, true);
+    const { cached } = probe;
     if (cached) {
       snapshotCache.stats.hits++;
-      for (const row of cached.rows) {
-        digest.add(row.hash);
-        if (request.hashes[row.key] !== row.hash) {
-          upserts.push(JSON.parse(row.text) as JsonObject);
-          retained += row.text.length;
+      digest.restore(cached.aggregate);
+      const packed = cached.packed;
+      const upsertTexts: string[] = [];
+      for (let i = 0; i < packed.count; i++) {
+        const key = decodeRowKey(packed, i);
+        const hash = decodeRowHash(packed, i);
+        if (request.hashes[key] !== hash) {
+          const text = decodeRowText(packed, i);
+          upsertTexts.push(text);
+          retained += text.length;
         }
-        seen.add(row.key);
+        seen.add(key);
         if (retained > MAX_SNAPSHOT_FRAME_BYTES) throw new ReplicaError("replica reconcile delta exceeds the outbound frame limit");
       }
-      window = cached.window;
+      window = { ...cached.window };
+      const deleted: string[] = [];
+      for (let i = 0; i < request.keys.length; i++) {
+        const key = request.keys[i]!;
+        if (!seen.has(key)) deleted.push(key);
+      }
+      if (upsertTexts.length || deleted.length || !sameCursor(request.cursor, cursor)) {
+        context.emit([deltaFrameRawUpserts(request.id, { path: request.path, cursor, upsertTexts, deleted, digest: digest.digest(), truncated: window.truncated })]);
+      }
     } else {
+      const upserts: JsonObject[] = [];
       window = await scanAll((row) => {
         digest.add(row.hash);
         if (request.hashes[row.key] !== row.hash) {
@@ -434,10 +702,14 @@ async function open(request: OpenRequest, context: OpenContext): Promise<Subscri
         seen.add(row.key);
         if (retained > MAX_SNAPSHOT_FRAME_BYTES) throw new ReplicaError("replica reconcile delta exceeds the outbound frame limit");
       });
-    }
-    const deleted = request.keys.filter((key) => !seen.has(key));
-    if (upserts.length || deleted.length || !sameCursor(request.cursor, cursor)) {
-      context.emit([deltaFrame(request.id, { path: request.path, cursor, upserts, deleted, digest: digest.digest(), truncated: window.truncated })]);
+      const deleted: string[] = [];
+      for (let i = 0; i < request.keys.length; i++) {
+        const key = request.keys[i]!;
+        if (!seen.has(key)) deleted.push(key);
+      }
+      if (upserts.length || deleted.length || !sameCursor(request.cursor, cursor)) {
+        context.emit([deltaFrame(request.id, { path: request.path, cursor, upserts, deleted, digest: digest.digest(), truncated: window.truncated })]);
+      }
     }
   }
   context.emit([readyFrame(request.id, cursor, digest.digest(), definition, request.path, window.truncated)]);
@@ -450,52 +722,132 @@ async function open(request: OpenRequest, context: OpenContext): Promise<Subscri
 const sameCursor = (a: OpenRequest["cursor"], b: Cursor) => a !== undefined && a.epoch === b.epoch && a.revision === b.revision;
 
 /**
+ * Emits a cold snapshot directly from a binary-packed `CachedSnapshot`, skipping
+ * all SQL scans, per-row canonicalization, hashing, and `JSON.stringify`.
+ */
+function emitCachedColdSnapshot(
+  request: OpenRequest,
+  context: OpenContext,
+  digest: Aggregate,
+  cursor: Cursor,
+  meta: PageMetadata,
+  cached: CachedSnapshot,
+): void {
+  const packed = cached.packed;
+  if (!context.paged) {
+    const inline = packed.count <= INLINE_HASH_LIMIT;
+    const frame = snapshotFrameRaw({
+      id: request.id,
+      rowsJson: decodeAllRowsJson(packed),
+      cursor,
+      meta,
+      ...(inline ? { digest: wholeSetDigestOf(cached), hashesJson: decodeInlineHashesJson(cached) } : {}),
+    });
+    if (utf8Length(frame) >= MAX_SNAPSHOT_FRAME_BYTES) {
+      throw new ReplicaError("replica snapshot exceeds the outbound frame limit; negotiate replicaSnapshotPages");
+    }
+    context.emit([frame]);
+    return;
+  }
+
+  const final = digest.digest();
+  const snapshotId = crypto.randomUUID();
+  const stamp = createSnapshotPageStamp(snapshotId, request.id, cursor, meta, final);
+  const slices = cached.pageSlices;
+  if (slices && slices.length > 0) {
+    const maxSeq = slices.length - 1;
+    const callerReserve = utf8Length(stampSnapshotPage(stamp, maxSeq, true, "")) + 1;
+    if (cached.maxPageBodyBytes + callerReserve <= PAGE_BYTES) {
+      const frames: string[] = new Array(slices.length);
+      for (let p = 0; p < slices.length; p++) {
+        frames[p] = stampSnapshotPage(stamp, p, p === maxSeq, decodePageSlice(packed, slices[p]!));
+      }
+      context.emit(frames);
+      return;
+    }
+  }
+
+  // Safe fallback when a caller's unusually long `id`/`scope`/`visibilityScope` would push a cached slice over `PAGE_BYTES`.
+  const pages = new PageWriter({ id: request.id, cursor, meta }, final);
+  for (let i = 0; i < packed.count; i++) {
+    pages.push(decodeRowText(packed, i));
+  }
+  context.emit(pages.finish(final));
+}
+
+/**
  * A cold open: pages (or one snapshot frame) then nothing; the caller's ready
  * follows. Small windows are scanned once and kept; a window over
  * `RETAIN_BYTES` is scanned for its digest and boundary, then again to page it.
  */
 async function coldSnapshot(
-  request: OpenRequest, context: OpenContext, scanAll: (visit: (row: ScannedRow) => boolean | void, light?: boolean) => Promise<ReplicaWindow>,
-  digest: Aggregate, cursor: Cursor, meta: (truncated: boolean) => PageMetadata,
-  cached?: CachedSnapshot, store?: (rows: ScannedRow[]) => (window: ReplicaWindow) => void,
+  request: OpenRequest,
+  context: OpenContext,
+  scanAll: (visit: (row: ScannedRow) => boolean | void, light?: boolean) => Promise<ReplicaWindow>,
+  digest: Aggregate,
+  cursor: Cursor,
+  meta: (truncated: boolean) => PageMetadata,
+  cached?: CachedSnapshot,
+  store?: (rows: ScannedRow[], window: ReplicaWindow, maxPageBodyBytes: number) => CachedSnapshot,
 ): Promise<ReplicaWindow> {
+  if (cached) {
+    // Class-keyed binary SnapshotCache hit: O(1) digest restore, O(pages) zero-copy UTF-8 slice stamping.
+    digest.restore(cached.aggregate);
+    const window: ReplicaWindow = { ...cached.window };
+    emitCachedColdSnapshot(request, context, digest, cursor, meta(window.truncated), cached);
+    return window;
+  }
+
   let kept: ScannedRow[] | undefined = [];
   let keptBytes = 0;
-  let window: ReplicaWindow;
-  if (cached) {
-    // X17d: the rows a scan admits at this revision (snapshot-cache.ts), in scan order.
-    kept = cached.rows as ScannedRow[];
-    for (const row of kept) digest.add(row.hash);
-    window = { ...cached.window };
-  } else {
-    window = await scanAll((row) => {
-      digest.add(row.hash);
-      if (kept) {
-        kept.push(row);
-        keptBytes += row.text.length;
-        if (keptBytes > RETAIN_BYTES) kept = undefined;
-      }
-    });
-    if (kept && store) store(kept)({ ...window });
+  const window = await scanAll((row) => {
+    digest.add(row.hash);
+    if (kept) {
+      kept.push(row);
+      keptBytes += row.text.length;
+      if (keptBytes > RETAIN_BYTES) kept = undefined;
+    }
+  });
+
+  const pageMeta = meta(window.truncated);
+  if (kept && store) {
+    // Compute a safe page body budget for pre-built page slices using the current envelope plus 4-digit sequence headroom.
+    const final = digest.digest();
+    const reserve = context.paged
+      ? utf8Length(snapshotPage({ id: request.id, cursor, meta: pageMeta, snapshotId: "00000000-0000-0000-0000-000000000000", sequence: 9999, last: true, rows: [], digest: final })) + 1
+      : 0;
+    const stored = store(kept, { ...window }, Math.max(1, PAGE_BYTES - reserve));
+    // Emit directly from the stored binary entry so miss and hit produce identical page splits and boundaries.
+    emitCachedColdSnapshot(request, context, digest, cursor, pageMeta, stored);
+    return window;
   }
+
   if (!context.paged) {
     if (!kept) throw new ReplicaError("replica snapshot exceeds the outbound frame limit; negotiate replicaSnapshotPages");
-    const inline = kept.length <= INLINE_HASH_LIMIT ? new Map(kept.map((row) => [row.key, row.hash])) : undefined;
+    let inline: Map<string, string> | undefined;
+    if (kept.length <= INLINE_HASH_LIMIT) {
+      inline = new Map<string, string>();
+      for (let i = 0; i < kept.length; i++) inline.set(kept[i]!.key, kept[i]!.hash);
+    }
+    const texts: string[] = new Array(kept.length);
+    for (let i = 0; i < kept.length; i++) texts[i] = kept[i]!.text;
     const frame = snapshotFrame({
-      id: request.id, rows: kept.map((row) => row.text), cursor, meta: meta(window.truncated),
+      id: request.id, rows: texts, cursor, meta: pageMeta,
       ...(inline ? { digest: hashesDigest(inline), hashes: inline } : {}),
     });
     if (utf8Length(frame) >= MAX_SNAPSHOT_FRAME_BYTES) throw new ReplicaError("replica snapshot exceeds the outbound frame limit; negotiate replicaSnapshotPages");
     context.emit([frame]);
     return window;
   }
+
   const final = digest.digest();
-  const pages = new PageWriter({ id: request.id, cursor, meta: meta(window.truncated) }, final);
+  const pages = new PageWriter({ id: request.id, cursor, meta: pageMeta }, final);
   if (kept) {
-    for (const row of kept) pages.push(row.text);
+    for (let i = 0; i < kept.length; i++) pages.push(kept[i]!.text);
     context.emit(pages.finish(final));
     return window;
   }
+
   // Second pass: the same rows (the invocation queue is held), paged as they stream; nothing is hashed again.
   let remaining = window.rows;
   await scanAll((row) => {
