@@ -346,6 +346,51 @@ describe("external tokens (C.3.4)", () => {
     expect(fetches).toBe(2); // unknown kid forced one refetch
   });
 
+  it("verifies ES256 and EdDSA tokens for external-oidc and rejects them for firebase or alg mismatches", async () => {
+    clearJwksCache();
+    const ecPair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const ecPub = (await crypto.subtle.exportKey("jwk", ecPair.publicKey)) as JsonWebKey;
+    const ecJwk = { kty: "EC", crv: "P-256", x: ecPub.x, y: ecPub.y, kid: "es256-k1", alg: "ES256", use: "sig" };
+
+    const edPair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const edPub = (await crypto.subtle.exportKey("jwk", edPair.publicKey)) as JsonWebKey;
+    const edJwk = { kty: "OKP", crv: "Ed25519", x: edPub.x, kid: "ed25519-k1", alg: "EdDSA", use: "sig" };
+
+    const fetcher = (async () => Response.json({ keys: [ecJwk, edJwk] })) as typeof fetch;
+    const signWith = async (key: CryptoKey, alg: "ES256" | "EdDSA", kid: string, claims: Record<string, unknown>) => {
+      const header = Buffer.from(JSON.stringify({ alg, kid, typ: "JWT" })).toString("base64url");
+      const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+      const sigAlg = alg === "ES256" ? { name: "ECDSA", hash: "SHA-256" } : { name: "Ed25519" };
+      const signature = await crypto.subtle.sign(sigAlg, key, new TextEncoder().encode(`${header}.${payload}`));
+      return `${header}.${payload}.${Buffer.from(signature).toString("base64url")}`;
+    };
+
+    const now = Math.floor(Date.now() / 1000);
+    const claims = { iss: ISSUER, aud: "app", sub: "usr_123", iat: now, exp: now + 600, email: "gab@whagons.test", email_verified: true, name: "Gab" };
+
+    const esToken = await signWith(ecPair.privateKey, "ES256", "es256-k1", claims);
+    const esIdentity = await verifyExternalToken(config, fetcher, oidc, esToken);
+    expect(esIdentity).toMatchObject({ provider: "external-oidc", subject: "usr_123", email: "gab@whagons.test", emailVerified: true, name: "Gab" });
+
+    const edToken = await signWith(edPair.privateKey, "EdDSA", "ed25519-k1", claims);
+    const edIdentity = await verifyExternalToken(config, fetcher, oidc, edToken);
+    expect(edIdentity).toMatchObject({ provider: "external-oidc", subject: "usr_123", email: "gab@whagons.test", emailVerified: true });
+
+    // Tampered signature must fail
+    const badSig = `${esToken.slice(0, -4)}AAAA`;
+    await expect(verifyExternalToken(config, fetcher, oidc, badSig)).rejects.toThrow("external identity token is invalid");
+
+    // Algorithm mismatch between JWT header and JWK must fail
+    const wrongAlgHeader = Buffer.from(JSON.stringify({ alg: "EdDSA", kid: "es256-k1", typ: "JWT" })).toString("base64url");
+    await expect(verifyExternalToken(config, fetcher, oidc, `${wrongAlgHeader}.${esToken.split(".")[1]}.${esToken.split(".")[2]}`))
+      .rejects.toThrow("external identity token is invalid");
+
+    // Firebase provider stays RS256-only
+    const firebase = { ...oidc, provider: "firebase", firebaseProjectId: "demo-x" };
+    await expect(verifyExternalToken(config, fetcher, firebase, esToken)).rejects.toThrow("external identity token is invalid");
+    await expect(verifyExternalToken(config, fetcher, firebase, edToken)).rejects.toThrow("external identity token is invalid");
+  });
+
   it("keys Microsoft identities by tid and oid and requires xms_edov for verified email", async () => {
     clearJwksCache();
     const { pair, jwk } = await keyPair("microsoft-key");
