@@ -278,17 +278,27 @@ export class IndexedDBEngineReplicaStorage implements LocalReplicaStorage {
     return { ...window, ids, ...(hasHashes ? { hashes } : {}) };
   }
 
-  private async writeMetadata(scope: string, window: ReplicaWindow, sequence: number, generation: number, cached = false) {
+  private windowMetadataRecord(scope: string, window: ReplicaWindow, sequence: number, generation: number, cached = false): WindowRecord {
     const { ids, hashes, ...metadata } = window;
-    await this.database.windows.put({ scope, signature: window.signature, sequence, generation, startupSequence: cached ? sequence : undefined,
-      value: JSON.stringify({ ...metadata, hasHashes: hashes !== undefined }) });
+    return {
+      scope, signature: window.signature, sequence, generation, startupSequence: cached ? sequence : undefined,
+      value: JSON.stringify({ ...metadata, hasHashes: hashes !== undefined }),
+    };
+  }
+
+  private async writeMetadata(scope: string, window: ReplicaWindow, sequence: number, generation: number, cached = false) {
+    await this.database.windows.put(this.windowMetadataRecord(scope, window, sequence, generation, cached));
+  }
+
+  private evaluateWindowAcceptance(prior: WindowRecord | undefined, window: ReplicaWindow) {
+    const before = prior && !prior.deleted ? JSON.parse(prior.value) as ReplicaWindow & { hasHashes?: boolean } : undefined;
+    return { prior, before, accepted: !(before?.cursor && (!window.cursor ||
+      (before.cursor.epoch === window.cursor.epoch && before.cursor.revision > window.cursor.revision))) };
   }
 
   private async acceptsWindow(scope: string, window: ReplicaWindow) {
     const prior = await this.database.windows.get([scope, window.signature]);
-    const before = prior && !prior.deleted ? JSON.parse(prior.value) as ReplicaWindow : undefined;
-    return { prior, accepted: !(before?.cursor && (!window.cursor ||
-      (before.cursor.epoch === window.cursor.epoch && before.cursor.revision > window.cursor.revision))) };
+    return this.evaluateWindowAcceptance(prior, window);
   }
 
   private async writeWindows(scope: string, windows: readonly ReplicaWindow[], sequence: number) {
@@ -400,6 +410,54 @@ export class IndexedDBEngineReplicaStorage implements LocalReplicaStorage {
       .equals([scope, window.signature, generation, 1]).toArray();
     for (const member of hashes) if (!window.hashes || !Object.hasOwn(window.hashes, member.id)) {
       await this.deleteMember(scope, member.signature, generation, member.id);
+    }
+  }
+
+  private async reconcileCheckpointHashesBatch(
+    scope: string,
+    targets: ReadonlyMap<string, { generation: number; hashesList: Array<Record<string, string> | undefined> }>,
+  ) {
+    if (!targets.size) return;
+    let candidates: MemberRecord[];
+    if (targets.size === 1) {
+      const [[signature, { generation }]] = targets;
+      candidates = await this.database.members.where('[scope+signature+generation+hashOnly]')
+        .equals([scope, signature, generation, 1]).toArray();
+    } else {
+      // Only hashOnly: 1 checkpoint tombstones enter this compound index because
+      // regular members omit hashOnly. One bounded scan avoids N sequential index
+      // queries; fall back to exact per-window queries if the scope fills a page.
+      const page = await this.database.members.where('[scope+signature+generation+hashOnly]')
+        .between([scope], [scope, []], true, false).limit(membershipBatchSize).toArray();
+      if (page.length < membershipBatchSize) {
+        candidates = page;
+      } else {
+        const entries = [...targets.entries()];
+        candidates = [];
+        for (let offset = 0; offset < entries.length; offset += writeBatchSize) {
+          const batches = await Promise.all(entries.slice(offset, offset + writeBatchSize).map(([signature, { generation }]) =>
+            this.database.members.where('[scope+signature+generation+hashOnly]')
+              .equals([scope, signature, generation, 1]).toArray()));
+          for (const batch of batches) candidates.push(...batch);
+        }
+      }
+    }
+    const removals: [string, string, number, string][] = [];
+    const patches: MetaRecord[] = [];
+    for (const member of candidates) {
+      if (member.hashOnly !== 1) continue;
+      const target = targets.get(member.signature);
+      if (!target || target.generation !== member.generation) continue;
+      if (target.hashesList.some(hashes => !hashes || !Object.hasOwn(hashes, member.id))) {
+        removals.push([scope, member.signature, member.generation, member.id]);
+        patches.push(this.memberCacheRecord({ scope, signature: member.signature, generation: member.generation, id: member.id, deleted: true }));
+      }
+    }
+    for (let offset = 0; offset < removals.length; offset += membershipBatchSize) {
+      await Promise.all([
+        this.database.members.bulkDelete(removals.slice(offset, offset + membershipBatchSize)),
+        this.database.meta.bulkPut(patches.slice(offset, offset + membershipBatchSize)),
+      ]);
     }
   }
 
@@ -762,12 +820,39 @@ export class IndexedDBEngineReplicaStorage implements LocalReplicaStorage {
     const receipt = await this.database.transaction("rw", this.database.entities, this.database.windows,this.database.members, this.database.meta, async () => {
       const sequence=await this.nextSequence(normalizedScope);
       let accepted = true;
-      for (const window of windows) {
-        const check = await this.acceptsWindow(normalizedScope, window);
-        if (!check.accepted) { accepted = false; continue; }
-        if (!check.prior || check.prior.deleted) { await this.writeWindows(normalizedScope, [window], sequence); continue; }
-        await this.reconcileCheckpointHashes(normalizedScope, window, check.prior.generation!);
-        await this.writeMetadata(normalizedScope, window, sequence, check.prior.generation!, check.prior.startupSequence !== undefined && check.prior.startupSequence === check.prior.sequence);
+      if (windows.length) {
+        const signatures = [...new Set(windows.map(window => window.signature))];
+        const priors = await this.database.windows.bulkGet(signatures.map(signature => [normalizedScope, signature] as [string, string]));
+        const currentBySignature = new Map<string, WindowRecord | undefined>();
+        signatures.forEach((signature, index) => currentBySignature.set(signature, priors[index]));
+        const metadataUpdates = new Map<string, WindowRecord>();
+        const hashTargets = new Map<string, { generation: number; hashesList: Array<Record<string, string> | undefined> }>();
+
+        for (const window of windows) {
+          const check = this.evaluateWindowAcceptance(currentBySignature.get(window.signature), window);
+          if (!check.accepted) { accepted = false; continue; }
+          if (!check.prior || check.prior.deleted) {
+            await this.writeWindows(normalizedScope, [window], sequence);
+            const written = this.windowMetadataRecord(normalizedScope, window, sequence, sequence, true);
+            currentBySignature.set(window.signature, written);
+            metadataUpdates.delete(window.signature);
+            hashTargets.delete(window.signature);
+            continue;
+          }
+          const generation = check.prior.generation!;
+          if (check.before?.hasHashes) {
+            const existing = hashTargets.get(window.signature);
+            if (existing && existing.generation === generation) existing.hashesList.push(window.hashes);
+            else hashTargets.set(window.signature, { generation, hashesList: [window.hashes] });
+          }
+          const cached = check.prior.startupSequence !== undefined && check.prior.startupSequence === check.prior.sequence;
+          const record = this.windowMetadataRecord(normalizedScope, window, sequence, generation, cached);
+          currentBySignature.set(window.signature, record);
+          metadataUpdates.set(window.signature, record);
+        }
+
+        if (hashTargets.size) await this.reconcileCheckpointHashesBatch(normalizedScope, hashTargets);
+        if (metadataUpdates.size) await this.database.windows.bulkPut([...metadataUpdates.values()]);
       }
       await this.saveCursor(normalizedScope,cursor);
       if (accepted && windows.length) return { scope: normalizedScope, previousSequence: sequence - 1, sequence };

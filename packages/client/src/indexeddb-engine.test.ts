@@ -730,3 +730,176 @@ it('falls back to exact window keys when many owners lie beyond the bounded meta
   }
   expect(loaded!.liveQueries['aa-unrelated-0'].ids).toEqual([]);
 }, 30_000);
+
+it.each([false, true])('batches advanceWatermark across 200 persisted windows with one bulkGet and one bulkPut, hashes=%s', async hashed => {
+  const storage = store(), db = (storage as any).database;
+  const scope = 'tenant';
+  const rows = [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }];
+  const hashes = hashed ? await replicaRowsHashes(rows, 'id') : undefined;
+  const initialCursor = { epoch: 'e', revision: 1 };
+  const windows = Array.from({ length: 200 }, (_, index) => ({
+    ...window(['a', 'b'], `collection-${index}`, 1),
+    ...(hashes ? { hashes } : {}),
+  }));
+  await storage.replaceSnapshot({
+    cursor: initialCursor,
+    entities: { tasks: { a: rows[0]!, b: rows[1]! } },
+    liveQueries: Object.fromEntries(windows.map(value => [value.signature, value])),
+  }, scope);
+  const beforeSeq = (await storage.load(scope))!.storageSequence!;
+
+  const winGet = vi.spyOn(db.windows, 'get');
+  const winPut = vi.spyOn(db.windows, 'put');
+  const winBulkGet = vi.spyOn(db.windows, 'bulkGet');
+  const winBulkPut = vi.spyOn(db.windows, 'bulkPut');
+  const memberWhere = vi.spyOn(db.members, 'where');
+  const memberDelete = vi.spyOn(db.members, 'delete');
+
+  const rev5 = { epoch: 'e', revision: 5 };
+  const nextWindows = windows.map(value => ({ ...value, cursor: rev5 }));
+  const receipt = await storage.advanceWatermark(nextWindows, rev5, scope);
+
+  expect(receipt).toEqual({ scope, previousSequence: beforeSeq, sequence: beforeSeq + 1 });
+  expect(winGet).not.toHaveBeenCalled();
+  expect(winPut).not.toHaveBeenCalled();
+  expect(winBulkGet).toHaveBeenCalledTimes(1);
+  expect(winBulkGet.mock.calls[0]![0]).toHaveLength(200);
+  expect(winBulkPut).toHaveBeenCalledTimes(1);
+  expect(winBulkPut.mock.calls[0]![0]).toHaveLength(200);
+  expect(memberWhere).toHaveBeenCalledTimes(hashed ? 1 : 0);
+  expect(memberDelete).not.toHaveBeenCalled();
+
+  memberWhere.mockClear();
+  const workingSet = await storage.loadWorkingSet(scope, { maxRows: 100, maxBytes: Infinity });
+  expect(memberWhere).not.toHaveBeenCalled();
+  expect(workingSet?.cursor).toEqual(rev5);
+  expect(workingSet?.liveQueries['collection-0']).toMatchObject({ cursor: rev5, ids: ['a', 'b'], ...(hashes ? { hashes } : {}) });
+  expect(workingSet?.liveQueries['collection-199']).toMatchObject({ cursor: rev5, ids: ['a', 'b'], ...(hashes ? { hashes } : {}) });
+
+  const peerChanges = await storage.readChanges(scope, beforeSeq);
+  expect(Object.keys(peerChanges.windows)).toHaveLength(200);
+  expect(peerChanges.windows['collection-0']?.cursor).toEqual(rev5);
+  expect(peerChanges.windows['collection-199']?.cursor).toEqual(rev5);
+}, 30_000);
+
+it('preserves monotonicity, receipt omission, rollback, fallback, startupSequence and hash reconciliation in batched advanceWatermark', async () => {
+  const storage = store(), db = (storage as any).database;
+  const rows = [{ id: 'a', value: 1 }, { id: 'b', value: 2 }, { id: 'c', value: 3 }];
+  const hashes = await replicaRowsHashes(rows, 'id');
+  const makeWin = (signature: string, revision: number, ids = ['a', 'b', 'c'], winHashes: Record<string, string> | undefined = hashes) => ({
+    ...window(ids, signature, revision),
+    ...(winHashes ? { hashes: winHashes } : {}),
+  });
+
+  await storage.replaceSnapshot({
+    cursor: { epoch: 'e', revision: 1 },
+    entities: { tasks: Object.fromEntries(rows.map(row => [row.id, row])) },
+    liveQueries: {
+      stale: makeWin('stale', 10),
+      fresh: makeWin('fresh', 1),
+      reconcileA: makeWin('reconcileA', 1),
+      reconcileB: makeWin('reconcileB', 1),
+      untouched: makeWin('untouched', 1),
+      invalidated: makeWin('invalidated', 1),
+      removed: makeWin('removed', 1),
+    },
+  }, 'default');
+  // Seed another scope to confirm sparse hashOnly range scans stay scope-isolated.
+  await storage.replaceWindow(makeWin('reconcileA', 1), empty, 'other', rows);
+  await storage.applyTransaction({ cursor: { epoch: 'e', revision: 2 }, changes: [
+    { entity: 'tasks', id: 'a', operation: 'delete' },
+  ] }, empty, 'other');
+
+  // Create hashOnly tombstones for 'a' and 'b' in default scope.
+  await storage.applyTransaction({ cursor: { epoch: 'e', revision: 2 }, changes: [
+    { entity: 'tasks', id: 'a', operation: 'delete' },
+    { entity: 'tasks', id: 'b', operation: 'delete' },
+  ] }, empty, 'default');
+  await storage.removeWindow('removed', { ...empty, cursor: { epoch: 'e', revision: 2 } }, 'default');
+
+  // Simulate an older writer invalidating startupSequence on 'invalidated'.
+  const invalidatedRecord = await db.windows.get(['default', 'invalidated']);
+  await db.windows.put({ ...invalidatedRecord, startupSequence: undefined });
+
+  const beforeRollback = await storage.load('default');
+  const beforeMembers = await db.members.toArray();
+  const failPut = vi.spyOn(db.windows, 'bulkPut').mockRejectedValueOnce(new Error('watermark bulkPut failed'));
+  await expect(storage.advanceWatermark([
+    makeWin('reconcileA', 3, ['c'], { c: hashes.c }),
+    makeWin('fresh', 3, ['c'], hashes),
+  ], { epoch: 'e', revision: 3 }, 'default')).rejects.toThrow('watermark bulkPut failed');
+  failPut.mockRestore();
+  expect(await storage.load('default')).toEqual(beforeRollback);
+  expect(await db.members.toArray()).toEqual(beforeMembers);
+
+  // Mix stale, fresh, hash-reconciling (drop 'a'+'b' on reconcileA, drop 'a' & keep 'b' on reconcileB),
+  // invalidated startupSequence, deleted ('removed'), and never-persisted ('brandNew').
+  const memberDelete = vi.spyOn(db.members, 'delete');
+  const memberBulkDelete = vi.spyOn(db.members, 'bulkDelete');
+  const receiptWithStale = await storage.advanceWatermark([
+    makeWin('stale', 5, ['a', 'b', 'c'], hashes),
+    makeWin('fresh', 5, ['c'], hashes),
+    makeWin('reconcileA', 5, ['c'], { c: hashes.c }),
+    makeWin('reconcileB', 5, ['c'], { b: hashes.b, c: hashes.c }),
+    makeWin('invalidated', 5, ['c'], hashes),
+    makeWin('removed', 5, ['c'], { c: hashes.c }),
+    makeWin('brandNew', 5, ['c'], { c: hashes.c }),
+  ], { epoch: 'e', revision: 5 }, 'default');
+
+  expect(receiptWithStale).toBeUndefined();
+  expect(memberDelete).not.toHaveBeenCalled();
+  expect(memberBulkDelete).toHaveBeenCalledTimes(1);
+  expect(memberBulkDelete.mock.calls[0]![0]).toHaveLength(3);
+
+  const loaded = await storage.load('default');
+  expect(loaded!.liveQueries.stale.cursor).toEqual({ epoch: 'e', revision: 10 });
+  expect(loaded!.liveQueries.fresh.cursor).toEqual({ epoch: 'e', revision: 5 });
+  expect(loaded!.liveQueries.reconcileA.hashes).toEqual({ c: hashes.c });
+  expect(loaded!.liveQueries.reconcileB.hashes).toEqual({ b: hashes.b, c: hashes.c });
+  expect(loaded!.liveQueries.untouched.hashes).toEqual(hashes);
+  expect(loaded!.liveQueries.removed).toMatchObject({ cursor: { epoch: 'e', revision: 5 }, ids: ['c'], hashes: { c: hashes.c } });
+  expect(loaded!.liveQueries.brandNew).toMatchObject({ cursor: { epoch: 'e', revision: 5 }, ids: ['c'], hashes: { c: hashes.c } });
+  // Startup cache validity preserved for fresh/reconciled windows, never revived for invalidated.
+  const freshMeta = await db.windows.get(['default', 'fresh']);
+  expect(freshMeta.startupSequence).toBe(freshMeta.sequence);
+  const invalidatedMeta = await db.windows.get(['default', 'invalidated']);
+  expect(invalidatedMeta.startupSequence).toBeUndefined();
+  // Working-set startup cache reflects reconciled hashes too.
+  const workingSet = await storage.loadWorkingSet('default', { maxRows: 100, maxBytes: Infinity });
+  expect(workingSet!.liveQueries.reconcileA.hashes).toEqual({ c: hashes.c });
+  expect(workingSet!.liveQueries.reconcileB.hashes).toEqual({ b: hashes.b, c: hashes.c });
+  // Other scope's hashOnly tombstone was never touched.
+  expect((await storage.load('other'))!.liveQueries.reconcileA.hashes).toEqual(hashes);
+}, 30_000);
+
+it('falls back to exact per-window hashOnly reconciliation when a scope exceeds one sparse page', async () => {
+  const storage = store(), db = (storage as any).database;
+  const rows = [{ id: 'a', value: 1 }, { id: 'b', value: 2 }];
+  const hashes = await replicaRowsHashes(rows, 'id');
+  const liveQueries: Record<string, ReplicaWindow> = {};
+  for (let index = 0; index < 140; index++) {
+    liveQueries[`w-${index}`] = { ...window(['a', 'b'], `w-${index}`, 1), hashes };
+  }
+  await storage.replaceSnapshot({
+    cursor: { epoch: 'e', revision: 1 },
+    entities: { tasks: { a: rows[0]!, b: rows[1]! } },
+    liveQueries,
+  }, 'default');
+  // Create 140 hashOnly tombstones (> membershipBatchSize of 128).
+  await storage.applyTransaction({ cursor: { epoch: 'e', revision: 2 }, changes: [
+    { entity: 'tasks', id: 'a', operation: 'delete' },
+  ] }, empty, 'default');
+  expect(await db.members.where('[scope+signature+generation+hashOnly]').between(['default'], ['default', []], true, false).count()).toBe(140);
+
+  const targets = [
+    { ...window(['b'], 'w-0', 3), hashes: { b: hashes.b } },
+    { ...window(['b'], 'w-139', 3), hashes: { b: hashes.b } },
+  ];
+  const receipt = await storage.advanceWatermark(targets, { epoch: 'e', revision: 3 }, 'default');
+  expect(receipt).toBeDefined();
+  const loaded = await storage.load('default');
+  expect(loaded!.liveQueries['w-0'].hashes).toEqual({ b: hashes.b });
+  expect(loaded!.liveQueries['w-139'].hashes).toEqual({ b: hashes.b });
+  expect(loaded!.liveQueries['w-1'].hashes).toEqual(hashes);
+  expect(await db.members.where('[scope+signature+generation+hashOnly]').between(['default'], ['default', []], true, false).count()).toBe(138);
+}, 30_000);
