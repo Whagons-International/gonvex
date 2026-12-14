@@ -36,6 +36,7 @@ function memberOf(row: Record<string, SqlStorageValue>): Member {
     id: String(row.id), accountId: String(row.account_id), status: String(row.status), displayName: String(row.display_name),
     avatarUrl: String(row.avatar_url ?? ""), role: String(row.role), permissions: JSON.parse(String(row.permissions || "{}")) as Json, // #543 review: empty reads as {} (as memberships.ts)
     membershipRevision: Number(row.membership_revision),
+    ...(row.reauth_after != null ? { reauthAfter: Number(row.reauth_after) } : {}),
   };
 }
 
@@ -144,6 +145,7 @@ export abstract class ReducerTenantObject<E extends ReducerTenantEnv = ReducerTe
   async admit(accountId: string, options?: AdmitOptions): Promise<(Member & { admissionRevision: number }) | null> {
     const row = this.ctx.storage.sql.exec<Record<string, SqlStorageValue>>(
       `SELECT m.id, m.account_id, m.status, m.display_name, m.avatar_url, m.role, m.permissions, m.membership_revision,
+              (SELECT reauth_after FROM _gonvex_member_reauth WHERE account_id=m.account_id) AS reauth_after,
               (SELECT revision FROM _gonvex_sync_clock WHERE singleton = 1) AS revision
        FROM members m WHERE m.account_id = ? AND m.status = 'active' LIMIT 1`, accountId,
     ).toArray()[0];

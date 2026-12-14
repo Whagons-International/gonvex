@@ -5,6 +5,7 @@
  */
 import type { Ctx } from "./context";
 import { FANOUT, mapLimit } from "./context";
+import { familyAuthTime, requiresSignIn } from "./reauth";
 import { ControlError, db, isKind } from "./errors";
 import { NOW_MS, bool, json, num, str, type Row } from "./sql";
 import type { Admission } from "./tenant-port";
@@ -159,7 +160,7 @@ export function loadSessionIdentity(ctx: Ctx, token: string, requestedProject: s
   const trimmed = token.trim();
   if (!trimmed.startsWith("gvx_session_")) throw db.invalidSession();
   const row = ctx.sql.get(
-    `SELECT session.project_id, account.id, account.email,
+    `SELECT session.project_id, session.family_id, account.id, account.email,
             COALESCE(identity.verified_email, 0) AS email_verified,
             account.name, account.avatar_url,
             COALESCE(identity.provider, '') AS provider
@@ -175,7 +176,7 @@ export function loadSessionIdentity(ctx: Ctx, token: string, requestedProject: s
     sha256Hex(trimmed),
   );
   if (!row) throw db.invalidSession();
-  const identity = { projectId: str(row.project_id), account: accountFromRow(row) };
+  const identity = { projectId: str(row.project_id), account: accountFromRow(row), authenticatedAt: familyAuthTime(str(row.family_id)) };
   const requested = (requestedProject ?? "").trim();
   if (requested && requested !== identity.projectId) throw db.sessionProjectMismatch();
   return identity;
@@ -186,7 +187,7 @@ export function loadSessionIdentity(ctx: Ctx, token: string, requestedProject: s
  * from the membership projection (`account_tenant_index`), directory order
  * kept, and are re-admitted in batches of at most 32 concurrent tenant RPCs.
  */
-export async function firstAdmittedTenant(ctx: Ctx, projectId: string, accountId: string): Promise<string> {
+export async function firstAdmittedTenant(ctx: Ctx, projectId: string, accountId: string, authenticatedAt?: number): Promise<string> {
   const rows = ctx.sql.all(
     `SELECT tenant.tenant_id
      FROM gonvex_runtime_tenants tenant
@@ -206,7 +207,8 @@ export async function firstAdmittedTenant(ctx: Ctx, projectId: string, accountId
     const batch = ids.slice(start, start + FANOUT);
     const results = await mapLimit(batch, FANOUT, async (tenantId) => {
       try {
-        await admitMember(ctx, projectId, tenantId, accountId);
+        const { member } = await admitMember(ctx, projectId, tenantId, accountId);
+        if (requiresSignIn(member, authenticatedAt)) throw db.memberNotFound(accountId);
         return { ok: true as const };
       } catch (error) {
         return { ok: false as const, error };
@@ -223,8 +225,9 @@ export async function firstAdmittedTenant(ctx: Ctx, projectId: string, accountId
 /** `ControlPlane::authenticate_session`. */
 export async function authenticateSession(ctx: Ctx, token: string, requestedProject: string | null, requestedTenant: string | null, admit: typeof admitMember = admitMember): Promise<TenantSession> {
   const identity = loadSessionIdentity(ctx, token, requestedProject);
-  const tenant = (requestedTenant ?? "").trim() || (await firstAdmittedTenant(ctx, identity.projectId, identity.account.id));
+  const tenant = (requestedTenant ?? "").trim() || (await firstAdmittedTenant(ctx, identity.projectId, identity.account.id, identity.authenticatedAt));
   const { route, member, revision } = await admit(ctx, identity.projectId, tenant, identity.account.id);
+  if (requiresSignIn(member, identity.authenticatedAt)) throw db.memberNotFound(identity.account.id);
   return { identity, route, member, admissionRevision: revision, delegation: null, developerSession: null };
 }
 

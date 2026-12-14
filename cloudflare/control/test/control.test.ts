@@ -1403,3 +1403,46 @@ describe("#540 re-review: a live refusal Control itself saw ends the reuse", () 
     });
   });
 });
+
+describe("tenant sign-in after membership suspension", () => {
+  it("rejects both prior and suspended logins after restoration, including rotations, only in the affected tenant", async () => {
+    const { project, members, tenants } = await seed({ a: ["sam"], b: ["sam"] });
+    const sam = members.sam!;
+    const a = tenantStub(tenants.a!);
+    const clients: Client[] = [];
+    const signIn = async () => {
+      const result = await login(project, sam.email);
+      clients.push(result.client);
+      return result;
+    };
+    const enter = async (session: Record<string, unknown>, tenant: string) => {
+      const client = await Client.open();
+      clients.push(client);
+      return (await client.auth({ project, token: session.accessToken, tenant })).type;
+    };
+    try {
+      const before = await signIn();
+      expect(await enter(before.session, tenants.a!)).toBe("auth.result");
+      await a.setMemberStatus(sam.memberIds.a!, "disabled");
+      await a.flushMemberships();
+      const during = await signIn();
+      expect(await enter(during.session, tenants.a!)).toBe("auth.error");
+      await a.setMemberStatus(sam.memberIds.a!, "active");
+      await a.flushMemberships();
+      const fresh = await signIn();
+      expect(await enter(fresh.session, tenants.a!)).toBe("auth.result");
+      for (const { client, session } of [before, during]) {
+        expect(await enter(session, tenants.a!)).toBe("auth.error");
+        expect(await enter(session, tenants.b!)).toBe("auth.result");
+        const reply = await client.call("action.call", "control.auth.refreshSession", { refreshToken: session.refreshToken });
+        expect(reply.type).toBe("action.result");
+        const rotated = reply.result as Record<string, unknown>;
+        expect(rotated.tenants).toMatchObject([{ id: tenants.b }]);
+        expect(await enter(rotated, tenants.a!)).toBe("auth.error");
+        expect(await enter(rotated, tenants.b!)).toBe("auth.result");
+      }
+    } finally {
+      for (const client of clients) client.close();
+    }
+  });
+});

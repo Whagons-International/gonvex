@@ -13,6 +13,7 @@ import {
   type SessionGrant,
   REFRESH_TOKEN_MS,
   issueSession,
+  newFamily,
   loadAuthAccount,
   refreshSession,
   resolveExternalAccount,
@@ -392,13 +393,14 @@ async function finishCallback(ctx: Ctx, provider: string, values: Record<string,
   try {
     ctx.sql.tx(() =>
       ctx.sql.run(
-        "INSERT INTO gonvex_auth_codes(code_hash,project_id,account_id,redirect_uri,code_challenge,expires_at) VALUES($1,$2,$3,$4,$5,$6)",
+        "INSERT INTO gonvex_auth_codes(code_hash,project_id,account_id,redirect_uri,code_challenge,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
         sha256Hex(authCode),
         project,
         account.id,
         redirectUri,
         str(row.code_challenge),
         Date.now() + CODE_MS,
+        Math.min(identity.authTime * 1000, Date.now()),
       ),
     );
   } catch {
@@ -412,7 +414,7 @@ function exchangeCode(ctx: Ctx, project: string, code: string, verifier: string,
   if (!code || !validPkce(verifier)) throw new Error("invalid authorization code");
   const redirect = normalizeRedirect(redirectUri);
   const row = ctx.sql.get(
-    `SELECT project_id,account_id,redirect_uri,code_challenge FROM gonvex_auth_codes
+    `SELECT project_id,account_id,redirect_uri,code_challenge,created_at FROM gonvex_auth_codes
      WHERE code_hash=$1 AND used_at IS NULL AND expires_at>${NOW_MS}`,
     sha256Hex(code),
   );
@@ -423,7 +425,7 @@ function exchangeCode(ctx: Ctx, project: string, code: string, verifier: string,
   ctx.sql.run(`UPDATE gonvex_auth_codes SET used_at=${NOW_MS} WHERE code_hash=$1`, sha256Hex(code));
   const accountId = str(row.account_id);
   const account = loadAuthAccount(ctx, project, accountId);
-  const grant = issueSession(ctx, project, accountId, `family_${crypto.randomUUID()}`, Date.now() + REFRESH_TOKEN_MS);
+  const grant = issueSession(ctx, project, accountId, newFamily(Number(row.created_at)), Date.now() + REFRESH_TOKEN_MS);
   return { grant, account };
 }
 

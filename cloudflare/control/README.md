@@ -101,3 +101,18 @@ control/wasm/pbkdf2/build.sh            # rebuild src/pbkdf2.wasm (Rust, wasm32-
 ```
 
 Conformance (Rust against the control object): `cloudflare/conformance/README.md`, "Control plane".
+
+## Restoring access after suspension
+
+Global sign-in authenticates the account. A disabled membership cannot enter its tenant.
+When a membership leaves or returns to active status, its tenant records a cutoff in
+`_gonvex_member_reauth` in the same SQLite transaction. Restoring it requires a sign-in
+strictly after that cutoff. A login from during suspension, a refreshed session, or a
+pre-upgrade session without an authentication time cannot restore access. Other tenants
+remain usable. A profile edit or an unchanged status does not reset access.
+
+The timestamp belongs to the server-issued session family. For external identities it uses
+the verified provider authentication time (the verified issue time for OIDC providers
+without an authentication time). User-facing clients should prompt for a new sign-in.
+No historical suspension is inferred from the last profile update. The rule takes effect
+for status transitions recorded after the tenant runtime is upgraded.

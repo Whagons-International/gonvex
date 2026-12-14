@@ -102,7 +102,7 @@ export function controlReadsFor(owner: object): ControlReadCache {
   return cache;
 }
 
-interface CallerView { connection: { projectId: string; identity?: { account?: { id?: string } } | null; tenant?: { route?: { tenantId?: string } } | null; impersonationId?: string } }
+interface CallerView { connection: { projectId: string; identity?: { authenticatedAt?: number; account?: { id?: string } } | null; tenant?: { route?: { tenantId?: string } } | null; impersonationId?: string } }
 interface ReadFrame { type: string; id?: unknown; path?: unknown; args?: unknown }
 
 /** The cache key of a cacheable Control read, or undefined (not cached). */
@@ -112,7 +112,9 @@ export function controlReadKey(socket: CallerView, frame: ReadFrame): string | u
   if (!connection?.projectId || connection.impersonationId) return undefined;
   let args: string;
   try { args = JSON.stringify(frame.args ?? {}); } catch { return undefined; }
-  return [connection.projectId, connection.identity?.account?.id ?? "", connection.tenant?.route?.tenantId ?? "", frame.type, frame.path, args].join("\u0000");
+  // A fresh login can see a restored membership that a prior login cannot.
+  const signIn = frame.path === "control.tenants.mine" ? connection.identity?.authenticatedAt ?? 0 : 0;
+  return [connection.projectId, connection.identity?.account?.id ?? "", signIn, connection.tenant?.route?.tenantId ?? "", frame.type, frame.path, args].join("\u0000");
 }
 
 /** Whether `frame` is a Control write (it drops the project's cached reads, read-your-writes). */

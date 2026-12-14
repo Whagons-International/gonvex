@@ -43,6 +43,7 @@ export interface Member {
   role: string;
   permissions: Json;
   membershipRevision: number;
+  reauthAfter?: number;
 }
 
 export interface TenantRoute {
@@ -57,6 +58,7 @@ export interface TenantRoute {
 }
 
 export interface SessionIdentity {
+  authenticatedAt?: number;
   projectId: string;
   account: Account;
 }

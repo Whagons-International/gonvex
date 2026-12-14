@@ -371,7 +371,7 @@ export class SessionControlObject extends OperatorControlObject {
     }
   }
 
-  /** `options.liveOnly` (#540 x #539): admit the tenant live, not from a just-made sign-in admission. */
+  /** Socket admission must observe the current membership even before projection. */
   async sessionAuthenticate(
     token: string,
     projectId: string | undefined,
@@ -381,7 +381,9 @@ export class SessionControlObject extends OperatorControlObject {
     // An empty tenant asks for the first admitted one (`first_admitted_tenant`), as in K06's own branch.
     const started = Date.now();
     const outcome = await this.auth({ token, ...(projectId !== undefined ? { project: projectId } : {}), ...(tenant !== undefined ? { tenant } : {}),
-      ...(options?.liveOnly ? { liveOnly: true } : {}) });
+      // A suspend/restore pair may still be awaiting projection. Never authorize
+      // a socket from the account directory or a previous sign-in snapshot.
+      liveOnly: true });
     span("control.rpc", { method: "sessionAuthenticate", ms: Date.now() - started });
     if (outcome.message.type !== "auth.result" || !outcome.connection.tenant) return failed(outcome);
     const session = sessionOf(outcome.connection.tenant);
