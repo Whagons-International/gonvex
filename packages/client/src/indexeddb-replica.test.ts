@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { IDBFactory, IDBKeyRange, IDBIndex } from "fake-indexeddb";
 import { Dexie } from "dexie";
 import { IndexedDBLocalReplicaStorage } from "./indexeddb-replica";
+import { versionedIndexedDB } from "./indexeddb-version";
 import { LocalReplica } from "./local-replica";
 
 it('does not reread its own metadata commits, but catches every intervening peer row and membership', async () => {
@@ -82,8 +83,12 @@ it('issues metadata receipts only for exact, non-resetting, committed windows', 
       .toMatchObject({ scope, previousSequence: 3, sequence: 4, changes: { sequence: 4, entities: {}, windows: { tasks: changed } } });
     expect((await storage.load(scope))?.liveQueries.tasks?.cursor).toEqual(changed.cursor);
     expect(await storage.advanceWatermark([advanced], advanced.cursor, scope)).toBeUndefined();
-    const table = (storage as any).database.windows;
-    const failure = vi.spyOn(table, 'bulkPut').mockRejectedValueOnce(new Error('quota'));
+    const metaTable = (storage as any).database.meta;
+    const originalMetaPut = metaTable.put.bind(metaTable);
+    const failure = vi.spyOn(metaTable, 'put').mockImplementation((record: any) => {
+      if (record.key === 'windowCursors') return Promise.reject(new Error('quota'));
+      return originalMetaPut(record);
+    });
     const before = await storage.load(scope);
     await expect(storage.advanceWatermark([{ ...changed, cursor: { epoch: 'first', revision: 4 } }], { epoch: 'first', revision: 4 }, scope)).rejects.toThrow('quota');
     failure.mockRestore();
@@ -123,7 +128,12 @@ it('checkpoints small windows together while bounding UTF-8 memberships and pres
     const nextCursor = { epoch: 'test', revision: 2 };
     const next = windows.map(window => ({ ...window, cursor: nextCursor }));
     await storage.advanceWatermark(next, nextCursor, 'tenant');
-    // The 135 tiny memberships must not require the previous 17 round trips.
+    // Persisted windows advance cursors via metadata without rewriting window blobs.
+    expect(batches).toHaveLength(0);
+    // Full membership writes still bound UTF-8 batches and preserve oversized windows.
+    const txCursor = { epoch: 'test', revision: 3 };
+    const txWindows = windows.map(window => ({ ...window, cursor: txCursor }));
+    await storage.applyTransaction({ cursor: txCursor, changes: [], memberships: txWindows }, { cursor: txCursor, entities: {}, liveQueries: {} }, 'tenant');
     expect(batches.filter(batch => batch.every(record => record.signature.startsWith('small-'))).length).toBeLessThanOrEqual(3);
     for (const batch of batches) {
       expect(batch.length).toBeLessThanOrEqual(64);
@@ -131,8 +141,8 @@ it('checkpoints small windows together while bounding UTF-8 memberships and pres
       if (bytes > 16 * 1024) expect(batch).toHaveLength(1);
     }
     const after = await storage.load('tenant');
-    expect(after?.cursor).toEqual(nextCursor);
-    for (const window of next) expect(after?.liveQueries[window.signature]).toEqual(window);
+    expect(after?.cursor).toEqual(txCursor);
+    for (const window of txWindows) expect(after?.liveQueries[window.signature]).toEqual(window);
     expect(Object.keys(after?.liveQueries ?? {})).toHaveLength(windows.length);
   } finally {
     vi.restoreAllMocks(); storage.close();
@@ -158,11 +168,11 @@ it('rolls back a late multi-window checkpoint failure without losing memberships
     await storage.replaceSnapshot({ cursor, entities: { tasks: Object.fromEntries(ids.map(_id => [_id, { _id }])) },
       liveQueries: Object.fromEntries(windows.map(window => [window.signature, window])) }, 'tenant');
     await expect(storage.advanceWatermark([], cursor, 'tenant')).resolves.toBeUndefined();
-    const table = (storage as any).database.windows;
-    const original = table.bulkPut.bind(table);
-    const write = vi.spyOn(table, 'bulkPut').mockImplementation((records: any[]) => {
-      if (records.some(record => record.signature === 'window-33')) throw new Error('Late checkpoint failed');
-      return original(records);
+    const metaTable = (storage as any).database.meta;
+    const originalMetaPut = metaTable.put.bind(metaTable);
+    const write = vi.spyOn(metaTable, 'put').mockImplementation((record: any) => {
+      if (record.key === 'cursor') throw new Error('Late checkpoint failed');
+      return originalMetaPut(record);
     });
     const nextCursor = { epoch: 'test', revision: 3 };
     const next = windows.map(window => ({ ...window, cursor: nextCursor }));
@@ -598,3 +608,108 @@ it('restores a bounded exact live window before alphabetically earlier bulk rows
     Dexie.dependencies.indexedDB=oldIDB;Dexie.dependencies.IDBKeyRange=oldRange;
   }
 });
+
+it('advances watermarks via cursor metadata without rewriting persisted window blobs across reload, peer sync, and legacy caches', async () => {
+  const oldIDB = globalThis.indexedDB;
+  const oldRange = globalThis.IDBKeyRange;
+  Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+  Dexie.dependencies.indexedDB = globalThis.indexedDB;
+  Dexie.dependencies.IDBKeyRange = globalThis.IDBKeyRange;
+  const name = `watermark-cursor-meta-${Math.random()}`;
+  const storage = new IndexedDBLocalReplicaStorage(name);
+  const peer = new IndexedDBLocalReplicaStorage(name);
+  const scope = 'tenant-large';
+  const ids = Array.from({ length: 100 }, (_, i) => `row-${i}`);
+  const initialCursor = { epoch: 'epoch-1', revision: 1 };
+  const windows = Array.from({ length: 200 }, (_, i) => ({
+    signature: `collection-${i}`,
+    kind: 'replica' as const,
+    entity: i === 0 ? 'tasks' : `entity_${i}`,
+    key: 'id',
+    ids,
+    completeness: 'complete' as const,
+    source: 'server' as const,
+    cursor: initialCursor,
+    hashes: Object.fromEntries(ids.map(id => [id, '0123456789abcdef'.repeat(4)])),
+  }));
+  const snapshot = {
+    cursor: initialCursor,
+    entities: { tasks: Object.fromEntries(ids.map(id => [id, { id, status: 'open' }])) },
+    liveQueries: Object.fromEntries(windows.map(window => [window.signature, window])),
+  };
+  try {
+    await storage.replaceSnapshot(snapshot, scope);
+    const beforeSeq = (await peer.load(scope))!.storageSequence!;
+    const windowsTable = (storage as any).database.windows;
+    const bulkGetSpy = vi.spyOn(windowsTable, 'bulkGet');
+    const bulkPutSpy = vi.spyOn(windowsTable, 'bulkPut');
+
+    const rev5 = { epoch: 'epoch-1', revision: 5 };
+    const advanced = windows.map(window => ({ ...window, cursor: rev5 }));
+    const receipt = await storage.advanceWatermark(advanced, rev5, scope);
+    expect(receipt).toEqual({ scope, previousSequence: beforeSeq, sequence: beforeSeq + 1 });
+    // Persisted windows must not be read or rewritten when only cursors advance.
+    expect(bulkGetSpy).not.toHaveBeenCalled();
+    expect(bulkPutSpy).not.toHaveBeenCalled();
+
+    // load, loadWorkingSet, loadWindowRows, and cross-tab readChanges all observe rev 5.
+    const loaded = await storage.load(scope);
+    expect(loaded?.cursor).toEqual(rev5);
+    expect(loaded?.liveQueries['collection-0']?.cursor).toEqual(rev5);
+    expect(loaded?.liveQueries['collection-199']?.cursor).toEqual(rev5);
+
+    const workingSet = await storage.loadWorkingSet(scope, { maxRows: 50, maxBytes: 1024 * 1024 });
+    expect(workingSet?.liveQueries['collection-0']?.cursor).toEqual(rev5);
+    expect(workingSet?.liveQueries['collection-199']?.cursor).toEqual(rev5);
+
+    const windowRows = await storage.loadWindowRows(scope, 'collection-0');
+    expect(windowRows?.window.cursor).toEqual(rev5);
+    expect(windowRows?.rows).toHaveLength(100);
+
+    const peerChanges = await peer.readChanges(scope, beforeSeq);
+    expect(peerChanges.windows['collection-0']?.cursor).toEqual(rev5);
+    expect(peerChanges.windows['collection-199']?.cursor).toEqual(rev5);
+
+    // Stale applyWindowDelta must be rejected against the watermarked cursor and return rev 5.
+    const staleRev3 = { ...windows[0]!, cursor: { epoch: 'epoch-1', revision: 3 } };
+    const rejected = await storage.applyWindowDelta(staleRev3, { upserts: [], deleted: [] }, { ...snapshot, cursor: staleRev3.cursor }, scope);
+    expect('changes' in rejected && rejected.changes.windows['collection-0']?.cursor).toEqual(rev5);
+
+    // Removing a window clears its cursor entry so later reads never resurrect it.
+    await storage.removeWindow('collection-199', { ...snapshot, cursor: rev5 }, scope);
+    expect((await storage.load(scope))?.liveQueries['collection-199']).toBeUndefined();
+
+    // Pre-existing database without windowCursors meta seamlessly falls back once, then stays O(1).
+    await (storage as any).database.meta.delete([scope, 'windowCursors']);
+    bulkGetSpy.mockClear();
+    bulkPutSpy.mockClear();
+    const rev6 = { epoch: 'epoch-1', revision: 6 };
+    await storage.advanceWatermark([{ ...windows[0]!, cursor: rev6 }], rev6, scope);
+    expect(bulkPutSpy).toHaveBeenCalledTimes(1);
+    bulkGetSpy.mockClear();
+    bulkPutSpy.mockClear();
+    const rev7 = { epoch: 'epoch-1', revision: 7 };
+    await storage.advanceWatermark([{ ...windows[0]!, cursor: rev7 }], rev7, scope);
+    expect(bulkGetSpy).not.toHaveBeenCalled();
+    expect(bulkPutSpy).not.toHaveBeenCalled();
+    expect((await storage.load(scope))?.liveQueries['collection-0']?.cursor).toEqual(rev7);
+
+    // Schema version 6 fences pre-v6 SDK tabs so an older tab cannot open the
+    // database and mutate window blobs unaware of meta['windowCursors'].
+    const legacyV5 = new Dexie(name, { cache: 'disabled', indexedDB: versionedIndexedDB(Dexie.dependencies.indexedDB, 5) });
+    legacyV5.version(5).stores({
+      entities: '[scope+entity+id], scope, [scope+entity], *lookupKeys, [scope+sequence]',
+      windows: '[scope+signature], scope, [scope+sequence]',
+      meta: '[scope+key], scope',
+    });
+    await expect(legacyV5.open()).rejects.toThrow(/VersionError|less than the existing version/i);
+    legacyV5.close();
+  } finally {
+    vi.restoreAllMocks();
+    storage.close();
+    peer.close();
+    Object.assign(globalThis, { indexedDB: oldIDB, IDBKeyRange: oldRange });
+    Dexie.dependencies.indexedDB = oldIDB;
+    Dexie.dependencies.IDBKeyRange = oldRange;
+  }
+}, 30_000);
