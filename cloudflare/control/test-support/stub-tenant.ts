@@ -10,6 +10,7 @@
  * It is test support, not the tenant object: it runs no module code, so an
  * invitation that names an acceptance Reducer fails closed here.
  */
+import { MEMBER_REAUTH_SQL } from "../src/reauth";
 import { DurableObject } from "cloudflare:workers";
 import type { ControlObject } from "../src/control-object";
 import { NOW_MS, Sql, json, num, str, type Row } from "../src/sql";
@@ -92,6 +93,7 @@ function memberFrom(row: Row): Member {
     role: str(row.role),
     permissions: json(row.permissions),
     membershipRevision: num(row.membership_revision),
+    ...(row.reauth_after != null ? { reauthAfter: num(row.reauth_after) } : {}),
   };
 }
 
@@ -105,7 +107,7 @@ export class StubTenantObject extends DurableObject<StubEnv> implements TenantPo
   constructor(state: DurableObjectState, env: StubEnv) {
     super(state, env);
     this.sql = new Sql(state.storage);
-    state.blockConcurrencyWhile(async () => this.sql.script(TENANT_IDENTITY_SQL));
+    state.blockConcurrencyWhile(async () => this.sql.script(TENANT_IDENTITY_SQL + MEMBER_REAUTH_SQL));
   }
 
   private meta(key: string): string | undefined {
@@ -177,7 +179,8 @@ export class StubTenantObject extends DurableObject<StubEnv> implements TenantPo
 
   async admit(accountId: string): Promise<Admission | null> {
     const row = this.sql.get(
-      `SELECT id, account_id, status, display_name, avatar_url, role, permissions, membership_revision
+      `SELECT id, account_id, status, display_name, avatar_url, role, permissions, membership_revision,
+              (SELECT reauth_after FROM _gonvex_member_reauth WHERE account_id = $1) AS reauth_after
        FROM members WHERE account_id = $1 AND status = 'active'`,
       accountId,
     );

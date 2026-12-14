@@ -8,6 +8,7 @@
 // invocation at a time, and a migration chunk must not interleave with a
 // Reducer's open storage transaction).
 
+import { MEMBER_REAUTH_SQL } from "../../control/src/reauth";
 import { applyInstallUnit, CaptureState, ChangeWake, directSql, finalize, planChangeFeedInstall, type CommitNotice } from "../capture/index.ts";
 import type { CaptureHooks } from "../migrate/capture-port.ts";
 import { TenantMigrator, type MigrationStatus, type PlanStore } from "../migrate/index.ts";
@@ -192,7 +193,17 @@ export class KernelTenant {
     });
   }
 
+  // A fresh import must start with untouched storage. Install only once a
+  // membership schema exists, on activation, restore or early admission.
+  ensureMemberReauth(): void {
+    const sql = this.options.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='members'").toArray().length) {
+      sql.exec(MEMBER_REAUTH_SQL);
+    }
+  }
+
   private installCode(projectId: string, manifest: Record<string, unknown>): void {
+    this.ensureMemberReauth();
     const module = projectModuleFromManifest(projectId, manifest);
     if (this.active?.artifactHash === module.artifactHash && this.active.projectId === projectId) return;
     const exports = this.options.bundle(module.artifactHash);

@@ -261,7 +261,9 @@ async function identityFromClaims(
     const tenant = typeof firebase?.tenant === "string" ? firebase.tenant : "";
     if (tenant !== configuration.firebaseTenantId) throw external.firebaseTenantMismatch();
   } else {
-    authTime = Number.isInteger(claims.auth_time) ? (claims.auth_time as number) : issuedAt;
+    // Token issuance (including refresh) is not evidence of a new login.
+    authTime = Number.isSafeInteger(claims.auth_time) ? (claims.auth_time as number) : 0;
+    if (authTime < 0 || authTime > issuedAt) throw external.invalidToken();
   }
   const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
   let issuer = configuration.issuer;

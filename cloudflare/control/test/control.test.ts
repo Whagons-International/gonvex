@@ -337,7 +337,9 @@ describe("external tokens (C.3.4)", () => {
     const now = Math.floor(Date.now() / 1000);
     const claims = { iss: ISSUER, aud: "app", sub: " user-1 ", iat: now, exp: now + 600, email: " Ada@Example.TEST ", email_verified: "true", name: " Ada ", picture: "p" };
     const identity = await verifyExternalToken(config, fetcher, oidc, await sign(first.pair.privateKey, "k1", claims));
-    expect(identity).toMatchObject({ provider: "external-oidc", subject: "user-1", email: "ada@example.test", emailVerified: true, name: "Ada", signInProvider: "external-oidc", authTime: now });
+    expect(identity).toMatchObject({ provider: "external-oidc", subject: "user-1", email: "ada@example.test", emailVerified: true, name: "Ada", signInProvider: "external-oidc", authTime: 0 });
+    const proven = await verifyExternalToken(config, fetcher, oidc, await sign(first.pair.privateKey, "k1", { ...claims, auth_time: now - 120 }));
+    expect(proven.authTime).toBe(now - 120);
     expect(fetches).toBe(1);
     await verifyExternalToken(config, fetcher, oidc, await sign(first.pair.privateKey, "k1", claims));
     expect(fetches).toBe(1); // cached for max-age
@@ -1401,5 +1403,48 @@ describe("#540 re-review: a live refusal Control itself saw ends the reuse", () 
       const next = await authenticate(ctx, { id: "g2", token, project: seeded.project, tenant, connectionId: "g2" } as never);
       expect(next.message.type).toBe("auth.error");
     });
+  });
+});
+
+describe("tenant sign-in after membership suspension", () => {
+  it("rejects both prior and suspended logins after restoration, including rotations, only in the affected tenant", async () => {
+    const { project, members, tenants } = await seed({ a: ["sam"], b: ["sam"] });
+    const sam = members.sam!;
+    const a = tenantStub(tenants.a!);
+    const clients: Client[] = [];
+    const signIn = async () => {
+      const result = await login(project, sam.email);
+      clients.push(result.client);
+      return result;
+    };
+    const enter = async (session: Record<string, unknown>, tenant: string) => {
+      const client = await Client.open();
+      clients.push(client);
+      return (await client.auth({ project, token: session.accessToken, tenant })).type;
+    };
+    try {
+      const before = await signIn();
+      expect(await enter(before.session, tenants.a!)).toBe("auth.result");
+      await a.setMemberStatus(sam.memberIds.a!, "disabled");
+      await a.flushMemberships();
+      const during = await signIn();
+      expect(await enter(during.session, tenants.a!)).toBe("auth.error");
+      await a.setMemberStatus(sam.memberIds.a!, "active");
+      await a.flushMemberships();
+      const fresh = await signIn();
+      expect(await enter(fresh.session, tenants.a!)).toBe("auth.result");
+      for (const { client, session } of [before, during]) {
+        expect(await enter(session, tenants.a!)).toBe("auth.error");
+        expect(await enter(session, tenants.b!)).toBe("auth.result");
+        const reply = await client.call("action.call", "control.auth.refreshSession", { refreshToken: session.refreshToken });
+        expect(reply.type).toBe("action.result");
+        const rotated = reply.result as Record<string, unknown>;
+        expect(rotated.tenants).toMatchObject([{ id: tenants.b }]);
+        expect(await enter(rotated, tenants.a!)).toBe("auth.error");
+        expect(await enter(rotated, tenants.b!)).toBe("auth.result");
+      }
+    } finally {
+      for (const client of clients) client.close();
+    }
   });
 });

@@ -8,6 +8,7 @@ import type { ControlConnection } from "../../control/src/types";
 import type { ClientFrame, Json } from "../session/decode";
 import { echoTrace } from "../session/protocol";
 import { span } from "../delivery/spans";
+import { familyAuthTime } from "../../control/src/reauth";
 import { sha256Hex } from "../../control/src/util";
 import { replicaEpoch } from "../session/directive";
 import { deployedManifest, derivedOf } from "../../control/src/manifest-cache";
@@ -309,15 +310,21 @@ export class SessionControlObject extends OperatorControlObject {
       );
       const projectId = typeof row?.project_id === "string" ? row.project_id : "";
       if (!projectId) return response;
-      const memberRev = this.sql.value<number>(
-        "SELECT tenant_membership_revision FROM account_tenant_index WHERE tenant_id=$1 AND account_id=$2 LIMIT 1",
-        activeTenantId,
-        account.id,
+      if (typeof payload.accessToken !== "string") return response;
+      const admission = this.sql.get(
+        `SELECT idx.tenant_membership_revision, s.family_id
+         FROM account_tenant_index idx JOIN gonvex_auth_sessions s ON s.account_id=idx.account_id
+         WHERE idx.tenant_id=$1 AND idx.account_id=$2 AND s.project_id=$3
+         AND s.token_hash=$4 AND s.revoked_at IS NULL LIMIT 1`,
+        activeTenantId, account.id, projectId, sha256Hex(payload.accessToken),
       );
+      if (!admission || typeof admission.family_id !== "string") return response;
+      const memberRev = admission.tenant_membership_revision;
       const placement = await this.tenantPlacement(projectId, activeTenantId);
       const synthetic: TenantSession = {
         identity: {
           projectId,
+          authenticatedAt: familyAuthTime(admission.family_id),
           account: { id: account.id, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
         },
         route: {
@@ -371,7 +378,7 @@ export class SessionControlObject extends OperatorControlObject {
     }
   }
 
-  /** `options.liveOnly` (#540 x #539): admit the tenant live, not from a just-made sign-in admission. */
+  /** Socket admission must observe the current membership even before projection. */
   async sessionAuthenticate(
     token: string,
     projectId: string | undefined,
@@ -381,7 +388,9 @@ export class SessionControlObject extends OperatorControlObject {
     // An empty tenant asks for the first admitted one (`first_admitted_tenant`), as in K06's own branch.
     const started = Date.now();
     const outcome = await this.auth({ token, ...(projectId !== undefined ? { project: projectId } : {}), ...(tenant !== undefined ? { tenant } : {}),
-      ...(options?.liveOnly ? { liveOnly: true } : {}) });
+      // A suspend/restore pair may still be awaiting projection. Never authorize
+      // a socket from the account directory or a previous sign-in snapshot.
+      liveOnly: true });
     span("control.rpc", { method: "sessionAuthenticate", ms: Date.now() - started });
     if (outcome.message.type !== "auth.result" || !outcome.connection.tenant) return failed(outcome);
     const session = sessionOf(outcome.connection.tenant);

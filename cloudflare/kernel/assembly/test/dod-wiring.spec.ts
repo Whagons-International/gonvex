@@ -476,7 +476,9 @@ describe("DOD Phase 2c + Phase 3 wiring (Edge Auth + R2 WLP1 Checkpoints)", () =
   it("verifies wlt1. statelessly on /ws upgrade and in AssemblyGateway ports with 0 Control DO calls and fails closed on stale membership", async () => {
     const { edgeEnv } = await makeKeyEnv("k-ws-1");
     const tenantId = "dod-ws-tenant";
-    const session = sampleSession(tenantId, { projectId: "proj_ws", accountId: "acct_ws", memberId: "mem_ws", membershipRev: 3 });
+    const original = sampleSession(tenantId, { projectId: "proj_ws", accountId: "acct_ws", memberId: "mem_ws", membershipRev: 3 });
+    const authenticatedAt = (Math.floor(Date.now() / 1000) - 30) * 1000 + 789;
+    const session = { ...original, identity: { ...original.identity, authenticatedAt } };
     const minted = await mintEdgeTokenForSession(edgeEnv, session);
     expect(minted).not.toBeNull();
 
@@ -563,6 +565,7 @@ describe("DOD Phase 2c + Phase 3 wiring (Edge Auth + R2 WLP1 Checkpoints)", () =
     let gwControlCalls = 0;
     let gwTenantAdmits = 0;
     let currentMemberRev = 3;
+    let reauthAfter = authenticatedAt - 1;
 
     const gwEnv = {
       ...edgeEnv,
@@ -586,6 +589,7 @@ describe("DOD Phase 2c + Phase 3 wiring (Edge Auth + R2 WLP1 Checkpoints)", () =
               avatarUrl: "",
               role: "admin",
               permissions: { tasks: "write", admin: true },
+              reauthAfter,
               membershipRevision: currentMemberRev,
               admissionRevision: 42,
             };
@@ -600,7 +604,7 @@ describe("DOD Phase 2c + Phase 3 wiring (Edge Auth + R2 WLP1 Checkpoints)", () =
     // 2a. loadSessionIdentity: 0 Control RPCs, 0 Tenant RPCs!
     const ident = await ports.control.loadSessionIdentity(minted!.token, "proj_ws");
     expect(ident.ok).toBe(true);
-    if (ident.ok) expect(ident.value.account.id).toBe("acct_ws");
+    if (ident.ok) expect(ident.value).toMatchObject({ authenticatedAt, account: { id: "acct_ws" } });
     expect(gwControlCalls).toBe(0);
     expect(gwTenantAdmits).toBe(0);
 
@@ -609,6 +613,7 @@ describe("DOD Phase 2c + Phase 3 wiring (Edge Auth + R2 WLP1 Checkpoints)", () =
     expect(authed.ok).toBe(true);
     if (authed.ok) {
       expect(authed.value.route.tenantId).toBe(tenantId);
+      expect(authed.value.identity.authenticatedAt).toBe(authenticatedAt);
       expect(authed.value.member.id).toBe("mem_ws");
       expect(authed.value.admissionRevision).toBe(42);
     }
@@ -629,6 +634,13 @@ describe("DOD Phase 2c + Phase 3 wiring (Edge Auth + R2 WLP1 Checkpoints)", () =
     expect(revalOk).toEqual([true]);
     expect(gwControlCalls).toBe(0);
 
+    // A cutoff after sign-in but before minting must also apply to revalidation.
+    reauthAfter = authenticatedAt + 1;
+    expect((await ports.control.authenticateSession(minted!.token, "proj_ws", tenantId)).ok).toBe(false);
+    expect(await ports.control.revalidate([
+      { connectionId: "c1", projectId: "proj_ws", token: minted!.token, impersonationId: "", accountId: "acct_ws", tenantId, memberId: "mem_ws" },
+    ])).toEqual([false]);
+    reauthAfter = authenticatedAt - 1;
     // 2e. Bumping membership_revision fences the stale wlt1. token fail-closed!
     currentMemberRev = 4;
     const staleAuth = await ports.control.authenticateSession(minted!.token, "proj_ws", tenantId);

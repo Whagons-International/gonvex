@@ -7,6 +7,7 @@
  * reference's order: Control reservation, tenant write, Control finish.
  */
 import { span } from "../../kernel/delivery/spans";
+import { requiresSignIn } from "./reauth";
 import type { Ctx } from "./context";
 import { FANOUT, mapLimit } from "./context";
 import {
@@ -218,7 +219,9 @@ async function authorize(ctx: Ctx, connection: ControlConnection, authorization:
     if (!connection.tenant) throw tenantAdminRequired();
     let role: string;
     try {
-      role = (await admitMember(ctx, identity.projectId, connection.tenant.route.tenantId, identity.account.id)).member.role;
+      const { member } = await admitMember(ctx, identity.projectId, connection.tenant.route.tenantId, identity.account.id);
+      if (!connection.impersonationId && requiresSignIn(member, identity.authenticatedAt)) throw tenantAdminRequired();
+      role = member.role;
     } catch {
       throw tenantAdminRequired();
     }
@@ -592,7 +595,8 @@ async function listAccountTenants(ctx: Ctx, connection: ControlConnection, idsOn
     // A redeemed self developer grant exposes its selected tenant on this connection only.
     if (developerTenant && developerTenant.route.tenantId === id) return developerTenant.member;
     try {
-      return (await admitMember(ctx, connection.projectId, id, identity.account.id)).member;
+      const { member } = await admitMember(ctx, connection.projectId, id, identity.account.id);
+      return requiresSignIn(member, identity.authenticatedAt) ? null : member;
     } catch {
       return null;
     }
@@ -1362,7 +1366,7 @@ async function executeAuthAction(ctx: Ctx, connection: ControlConnection, path: 
     } else if (path === "control.auth.exchangeExternalToken") {
       const object = exactObject(args, ["provider", "token", "tenantId", "previousRefreshToken"]);
       authAccount = resolveExternalAccount(ctx, project, externalIdentity!);
-      grant = issueSession(ctx, project, authAccount.id, newFamily(), Date.now() + REFRESH_TOKEN_MS);
+      grant = issueSession(ctx, project, authAccount.id, newFamily(externalIdentity!.authTime * 1000), Date.now() + REFRESH_TOKEN_MS);
       const previous = optionalString(object, "previousRefreshToken");
       if (previous) {
         ctx.sql.run(

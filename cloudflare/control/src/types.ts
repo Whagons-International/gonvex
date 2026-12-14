@@ -14,6 +14,7 @@ export interface Account {
 }
 
 export interface SessionIdentity {
+  authenticatedAt?: number;
   projectId: string;
   account: Account;
 }
@@ -27,6 +28,7 @@ export interface Member {
   role: string;
   permissions: unknown;
   membershipRevision: number;
+  reauthAfter?: number;
 }
 
 export interface TenantRoute {

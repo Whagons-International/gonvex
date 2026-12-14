@@ -10,6 +10,7 @@ import type { SessionControlObject } from "./control";
 import type { ReplicaDelivery } from "../delivery/protocol";
 import { telemetrySubject } from "../telemetry/limiter";
 import { fixtureSpans } from "../delivery/spans";
+import { requiresSignIn } from "../../control/src/reauth";
 import { admittedMember, leasesFor } from "../session/identity-lease";
 import { controlReadKey, controlReadsFor, controlWrite } from "../session/control-read-cache";
 import { edgeVerifierFor, type EdgeAuthEnv } from "./edge-auth";
@@ -75,6 +76,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
             ok: true,
             value: {
               projectId: verified.claims.projectId,
+              authenticatedAt: verified.claims.authenticatedAt ?? 0,
               account: { id: verified.claims.accountId, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
             },
           };
@@ -98,7 +100,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
           const route = await resolveEdgeRoute(claims.projectId, claims.tenantId);
           if (!route) return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
           const admitted = admittedMember(await tenant(route).admit(claims.accountId, { prewarm: true }));
-          if (!admitted || admitted.member.id !== claims.memberId) {
+          if (!admitted || admitted.member.id !== claims.memberId || requiresSignIn(admitted.member, claims.authenticatedAt)) {
             return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
           }
           if (admitted.member.membershipRevision > claims.membershipRev) {
@@ -110,6 +112,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
             value: {
               identity: {
                 projectId: claims.projectId,
+                authenticatedAt: claims.authenticatedAt ?? 0,
                 account: { id: claims.accountId, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
               },
               route,
@@ -125,7 +128,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
         if (leased) {
           try {
             const admitted = admittedMember(await tenant(leased.route).admit(leased.identity.account.id, { prewarm: true }));
-            if (admitted) {
+            if (admitted && !requiresSignIn(admitted.member, leased.identity.authenticatedAt)) {
               const session = { ...leased, member: admitted.member, admissionRevision: admitted.admissionRevision };
               if (options?.mintEdgeToken) {
                 const minted = await control().mintEdgeSessionToken(session).catch(() => null);
@@ -176,7 +179,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
             const route = await resolveEdgeRoute(claims.projectId, item.tenantId);
             if (!route) { results[idx] = false; return; }
             const admitted = admittedMember(await tenant(route).admit(item.accountId));
-            if (!admitted || admitted.member.id !== claims.memberId || admitted.member.membershipRevision > claims.membershipRev) {
+            if (!admitted || admitted.member.id !== claims.memberId || requiresSignIn(admitted.member, claims.authenticatedAt) || admitted.member.membershipRevision > claims.membershipRev) {
               if (admitted && admitted.member.membershipRevision > claims.membershipRev) {
                 verifier.revocations.fenceMember(claims.memberId, admitted.member.membershipRevision);
               }

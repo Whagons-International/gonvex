@@ -4,6 +4,7 @@
  */
 import type { Ctx } from "./context";
 import { FANOUT, mapLimit } from "./context";
+import { familyAuthTime, requiresSignIn } from "./reauth";
 import { admitMember } from "./directory";
 import type { Member } from "./types";
 import { invalid, isKind } from "./errors";
@@ -71,7 +72,7 @@ export function issueSession(ctx: Ctx, projectId: string, accountId: string, fam
   return { accessToken, accessExpiresAt, refreshToken, refreshExpiresAt };
 }
 
-export const newFamily = (): string => randomId("family");
+export const newFamily = (at = Date.now()): string => randomId(`family_${Math.min(at, Date.now())}`);
 
 /** `load_auth_account` (control.rs:3829). */
 export function loadAuthAccount(ctx: Ctx, projectId: string, accountId: string): AuthAccount {
@@ -357,11 +358,22 @@ export async function sessionResultFromDirectory(ctx: Ctx, projectId: string, re
     live.add(row);
     return admitLive(row);
   });
-  rows.forEach((row, index) => admitted.set(row, results[index]!));
+  // Only look up the family when a tenant has a cutoff. This also covers
+  // refresh and idempotent login results, which retain their original family.
+  let authenticatedAt: number | undefined;
+  function eligible(member: Member | null): Member | null {
+    if (!member?.reauthAfter) return member;
+    authenticatedAt ??= familyAuthTime(str(ctx.sql.value(
+      "SELECT family_id FROM gonvex_auth_sessions WHERE token_hash=$1",
+      sha256Hex(String(result.accessToken ?? "")),
+    )));
+    return requiresSignIn(member, authenticatedAt) ? null : member;
+  }
+  rows.forEach((row, index) => admitted.set(row, eligible(results[index]!)));
   let active: Row | undefined;
   for (const row of preferred) {
     // Fall through, as before; a candidate served from the cache is admitted live before it becomes the active tenant.
-    if (!live.has(row)) { live.add(row); admitted.set(row, await admitLive(row)); }
+    if (!live.has(row)) { live.add(row); admitted.set(row, eligible(await admitLive(row))); }
     if (admitted.get(row)) { active = row; break; }
   }
   const tenants: Array<Record<string, unknown>> = [];

@@ -14,7 +14,7 @@ const TOKEN = 'gvx_session_aaaa', OTHER = 'gvx_session_bbbb';
 function world(expiresAt = () => Date.now() + 3_600_000) {
   const calls = { identity: 0, authenticate: 0, admit: 0, dispatch: 0, liveOnly: false };
   let revoked = false;
-  let admits: typeof member | null = member;
+  let admits: (typeof member & { reauthAfter?: number }) | null = member;
   const control = {
     sessionIdentity: async () => { calls.identity++; return revoked ? { ok: false, error: 'session is revoked' } : { ok: true, value: identity, expiresAt: expiresAt() }; },
     sessionAuthenticate: async (_t: string, _p: string, _i: string, options?: { liveOnly?: boolean }) => { calls.authenticate++; calls.liveOnly = options?.liveOnly === true; return revoked ? { ok: false, error: 'session is revoked' } : { ok: true, value: session, expiresAt: expiresAt() }; },
@@ -22,7 +22,7 @@ function world(expiresAt = () => Date.now() + 3_600_000) {
   };
   const tenant = { admit: async () => { calls.admit++; return admits ? { ...admits, admissionRevision: 4 } : null; } };
   const env = { CONTROL: { getByName: () => control }, TENANT: { getByName: () => tenant }, GATEWAY: { idFromName: () => ({ toString: () => 'g' }) } } as unknown as AssemblyGatewayEnv;
-  return { env, ports: assemblyPorts(env), calls, revoke: () => { revoked = true; }, stopAdmitting: () => { admits = null; } };
+  return { env, ports: assemblyPorts(env), calls, revoke: () => { revoked = true; }, stopAdmitting: () => { admits = null; }, restore: () => { admits = { ...member, reauthAfter: Date.now() }; } };
 }
 const socket = { connectionId: 'c', host: 'h', connection: { projectId: 'p', identity, tenant: null, impersonationId: '', authToken: TOKEN } } as never;
 
@@ -46,6 +46,15 @@ describe('X17j identity leases', () => {
     expect(w.calls).toMatchObject({ authenticate: 1, admit: 1 });
     await w.ports.control.authenticateSession(TOKEN, 'p', 't2'); // another tenant is never served from this lease
     expect(w.calls.authenticate).toBe(2);
+  });
+
+  it('does not reuse an earlier lease after the tenant restores a suspended membership', async () => {
+    const w = world();
+    await w.ports.control.authenticateSession(TOKEN, 'p', 't1');
+    w.restore();
+    w.revoke(); // Control would refuse the original authentication.
+    expect(await w.ports.control.authenticateSession(TOKEN, 'p', 't1')).toMatchObject({ ok: false });
+    expect(w.calls).toMatchObject({ authenticate: 2, admit: 1, liveOnly: true });
   });
 
   it('a member the tenant no longer admits falls back to Control (and its answer)', async () => {
