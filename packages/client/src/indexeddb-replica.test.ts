@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { IDBFactory, IDBKeyRange, IDBIndex } from "fake-indexeddb";
 import { Dexie } from "dexie";
 import { IndexedDBLocalReplicaStorage } from "./indexeddb-replica";
+import { versionedIndexedDB } from "./indexeddb-version";
 import { LocalReplica } from "./local-replica";
 
 it('does not reread its own metadata commits, but catches every intervening peer row and membership', async () => {
@@ -692,6 +693,17 @@ it('advances watermarks via cursor metadata without rewriting persisted window b
     expect(bulkGetSpy).not.toHaveBeenCalled();
     expect(bulkPutSpy).not.toHaveBeenCalled();
     expect((await storage.load(scope))?.liveQueries['collection-0']?.cursor).toEqual(rev7);
+
+    // Schema version 6 fences pre-v6 SDK tabs so an older tab cannot open the
+    // database and mutate window blobs unaware of meta['windowCursors'].
+    const legacyV5 = new Dexie(name, { cache: 'disabled', indexedDB: versionedIndexedDB(Dexie.dependencies.indexedDB, 5) });
+    legacyV5.version(5).stores({
+      entities: '[scope+entity+id], scope, [scope+entity], *lookupKeys, [scope+sequence]',
+      windows: '[scope+signature], scope, [scope+sequence]',
+      meta: '[scope+key], scope',
+    });
+    await expect(legacyV5.open()).rejects.toThrow(/VersionError|less than the existing version/i);
+    legacyV5.close();
   } finally {
     vi.restoreAllMocks();
     storage.close();

@@ -31,7 +31,7 @@ type ReplicaDatabase = Dexie & {
 };
 
 const defaultReplicaScope: ReplicaScope = "default";
-const replicaSchemaVersion = 5;
+const replicaSchemaVersion = 6;
 const windowCursorsKey = "windowCursors";
 // Bound native IDB request bursts so another database's durable intent journal
 // can run between batches. Four-row batches made medium snapshots spend most
@@ -144,6 +144,13 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
         record.lookupKeys = entityRecord(record.scope, record.entity, record.id, JSON.parse(record.value)).lookupKeys;
       });
     });
+    this.database.version(5).stores({
+      entities:'[scope+entity+id], scope, [scope+entity], *lookupKeys, [scope+sequence]',
+      windows:'[scope+signature], scope, [scope+sequence]',
+    });
+    // Version 6 fences pre-v6 SDK tabs via IndexedDB versionchange and
+    // versionedIndexedDB before authoritative cursor-only watermarks are stored
+    // in meta['windowCursors'] without rewriting window membership blobs.
     this.database.version(replicaSchemaVersion).stores({
       entities:'[scope+entity+id], scope, [scope+entity], *lookupKeys, [scope+sequence]',
       windows:'[scope+signature], scope, [scope+sequence]',
