@@ -4,7 +4,7 @@
 // Binary layout (little-endian):
 //   [0..3]   magic 'WLT1' (0x31544c57)
 //   [4]      version = 1 (u8)
-//   [5]      flags (u8: bit 0 = anonymous, bit 1 = hasVisibilityClass, bit 2 = isAdmin)
+//   [5]      flags (u8: bit 0 = anonymous, bit 1 = hasVisibilityClass, bit 2 = isAdmin, bit 3 = hasAuthTime)
 //   [6]      kidLen (u8)
 //   [7]      reserved = 0 (u8)
 //   [8..15]  iatSec (f64, unix seconds)
@@ -15,6 +15,7 @@
 //   [36..]   kid UTF-8 bytes (kidLen)
 //            6 (or 7 when bit 1 set) length-prefixed UTF-8 strings (u16 byteLen + bytes):
 //            jti, projectId, tenantId, accountId, memberId, role [, visibilityClass]
+//            optional original authentication time (bit 3, f64 unix milliseconds)
 //   [last 64B] Ed25519 signature over all preceding bytes.
 
 const TOKEN_MAGIC = 0x31544c57; // 'WLT1'
@@ -22,7 +23,8 @@ const TOKEN_VERSION = 1;
 const TOKEN_FLAG_ANONYMOUS = 1;
 const TOKEN_FLAG_VISIBILITY_CLASS = 2;
 const TOKEN_FLAG_ADMIN = 4;
-const TOKEN_KNOWN_FLAGS = TOKEN_FLAG_ANONYMOUS | TOKEN_FLAG_VISIBILITY_CLASS | TOKEN_FLAG_ADMIN;
+const TOKEN_FLAG_AUTH_TIME = 8;
+const TOKEN_KNOWN_FLAGS = TOKEN_FLAG_AUTH_TIME | TOKEN_FLAG_ANONYMOUS | TOKEN_FLAG_VISIBILITY_CLASS | TOKEN_FLAG_ADMIN;
 const FIXED_HEADER = 36;
 const SIG_BYTES = 64;
 const TOKEN_PREFIX = "wlt1.";
@@ -42,6 +44,7 @@ export interface EdgeSessionClaims {
   readonly permsLo: number;
   readonly permsHi: number;
   readonly anonymous: boolean;
+  readonly authenticatedAt?: number;
   readonly iatSec: number;
   readonly expSec: number;
   /**
@@ -277,7 +280,9 @@ export async function mintSessionToken(
     payloadLen += 2 + f.length;
   }
 
+  if (claims.authenticatedAt !== undefined) payloadLen += 8;
   const flags =
+    (claims.authenticatedAt !== undefined ? TOKEN_FLAG_AUTH_TIME : 0) |
     (claims.anonymous ? TOKEN_FLAG_ANONYMOUS : 0) |
     (hasVisClass ? TOKEN_FLAG_VISIBILITY_CLASS : 0) |
     (isAdmin ? TOKEN_FLAG_ADMIN : 0);
@@ -306,6 +311,7 @@ export async function mintSessionToken(
     off += f.length;
   }
 
+  if (claims.authenticatedAt !== undefined) dv.setFloat64(off, claims.authenticatedAt, true);
   const payloadView = total.subarray(0, payloadLen);
   const sig = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key.privateKey, payloadView));
   if (sig.length !== SIG_BYTES) throw new Error("unexpected Ed25519 signature length");
@@ -377,6 +383,13 @@ export async function verifySessionToken(
   } catch {
     return { ok: false, reason: "malformed" };
   }
+  let authenticatedAt: number | undefined;
+  if (flags & TOKEN_FLAG_AUTH_TIME) {
+    if (off + 8 !== payloadLen) return { ok: false, reason: "malformed" };
+    authenticatedAt = dv.getFloat64(off, true);
+    if (!Number.isSafeInteger(authenticatedAt) || authenticatedAt < 0) return { ok: false, reason: "malformed" };
+    off += 8;
+  }
   if (off !== payloadLen) return { ok: false, reason: "malformed" };
   if (hasVisClass && strs[6]!.length === 0) return { ok: false, reason: "malformed" };
 
@@ -392,6 +405,7 @@ export async function verifySessionToken(
     permsLo,
     permsHi,
     anonymous: (flags & TOKEN_FLAG_ANONYMOUS) !== 0,
+    ...(authenticatedAt !== undefined ? { authenticatedAt } : {}),
     iatSec,
     expSec,
     ...(hasVisClass ? { visibilityClass: strs[6]! } : {}),

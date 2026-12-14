@@ -222,6 +222,7 @@ export async function mintEdgeTokenForSession(
     permsLo,
     permsHi,
     anonymous: false,
+    ...(session.identity.authenticatedAt !== undefined ? { authenticatedAt: session.identity.authenticatedAt } : {}),
     iatSec,
     expSec,
     visibilityClass,

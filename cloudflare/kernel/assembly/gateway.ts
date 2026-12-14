@@ -76,7 +76,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
             ok: true,
             value: {
               projectId: verified.claims.projectId,
-              authenticatedAt: verified.claims.iatSec * 1000,
+              authenticatedAt: verified.claims.authenticatedAt ?? 0,
               account: { id: verified.claims.accountId, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
             },
           };
@@ -100,7 +100,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
           const route = await resolveEdgeRoute(claims.projectId, claims.tenantId);
           if (!route) return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
           const admitted = admittedMember(await tenant(route).admit(claims.accountId, { prewarm: true }));
-          if (!admitted || admitted.member.id !== claims.memberId) {
+          if (!admitted || admitted.member.id !== claims.memberId || requiresSignIn(admitted.member, claims.authenticatedAt)) {
             return { ok: false, kind: "MemberNotFound", message: "member is not active in this tenant" };
           }
           if (admitted.member.membershipRevision > claims.membershipRev) {
@@ -112,7 +112,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
             value: {
               identity: {
                 projectId: claims.projectId,
-                authenticatedAt: claims.iatSec * 1000,
+                authenticatedAt: claims.authenticatedAt ?? 0,
                 account: { id: claims.accountId, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
               },
               route,
@@ -179,7 +179,7 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
             const route = await resolveEdgeRoute(claims.projectId, item.tenantId);
             if (!route) { results[idx] = false; return; }
             const admitted = admittedMember(await tenant(route).admit(item.accountId));
-            if (!admitted || admitted.member.id !== claims.memberId || admitted.member.membershipRevision > claims.membershipRev) {
+            if (!admitted || admitted.member.id !== claims.memberId || requiresSignIn(admitted.member, claims.authenticatedAt) || admitted.member.membershipRevision > claims.membershipRev) {
               if (admitted && admitted.member.membershipRevision > claims.membershipRev) {
                 verifier.revocations.fenceMember(claims.memberId, admitted.member.membershipRevision);
               }

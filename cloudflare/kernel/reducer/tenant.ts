@@ -8,7 +8,7 @@
 // invocation at a time, and a migration chunk must not interleave with a
 // Reducer's open storage transaction).
 
-import { MEMBER_REAUTH_SQL } from "../../control/src/reauth";
+import { MEMBER_REAUTH_SQL, MEMBER_REAUTH_TABLE } from "../../control/src/reauth";
 import { applyInstallUnit, CaptureState, ChangeWake, directSql, finalize, planChangeFeedInstall, type CommitNotice } from "../capture/index.ts";
 import type { CaptureHooks } from "../migrate/capture-port.ts";
 import { TenantMigrator, type MigrationStatus, type PlanStore } from "../migrate/index.ts";
@@ -96,6 +96,8 @@ export class KernelTenant {
 
   constructor(private readonly options: KernelTenantOptions) {
     const ctx = options.ctx;
+    // Admission can precede the first module activation.
+    ctx.storage.sql.exec(MEMBER_REAUTH_TABLE);
     this.storage = new ReducerStorage(ctx.storage, this.capture, {
       writeTracking: "mixed",
       rowReported: (table) => this.rowReported(table),

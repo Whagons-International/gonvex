@@ -337,7 +337,9 @@ describe("external tokens (C.3.4)", () => {
     const now = Math.floor(Date.now() / 1000);
     const claims = { iss: ISSUER, aud: "app", sub: " user-1 ", iat: now, exp: now + 600, email: " Ada@Example.TEST ", email_verified: "true", name: " Ada ", picture: "p" };
     const identity = await verifyExternalToken(config, fetcher, oidc, await sign(first.pair.privateKey, "k1", claims));
-    expect(identity).toMatchObject({ provider: "external-oidc", subject: "user-1", email: "ada@example.test", emailVerified: true, name: "Ada", signInProvider: "external-oidc", authTime: now });
+    expect(identity).toMatchObject({ provider: "external-oidc", subject: "user-1", email: "ada@example.test", emailVerified: true, name: "Ada", signInProvider: "external-oidc", authTime: 0 });
+    const proven = await verifyExternalToken(config, fetcher, oidc, await sign(first.pair.privateKey, "k1", { ...claims, auth_time: now - 120 }));
+    expect(proven.authTime).toBe(now - 120);
     expect(fetches).toBe(1);
     await verifyExternalToken(config, fetcher, oidc, await sign(first.pair.privateKey, "k1", claims));
     expect(fetches).toBe(1); // cached for max-age

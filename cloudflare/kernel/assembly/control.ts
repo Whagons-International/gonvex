@@ -8,6 +8,7 @@ import type { ControlConnection } from "../../control/src/types";
 import type { ClientFrame, Json } from "../session/decode";
 import { echoTrace } from "../session/protocol";
 import { span } from "../delivery/spans";
+import { familyAuthTime } from "../../control/src/reauth";
 import { sha256Hex } from "../../control/src/util";
 import { replicaEpoch } from "../session/directive";
 import { deployedManifest, derivedOf } from "../../control/src/manifest-cache";
@@ -309,15 +310,21 @@ export class SessionControlObject extends OperatorControlObject {
       );
       const projectId = typeof row?.project_id === "string" ? row.project_id : "";
       if (!projectId) return response;
-      const memberRev = this.sql.value<number>(
-        "SELECT tenant_membership_revision FROM account_tenant_index WHERE tenant_id=$1 AND account_id=$2 LIMIT 1",
-        activeTenantId,
-        account.id,
+      if (typeof payload.accessToken !== "string") return response;
+      const admission = this.sql.get(
+        `SELECT idx.tenant_membership_revision, s.family_id
+         FROM account_tenant_index idx JOIN gonvex_auth_sessions s ON s.account_id=idx.account_id
+         WHERE idx.tenant_id=$1 AND idx.account_id=$2 AND s.project_id=$3
+         AND s.token_hash=$4 AND s.revoked_at IS NULL LIMIT 1`,
+        activeTenantId, account.id, projectId, sha256Hex(payload.accessToken),
       );
+      if (!admission || typeof admission.family_id !== "string") return response;
+      const memberRev = admission.tenant_membership_revision;
       const placement = await this.tenantPlacement(projectId, activeTenantId);
       const synthetic: TenantSession = {
         identity: {
           projectId,
+          authenticatedAt: familyAuthTime(admission.family_id),
           account: { id: account.id, email: "", emailVerified: false, name: "", avatarUrl: "", provider: "" },
         },
         route: {

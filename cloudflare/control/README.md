@@ -112,7 +112,9 @@ pre-upgrade session without an authentication time cannot restore access. Other 
 remain usable. A profile edit or an unchanged status does not reset access.
 
 The timestamp belongs to the server-issued session family. For external identities it uses
-the verified provider authentication time (the verified issue time for OIDC providers
-without an authentication time). User-facing clients should prompt for a new sign-in.
+the verified provider authentication time. Providers without auth_time cannot prove
+freshness for a restored tenant. Edge tokens carry the original millisecond time
+separately from issuance. Legacy tokens without this claim cannot prove freshness.
+User-facing clients should prompt for a new sign-in.
 No historical suspension is inferred from the last profile update. The rule takes effect
 for status transitions recorded after the tenant runtime is upgraded.
