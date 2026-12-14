@@ -143,6 +143,7 @@ export abstract class ReducerTenantObject<E extends ReducerTenantEnv = ReducerTe
    * evaluation once this answer has left (`prewarm`).
    */
   async admit(accountId: string, options?: AdmitOptions): Promise<(Member & { admissionRevision: number }) | null> {
+    if (!this.kernel.module) this.kernel.ensureMemberReauth();
     const row = this.ctx.storage.sql.exec<Record<string, SqlStorageValue>>(
       `SELECT m.id, m.account_id, m.status, m.display_name, m.avatar_url, m.role, m.permissions, m.membership_revision,
               (SELECT reauth_after FROM _gonvex_member_reauth WHERE account_id=m.account_id) AS reauth_after,

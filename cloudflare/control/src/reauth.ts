@@ -11,12 +11,10 @@ export function requiresSignIn(member: { reauthAfter?: number }, authenticatedAt
 }
 
 // Only the tenant owns this table. Never expose it as application state.
-export const MEMBER_REAUTH_TABLE = `
+export const MEMBER_REAUTH_SQL = `
 CREATE TABLE IF NOT EXISTS _gonvex_member_reauth (
   account_id TEXT PRIMARY KEY, reauth_after INTEGER NOT NULL
 );
-`;
-export const MEMBER_REAUTH_SQL = MEMBER_REAUTH_TABLE + `
 CREATE TRIGGER IF NOT EXISTS gonvex_member_reauth AFTER UPDATE OF status ON members
 WHEN OLD.status <> NEW.status AND (OLD.status='active' OR NEW.status='active')
 BEGIN
