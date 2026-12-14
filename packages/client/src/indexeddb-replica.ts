@@ -19,6 +19,8 @@ import type {
 } from "./local-replica.js";
 
 type WindowRecord = { scope: ReplicaScope; signature: string; value: string; sequence?:number; deleted?:boolean };
+type WindowCursorEntry = { cursor?: ReplicaCursor; sequence: number };
+type WindowCursorMap = Record<string, WindowCursorEntry>;
 type MetaRecord = { scope: ReplicaScope; key: string; value: string };
 type LegacySnapshotRecord = { scope?: ReplicaScope; key?: string; snapshot: ReplicaSnapshot };
 type ReplicaDatabase = Dexie & {
@@ -30,6 +32,7 @@ type ReplicaDatabase = Dexie & {
 
 const defaultReplicaScope: ReplicaScope = "default";
 const replicaSchemaVersion = 5;
+const windowCursorsKey = "windowCursors";
 // Bound native IDB request bursts so another database's durable intent journal
 // can run between batches. Four-row batches made medium snapshots spend most
 // of their time on native request round trips. Keep one atomic transaction.
@@ -38,6 +41,18 @@ const writeIndexBudget = 64;
 const windowBatchSize = 64;
 const windowBatchBytes = 16 * 1024;
 const windowEncoder = new TextEncoder();
+
+function isStaleWindowCursor(before: ReplicaCursor | undefined, next: ReplicaCursor | undefined): boolean {
+  return Boolean(before && (!next || (before.epoch === next.epoch && before.revision > next.revision)));
+}
+
+function applyWindowCursor(window: ReplicaWindow, entry: WindowCursorEntry | undefined): ReplicaWindow {
+  if (!entry?.cursor) return window;
+  if (window.cursor && (window.cursor.epoch !== entry.cursor.epoch || window.cursor.revision >= entry.cursor.revision)) {
+    return window;
+  }
+  return { ...window, cursor: entry.cursor };
+}
 
 // Small replica checkpoints usually change only a few rows. IndexedDB getAll
 // avoids a JS/Dexie continuation per row. The fallback remains streaming so a
@@ -241,10 +256,21 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
     }
   }
 
+  private async readWindowCursors(scope: string): Promise<WindowCursorMap> {
+    const record = await this.database.meta.get([scope, windowCursorsKey]);
+    return record ? JSON.parse(record.value) as WindowCursorMap : Object.create(null);
+  }
+
+  private async saveWindowCursors(scope: string, cursors: WindowCursorMap): Promise<void> {
+    await this.database.meta.put({ scope, key: windowCursorsKey, value: JSON.stringify(cursors) });
+  }
+
   private async writeWindows(scope:string,windows:readonly ReplicaWindow[],sequence:number,changes?:ReplicaStorageChanges) {
     // Small/empty windows need few native round trips; large memberships must
     // not share an unbounded burst. A single window remains indivisible. Every
     // flush still belongs to the caller's original atomic transaction.
+    const windowCursors = await this.readWindowCursors(scope);
+    let cursorsChanged = false;
     let batch: Array<{ window: ReplicaWindow; value: string }> = [];
     let bytes = 0;
     let accepted = true;
@@ -253,12 +279,19 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
       const prior=await this.database.windows.bulkGet(batch.map(({window})=>[scope,window.signature]) as [string,string][]);
       await this.database.windows.bulkPut(batch.flatMap(({window,value},index)=>{
         const record=prior[index];
-        const before=record && !record.deleted ? JSON.parse(record.value) as ReplicaWindow : undefined;
-        if(before?.cursor && (!window.cursor || (before.cursor.epoch===window.cursor.epoch && before.cursor.revision>window.cursor.revision))) {
+        const parsed=record && !record.deleted ? JSON.parse(record.value) as ReplicaWindow : undefined;
+        const before=parsed ? applyWindowCursor(parsed, windowCursors[window.signature]) : undefined;
+        if(isStaleWindowCursor(before?.cursor, window.cursor)) {
           accepted = false;
-          if (changes) changes.windows[window.signature] = before;
-          return [{...record!,sequence}];
+          if (!windowCursors[window.signature] && before) {
+            windowCursors[window.signature] = { cursor: before.cursor, sequence: record!.sequence ?? sequence };
+            cursorsChanged = true;
+          }
+          if (changes) changes.windows[window.signature] = before!;
+          return [{...record!,sequence,value: before !== parsed ? JSON.stringify(before) : record!.value}];
         }
+        windowCursors[window.signature] = { cursor: window.cursor, sequence };
+        cursorsChanged = true;
         // Serialization already isolates persisted values. Copying ordered IDs
         // and large integrity maps before stringifying doubled temporary memory
         // for every cursor-only checkpoint.
@@ -274,6 +307,7 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
       batch.push({ window, value }); bytes += size;
     }
     await flush();
+    if (cursorsChanged) await this.saveWindowCursors(scope, windowCursors);
     return accepted;
   }
 
@@ -300,6 +334,7 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
     if(state) {
       await this.database.entities.where('scope').equals(scope).delete();
       await this.database.windows.where('scope').equals(scope).delete();
+      await this.database.meta.delete([scope, windowCursorsKey]);
       await this.database.meta.put({scope,key:'resetSequence',value:String(sequence)});
     }
     await this.database.meta.put({scope,key:'epoch',value:JSON.stringify({current:cursor.epoch,retired:state ? [...state.retired,state.current] : []})});
@@ -330,15 +365,36 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
       const wanted=interest ? new Map(Object.entries(interest.rows).map(([table,ids])=>[table,new Set(ids)])) : undefined;
       let availableRows=interest ? reset ? interest.maxRows : interest.availableRows : 0;
       let availableBytes=interest ? reset ? interest.maxBytes : interest.availableBytes : 0;
+      const windowCursors = await this.readWindowCursors(scope);
+      const seenWindows = new Set<string>();
       const windows=reset ? this.database.windows.where('scope').equals(scope) : this.database.windows.where('[scope+sequence]').between([scope,afterSequence],[scope,sequence],false,true);
       await visitRecords(windows,record=>{
-        const window:ReplicaWindow|null=record.deleted ? null : JSON.parse(record.value);
+        seenWindows.add(record.signature);
+        const window:ReplicaWindow|null=record.deleted ? null : applyWindowCursor(JSON.parse(record.value) as ReplicaWindow, windowCursors[record.signature]);
         changes.windows[record.signature]=window;
         if(window && wanted && interest?.windows.includes(record.signature)){
           let ids=wanted.get(window.entity);if(!ids){ids=new Set();wanted.set(window.entity,ids);}
           for(const id of window.ids)ids.add(id);
         }
       });
+      if (!reset) {
+        const cursorUpdated = Object.entries(windowCursors)
+          .filter(([signature, entry]) => !seenWindows.has(signature) && entry.sequence > afterSequence && entry.sequence <= sequence)
+          .map(([signature]) => signature);
+        for (let offset = 0; offset < cursorUpdated.length; offset += windowBatchSize) {
+          const batch = cursorUpdated.slice(offset, offset + windowBatchSize);
+          const records = await this.database.windows.bulkGet(batch.map(signature => [scope, signature]) as [string, string][]);
+          for (const record of records) {
+            if (!record || record.deleted) continue;
+            const window = applyWindowCursor(JSON.parse(record.value) as ReplicaWindow, windowCursors[record.signature]);
+            changes.windows[record.signature] = window;
+            if (wanted && interest?.windows.includes(record.signature)) {
+              let ids = wanted.get(window.entity); if (!ids) { ids = new Set(); wanted.set(window.entity, ids); }
+              for (const id of window.ids) ids.add(id);
+            }
+          }
+        }
+      }
       const rows=reset ? this.database.entities.where('scope').equals(scope) : this.database.entities.where('[scope+sequence]').between([scope,afterSequence],[scope,sequence],false,true);
       await visitRecords(rows,record=>{
         if(wanted && !wanted.get(record.entity)?.has(record.id) && !interest?.hasRow?.(record.entity,record.id)){
@@ -396,16 +452,17 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
     const normalizedScope = normalizeScope(scope);
     return this.database.transaction('r',this.database.entities,this.database.windows,this.database.meta,async()=>{
     const storageSequence=await readReplicaSequence(this.database,normalizedScope);
-    const [entityRecords, windowRecords, cursor] = await Promise.all([
+    const [entityRecords, windowRecords, cursor, windowCursors] = await Promise.all([
       this.database.entities.where("scope").equals(normalizedScope).toArray(),
       this.database.windows.where("scope").equals(normalizedScope).toArray(),
       this.database.meta.get([normalizedScope, "cursor"]),
+      this.readWindowCursors(normalizedScope),
     ]);
     if (entityRecords.length === 0 && windowRecords.length === 0 && !cursor) return undefined;
     const entities: ReplicaSnapshot["entities"] = {};
     for (const record of entityRecords) if(!record.deleted) (entities[record.entity] ??= {})[record.id] = JSON.parse(record.value) as ReplicaRow;
     const liveQueries: ReplicaSnapshot["liveQueries"] = {};
-    for (const record of windowRecords) if(!record.deleted) liveQueries[record.signature] = JSON.parse(record.value) as ReplicaWindow;
+    for (const record of windowRecords) if(!record.deleted) liveQueries[record.signature] = applyWindowCursor(JSON.parse(record.value) as ReplicaWindow, windowCursors[record.signature]);
     return {
       storageSequence,
       cursor: cursor ? JSON.parse(cursor.value) : undefined,
@@ -426,8 +483,9 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
       let bytes=0,count=0,hasRows=false,full=false;
       // Membership metadata is small compared with row values. Recover exact
       // retained/live windows before an alphabetical scan of unrelated tables.
+      const windowCursors = await this.readWindowCursors(scope);
       await visitRecords(this.database.windows.where('scope').equals(scope),record=>{
-        if(!record.deleted)liveQueries[record.signature]=JSON.parse(record.value);
+        if(!record.deleted)liveQueries[record.signature]=applyWindowCursor(JSON.parse(record.value) as ReplicaWindow, windowCursors[record.signature]);
       });
       const live = Object.values(liveQueries).filter(window=>window.kind==='live')
         .sort((a,b)=>(b.cursor?.revision??0)-(a.cursor?.revision??0));
@@ -490,9 +548,12 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
     await this.initialize();
     return this.database.transaction('r',this.database.entities,this.database.windows,this.database.meta,async()=>{
       await readReplicaSequence(this.database,scope);
-      const record=await this.database.windows.get([scope,signature]);
+      const [record, windowCursors]=await Promise.all([
+        this.database.windows.get([scope,signature]),
+        this.readWindowCursors(scope),
+      ]);
       if(!record || record.deleted)return undefined;
-      const window:ReplicaWindow=JSON.parse(record.value);
+      const window:ReplicaWindow=applyWindowCursor(JSON.parse(record.value) as ReplicaWindow, windowCursors[signature]);
       // Large replica windows otherwise issue one IndexedDB get per member.
       // Scan getAll-backed pages in this same read transaction, retaining only
       // exact window membership. Small/sparse live windows keep indexed gets.
@@ -566,11 +627,14 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
         if (records.length) await this.writeRecords(records);
       }
       if (deleted.size || attemptedDeletes.size) {
-        const windows = await this.database.windows.where('scope').equals(normalizedScope).toArray();
+        const [windows, windowCursors] = await Promise.all([
+          this.database.windows.where('scope').equals(normalizedScope).toArray(),
+          this.readWindowCursors(normalizedScope),
+        ]);
         const changed: WindowRecord[] = [];
         for (const record of windows) {
           if (record.deleted) continue;
-          const window = JSON.parse(record.value) as ReplicaWindow;
+          const window = applyWindowCursor(JSON.parse(record.value) as ReplicaWindow, windowCursors[record.signature]);
           const ids = deleted.get(window.entity);
           const removesMember = ids && window.ids.some(id => ids.has(id));
           const attempted = attemptedDeletes.get(window.entity);
@@ -601,10 +665,32 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
     await this.initialize();
     const normalizedScope = normalizeScope(scope);
     // Read the last entity position for counter integrity. A watermark changes
-    // only window metadata and the cursor; it never rewrites entity rows.
+    // only window cursor metadata and the scope cursor; it never rewrites
+    // entity rows or already-persisted membership payloads.
     const receipt = await this.database.transaction("rw", this.database.entities, this.database.windows, this.database.meta, async () => {
       const sequence=await this.nextSequence(normalizedScope);
-      const accepted = await this.writeWindows(normalizedScope,windows,sequence);
+      const windowCursors = await this.readWindowCursors(normalizedScope);
+      let accepted = true;
+      let cursorsChanged = false;
+      const fallback: ReplicaWindow[] = [];
+      for (const window of windows) {
+        const prior = windowCursors[window.signature];
+        if (prior === undefined) {
+          fallback.push(window);
+          continue;
+        }
+        if (isStaleWindowCursor(prior.cursor, window.cursor)) {
+          accepted = false;
+          continue;
+        }
+        windowCursors[window.signature] = { cursor: window.cursor, sequence };
+        cursorsChanged = true;
+      }
+      if (cursorsChanged) await this.saveWindowCursors(normalizedScope, windowCursors);
+      if (fallback.length) {
+        const fallbackAccepted = await this.writeWindows(normalizedScope, fallback, sequence);
+        if (!fallbackAccepted) accepted = false;
+      }
       await this.saveCursor(normalizedScope,cursor);
       if (accepted && windows.length) return { scope: normalizedScope, previousSequence: sequence - 1, sequence };
     });
@@ -648,8 +734,11 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
       // window receipt. A rejected checkpoint instead needs the stored window.
       const accepted = await this.writeWindows(normalizedScope,[window],sequence,metadataOnly ? undefined : changes);
       if (metadataOnly && !accepted) {
-        const record = await this.database.windows.get([normalizedScope, window.signature]);
-        changes.windows[window.signature] = !record || record.deleted ? null : JSON.parse(record.value);
+        const [record, windowCursors] = await Promise.all([
+          this.database.windows.get([normalizedScope, window.signature]),
+          this.readWindowCursors(normalizedScope),
+        ]);
+        changes.windows[window.signature] = !record || record.deleted ? null : applyWindowCursor(JSON.parse(record.value) as ReplicaWindow, windowCursors[window.signature]);
       }
       await this.saveCursor(normalizedScope,snapshot.cursor);
       exactMetadata = metadataOnly && accepted;
@@ -663,6 +752,11 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
     await this.database.transaction("rw", this.database.entities, this.database.windows, this.database.meta, async () => {
       const sequence=await this.nextSequence(normalizedScope);
       await this.database.windows.put({scope:normalizedScope,signature,value:'null',deleted:true,sequence});
+      const windowCursors = await this.readWindowCursors(normalizedScope);
+      if (Object.prototype.hasOwnProperty.call(windowCursors, signature)) {
+        delete windowCursors[signature];
+        await this.saveWindowCursors(normalizedScope, windowCursors);
+      }
       await this.saveCursor(normalizedScope,snapshot.cursor);
     });
     this.channel?.postMessage({scope:normalizedScope});
@@ -677,6 +771,7 @@ export class IndexedDBLocalReplicaStorage implements LocalReplicaStorage {
       await this.database.entities.where("scope").equals(normalizedScope).delete();
       await this.database.windows.where("scope").equals(normalizedScope).delete();
       await this.database.meta.delete([normalizedScope, "cursor"]);
+      await this.database.meta.delete([normalizedScope, windowCursorsKey]);
       await this.database.meta.put({scope:normalizedScope,key:'resetSequence',value:String(sequence)});
       for (const [entity, rows] of Object.entries(snapshot.entities)) {
         const entries = Object.entries(rows);
