@@ -154,6 +154,12 @@ impl Runtime {
         if path == "control.auth.memberProviders" {
             return member_auth_providers(&control, connection, args).await;
         }
+        if path == "control.accounts.passwordResetEligibility" {
+            let session = tenant(connection)?;
+            return self
+                .password_reset_eligibility_for_session(&control, session, args)
+                .await;
+        }
         if path == "control.support.listTenants" {
             empty_args(args)?;
             return self.list_support_tenants(&control, connection).await;
@@ -581,12 +587,30 @@ impl Runtime {
         session_result_from_directory(control, &connection.project_id, result).await
     }
 
+    pub(crate) async fn password_reset_eligibility_for_session(
+        &self,
+        control: &gonvex_store::ControlPlane,
+        caller: &TenantSession,
+        args: &Value,
+    ) -> Result<Value, ControlError> {
+        let object = exact_object(args, &["memberId"])?;
+        let member_id = required_string(object, "memberId")?;
+        let eligibility =
+            check_member_password_reset_eligibility(control, caller, member_id).await?;
+        Ok(serde_json::json!({
+            "eligible": eligibility.eligible,
+            "reason": eligibility.reason,
+            "existingAccount": eligibility.existing_account,
+            "email": if eligibility.eligible { eligibility.account_email } else { String::new() },
+        }))
+    }
+
     async fn reset_member_password(
         &self,
         control: &gonvex_store::ControlPlane,
         connection: &ControlConnection,
         args: &Value,
-        _idempotency_key: &str,
+        idempotency_key: &str,
     ) -> Result<Value, ControlError> {
         let object = exact_object(args, &["memberId", "newPassword"])?;
         let member_id = required_string(object, "memberId")?;
@@ -599,7 +623,8 @@ impl Runtime {
         let caller = tenant(connection)?;
         let recovery_required = || {
             ControlError::InvalidArguments(
-                "this person's login cannot be set by an administrator".to_owned(),
+                "ACCOUNT_RECOVERY_REQUIRED: this person's login cannot be set by an administrator"
+                    .to_owned(),
             )
         };
 
@@ -618,79 +643,72 @@ impl Runtime {
             ));
         }
 
-        let route = control
-            .resolve_tenant(&connection.project_id, &caller.route.tenant_id)
-            .await?;
-        let mut tenant_tx = control.begin_tenant_transaction(&route, true).await?;
-        let authority = sqlx::query(
-            r#"SELECT caller.role AS caller_role,target.account_id AS target_account_id,
-                      target.role AS target_role
-               FROM members caller JOIN members target ON target.id=$2 AND target.status='active'
-               WHERE caller.account_id=$1 AND caller.status='active'"#,
-        )
-        .bind(&caller.identity.account.id)
-        .bind(member_id)
-        .fetch_optional(&mut **tenant_tx.transaction())
-        .await?
-        .ok_or_else(recovery_required)?;
-        let caller_role: String = authority.get("caller_role");
-        let target_account: String = authority.get("target_account_id");
-        let target_role: String = authority.get("target_role");
-        tenant_tx.commit().await?;
-        let (Some(caller_rank), Some(target_rank)) = (
-            membership_role_rank(&caller_role),
-            membership_role_rank(&target_role),
-        ) else {
-            return Err(recovery_required());
-        };
-        if target_account == caller.identity.account.id
-            || !matches!(caller_role.as_str(), "owner" | "admin")
-            || target_role == "owner"
-            || target_rank >= caller_rank
-        {
+        let eligibility =
+            check_member_password_reset_eligibility(control, caller, member_id).await?;
+        if !eligibility.eligible || !eligibility.existing_account {
             return Err(recovery_required());
         }
+        let target_account = eligibility.target_account_id;
 
-        let mut directory = control.begin_control_transaction(true).await?;
-        let foreign_tenants = sqlx::query(
-            r#"SELECT tenant_id,database_url FROM gonvex_runtime_tenants
-               WHERE project_id=$1 AND tenant_id<>$2 ORDER BY tenant_id"#,
+        let subject = control_subject(connection, Authorization::TenantAdmin);
+        let mut transaction = control.begin_control_transaction(false).await?;
+        if let Some(result) = claim_control_idempotency(
+            &mut transaction,
+            &connection.project_id,
+            &subject,
+            idempotency_key,
+            ControlKind::Reducer,
+            "control.accounts.resetMemberPassword",
+        )
+        .await?
+        {
+            transaction.commit().await?;
+            return Ok(result);
+        }
+        // Only rotate an existing native password. Never attach a native
+        // password to an external-OIDC-only or passwordless existing Account.
+        let has_native_password: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM gonvex_account_passwords WHERE project_id=$1 AND account_id=$2)",
         )
         .bind(&connection.project_id)
-        .bind(&caller.route.tenant_id)
-        .fetch_all(&mut **directory.transaction())
+        .bind(&target_account)
+        .fetch_one(&mut **transaction.transaction())
         .await?;
-        directory.commit().await?;
-        for tenant in foreign_tenants {
-            let tenant_id: String = tenant.get("tenant_id");
-            let database_url: String = tenant.get("database_url");
-            if database_url.trim().is_empty() {
-                return Err(recovery_required());
-            }
-            let foreign_route = TenantRoute {
-                project_id: connection.project_id.clone(),
-                tenant_id,
-                database_url,
-            };
-            let mut foreign_tx = control
-                .begin_tenant_transaction(&foreign_route, true)
-                .await
-                .map_err(|_| recovery_required())?;
-            let related: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM members WHERE account_id=$1)")
-                    .bind(&target_account)
-                    .fetch_one(&mut **foreign_tx.transaction())
-                    .await?;
-            foreign_tx.commit().await?;
-            if related {
-                return Err(recovery_required());
-            }
+        if !has_native_password {
+            transaction.rollback().await?;
+            return Err(recovery_required());
         }
-
-        // This endpoint always targets an existing membership and Account. An
-        // administrator may set a password only while provision_member_login
-        // creates that Account and its credential in one control transaction.
-        Err(recovery_required())
+        sqlx::query(
+            r#"UPDATE gonvex_account_passwords
+               SET password_hash=$3,updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+               WHERE project_id=$1 AND account_id=$2"#,
+        )
+        .bind(&connection.project_id)
+        .bind(&target_account)
+        .bind(hash_password(new_password))
+        .execute(&mut **transaction.transaction())
+        .await?;
+        for table in ["gonvex_auth_sessions", "gonvex_auth_refresh_tokens"] {
+            let statement = format!(
+                "UPDATE {table} SET revoked_at=COALESCE(revoked_at,CAST(unixepoch('subsec')*1000 AS INTEGER)) WHERE project_id=$1 AND account_id=$2"
+            );
+            sqlx::query(&statement)
+                .bind(&connection.project_id)
+                .bind(&target_account)
+                .execute(&mut **transaction.transaction())
+                .await?;
+        }
+        let result = serde_json::json!({"updated":true});
+        complete_control_idempotency(
+            &mut transaction,
+            &connection.project_id,
+            &subject,
+            idempotency_key,
+            &result,
+        )
+        .await?;
+        transaction.commit().await?;
+        Ok(result)
     }
 
     async fn provision_member_login(
@@ -2066,6 +2084,16 @@ impl Runtime {
                 .as_ref()
                 .ok_or(ControlError::TenantAdminRequired)?;
             let control = self.control_plane().await?;
+            if tenant.developer_session.is_some()
+                && is_project_developer_email(
+                    &control,
+                    &identity.project_id,
+                    &identity.account.email,
+                )
+                .await?
+            {
+                return Ok(());
+            }
             let (_, member, _) = control
                 .admit_member(
                     &identity.project_id,
@@ -2074,7 +2102,7 @@ impl Runtime {
                 )
                 .await
                 .map_err(|_| ControlError::TenantAdminRequired)?;
-            return if matches!(member.role.as_str(), "owner" | "admin") {
+            return if admin_role_rank(&member.role) > 0 {
                 Ok(())
             } else {
                 Err(ControlError::TenantAdminRequired)
@@ -4445,6 +4473,282 @@ fn membership_role_rank(value: &str) -> Option<u8> {
     }
 }
 
+/// Administrative role hierarchy for tenant-scoped member management.
+/// Custom and non-administrative roles map to 0 so administrators can manage
+/// frontline roles while still enforcing strict seniority among admins.
+fn admin_role_rank(value: &str) -> u8 {
+    let normalized = value.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    match normalized.as_str() {
+        "system_admin" | "systemadmin" => 3,
+        "owner" | "tenant_owner" | "tenantowner" => 2,
+        "admin" => 1,
+        _ => 0,
+    }
+}
+
+struct PasswordResetEligibility {
+    eligible: bool,
+    reason: Option<&'static str>,
+    existing_account: bool,
+    target_account_id: String,
+    account_email: String,
+}
+
+async fn is_project_developer_email(
+    control: &gonvex_store::ControlPlane,
+    project_id: &str,
+    email: &str,
+) -> Result<bool, ControlError> {
+    let normalized = email.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+    let mut tx = control.begin_control_transaction(true).await?;
+    let allowed: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM gonvex_runtime_projects
+               WHERE id=$1 AND owner_email<>'' AND lower(owner_email)=$2
+               UNION ALL
+               SELECT 1 FROM gonvex_project_members
+               WHERE project_id=$1 AND lower(email)=$2
+           )"#,
+    )
+    .bind(project_id)
+    .bind(&normalized)
+    .fetch_one(&mut **tx.transaction())
+    .await?;
+    tx.commit().await?;
+    Ok(allowed)
+}
+
+async fn check_member_password_reset_eligibility(
+    control: &gonvex_store::ControlPlane,
+    caller: &TenantSession,
+    member_id: &str,
+) -> Result<PasswordResetEligibility, ControlError> {
+    let project_id = &caller.identity.project_id;
+    let tenant_id = &caller.route.tenant_id;
+    let recovery_required = || {
+        ControlError::InvalidArguments(
+            "ACCOUNT_RECOVERY_REQUIRED: this person's login cannot be set by an administrator"
+                .to_owned(),
+        )
+    };
+    let route = control.resolve_tenant(project_id, tenant_id).await?;
+    let mut tenant_tx = control.begin_tenant_transaction(&route, true).await?;
+    let caller_rank = if caller.developer_session.is_some()
+        && is_project_developer_email(control, project_id, &caller.identity.account.email).await?
+    {
+        3
+    } else {
+        let caller_role: String =
+            sqlx::query_scalar("SELECT role FROM members WHERE account_id=$1 AND status='active'")
+                .bind(&caller.identity.account.id)
+                .fetch_optional(&mut **tenant_tx.transaction())
+                .await?
+                .ok_or_else(recovery_required)?;
+        admin_role_rank(&caller_role)
+    };
+    if caller_rank == 0 {
+        tenant_tx.commit().await?;
+        return Err(recovery_required());
+    }
+    let target = sqlx::query(
+        r#"SELECT account_id, role FROM members
+           WHERE id=$1 AND status <> 'removed'"#,
+    )
+    .bind(member_id)
+    .fetch_optional(&mut **tenant_tx.transaction())
+    .await?
+    .ok_or_else(recovery_required)?;
+    let target_account: String = target.get("account_id");
+    let target_role: String = target.get("role");
+    tenant_tx.commit().await?;
+
+    let target_rank = admin_role_rank(&target_role);
+    if target_account == caller.identity.account.id
+        || (target_rank > 0 && target_rank >= caller_rank)
+    {
+        return Err(recovery_required());
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    let mut control_tx = control.begin_control_transaction(true).await?;
+    let account_row = if target_account.trim().is_empty() {
+        None
+    } else {
+        sqlx::query("SELECT email FROM accounts WHERE id=$1 AND auth_realm_id=$2")
+            .bind(&target_account)
+            .bind(project_id)
+            .fetch_optional(&mut **control_tx.transaction())
+            .await?
+    };
+    let Some(account_row) = account_row else {
+        control_tx.commit().await?;
+        return Ok(PasswordResetEligibility {
+            eligible: true,
+            reason: None,
+            existing_account: false,
+            target_account_id: target_account,
+            account_email: String::new(),
+        });
+    };
+    let account_email = account_row
+        .get::<String, _>("email")
+        .trim()
+        .to_ascii_lowercase();
+
+    // Never allow a tenant admin to reset a project owner, developer, or
+    // pending project developer invitation.
+    let privileged_account: bool = if account_email.is_empty() {
+        false
+    } else {
+        sqlx::query_scalar(
+            r#"SELECT
+                 EXISTS(SELECT 1 FROM gonvex_runtime_projects project
+                        WHERE project.id=$1 AND project.owner_email<>''
+                          AND lower(project.owner_email)=$2)
+                 OR EXISTS(SELECT 1 FROM gonvex_project_members developer
+                           WHERE developer.project_id=$1 AND lower(developer.email)=$2)
+                 OR EXISTS(SELECT 1 FROM gonvex_project_invitations inv
+                           WHERE inv.project_id=$1 AND lower(inv.email)=$2
+                             AND inv.accepted_at IS NULL AND inv.expires_at > $3)"#,
+        )
+        .bind(project_id)
+        .bind(&account_email)
+        .bind(now_ms)
+        .fetch_one(&mut **control_tx.transaction())
+        .await?
+    };
+    if privileged_account {
+        control_tx.commit().await?;
+        return Ok(PasswordResetEligibility {
+            eligible: false,
+            reason: Some("account_recovery_required"),
+            existing_account: true,
+            target_account_id: target_account,
+            account_email,
+        });
+    }
+
+    // Check the Control Plane membership directory (excluding permanently
+    // deleted tenants and removed tombstones) plus live pending invitations
+    // to any other non-deleted tenant.
+    let indexed_foreign: bool = sqlx::query_scalar(
+        r#"SELECT
+             EXISTS(
+               SELECT 1 FROM account_tenant_index idx
+               LEFT JOIN gonvex_runtime_tenants tenant
+                 ON tenant.project_id=$1 AND tenant.tenant_id=idx.tenant_id
+               WHERE idx.account_id=$2
+                 AND idx.tenant_id<>$3
+                 AND idx.status <> 'removed'
+                 AND (tenant.tenant_id IS NULL OR (tenant.deleted_at IS NULL AND tenant.status <> 'deleted'))
+             )
+             OR (
+               $4 <> '' AND EXISTS(
+                 SELECT 1 FROM gonvex_auth_membership_invitations inv
+                 JOIN gonvex_runtime_tenants tenant
+                   ON tenant.project_id=inv.project_id AND tenant.tenant_id=inv.tenant_id
+                 WHERE inv.project_id=$1
+                   AND inv.tenant_id<>$3
+                   AND lower(inv.email)=$4
+                   AND inv.revoked_at IS NULL
+                   AND inv.accepted_at IS NULL
+                   AND inv.expires_at > $5
+                   AND tenant.deleted_at IS NULL
+                   AND tenant.status <> 'deleted'
+               )
+             )"#,
+    )
+    .bind(project_id)
+    .bind(&target_account)
+    .bind(tenant_id)
+    .bind(&account_email)
+    .bind(now_ms)
+    .fetch_one(&mut **control_tx.transaction())
+    .await?;
+    if indexed_foreign {
+        control_tx.commit().await?;
+        return Ok(PasswordResetEligibility {
+            eligible: false,
+            reason: Some("account_recovery_required"),
+            existing_account: true,
+            target_account_id: target_account,
+            account_email,
+        });
+    }
+
+    // Authoritative scan of every non-deleted foreign tenant database so a
+    // directory projection lag cannot allow a cross-tenant reset. Disabled
+    // (suspended, non-deleted) tenants are still checked and fail closed if
+    // unavailable; deleted tenants are permanently retired and skipped.
+    let foreign_tenants = sqlx::query(
+        r#"SELECT tenant_id,database_url FROM gonvex_runtime_tenants
+           WHERE project_id=$1 AND tenant_id<>$2
+             AND deleted_at IS NULL AND status <> 'deleted'
+           ORDER BY tenant_id"#,
+    )
+    .bind(project_id)
+    .bind(tenant_id)
+    .fetch_all(&mut **control_tx.transaction())
+    .await?;
+    control_tx.commit().await?;
+
+    for foreign in foreign_tenants {
+        let foreign_tenant_id: String = foreign.get("tenant_id");
+        let database_url: String = foreign.get("database_url");
+        if database_url.trim().is_empty() {
+            return Ok(PasswordResetEligibility {
+                eligible: false,
+                reason: Some("account_recovery_required"),
+                existing_account: true,
+                target_account_id: target_account,
+                account_email,
+            });
+        }
+        let foreign_route = TenantRoute {
+            project_id: project_id.clone(),
+            tenant_id: foreign_tenant_id,
+            database_url,
+        };
+        let Ok(mut foreign_tx) = control.begin_tenant_transaction(&foreign_route, true).await
+        else {
+            return Ok(PasswordResetEligibility {
+                eligible: false,
+                reason: Some("account_recovery_required"),
+                existing_account: true,
+                target_account_id: target_account,
+                account_email,
+            });
+        };
+        let related: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE account_id=$1 AND status <> 'removed')",
+        )
+        .bind(&target_account)
+        .fetch_one(&mut **foreign_tx.transaction())
+        .await?;
+        foreign_tx.commit().await?;
+        if related {
+            return Ok(PasswordResetEligibility {
+                eligible: false,
+                reason: Some("account_recovery_required"),
+                existing_account: true,
+                target_account_id: target_account,
+                account_email,
+            });
+        }
+    }
+
+    Ok(PasswordResetEligibility {
+        eligible: true,
+        reason: None,
+        existing_account: true,
+        target_account_id: target_account,
+        account_email,
+    })
+}
+
 fn unique_string_array(value: Option<&Value>, name: &str) -> Result<Vec<String>, ControlError> {
     let values = value
         .and_then(Value::as_array)
@@ -4560,6 +4864,11 @@ fn definition(path: &str) -> Option<Definition> {
         "control.accounts.me" => Definition {
             kind: Query,
             authorization: Account,
+            live: false,
+        },
+        "control.accounts.passwordResetEligibility" => Definition {
+            kind: Query,
+            authorization: TenantAdmin,
             live: false,
         },
         "control.accounts.updatePassword" => Definition {

@@ -1119,6 +1119,32 @@ impl Runtime {
             .await
             .clone()
             .ok_or_else(|| ExecutionError::ModuleMissing(session.identity.project_id.clone()))?;
+        if path == "control.accounts.passwordResetEligibility" {
+            if parent.depth >= gonvex_module_runtime::MAX_INVOCATION_DEPTH {
+                return Err(ExecutionError::InvocationDepth);
+            }
+            if artifact_hash != module.artifact_hash {
+                return Err(ExecutionError::StaleCatalog {
+                    expected: artifact_hash.to_owned(),
+                    active: module.artifact_hash.clone(),
+                });
+            }
+            let fresh = if session.developer_session.is_some() {
+                session.clone()
+            } else {
+                control
+                    .tenant_session_for_account(
+                        &session.identity.project_id,
+                        &session.route.tenant_id,
+                        &session.identity.account.id,
+                    )
+                    .await?
+            };
+            return self
+                .password_reset_eligibility_for_session(&control, &fresh, &args)
+                .await
+                .map_err(|error| ExecutionError::HostCall(error.to_string()));
+        }
         // Re-resolve the authoritative tenant Member for every delegated call.
         // A stale session or directory entry therefore cannot preserve access
         // after revocation.
