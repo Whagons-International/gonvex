@@ -974,7 +974,6 @@ async fn whsec_2026_101_admin_passwords_are_create_only_and_check_authority() {
     let recovery = "this person's login cannot be set by an administrator";
     let mut failures = Vec::new();
     for (member, key) in [
-        ("existing", "existing"),
         ("developer", "developer"),
         ("external", "external"),
         ("race", "projection-race"),
@@ -1028,6 +1027,40 @@ async fn whsec_2026_101_admin_passwords_are_create_only_and_check_authority() {
     );
     assert!(failures.is_empty(), "unsafe reset outcomes: {failures:#?}");
 
+    // Single-tenant existing password account is eligible and rotates its password.
+    let single_eligibility = runtime
+        .execute_control_query(
+            &connection,
+            "control.accounts.passwordResetEligibility",
+            &serde_json::json!({"memberId":"existing"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_eligibility["eligible"], true);
+    assert_eq!(single_eligibility["existingAccount"], true);
+    assert_eq!(single_eligibility["email"], "existing@example.test");
+    let multi_eligibility = runtime
+        .execute_control_query(
+            &connection,
+            "control.accounts.passwordResetEligibility",
+            &serde_json::json!({"memberId":"developer"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi_eligibility["eligible"], false);
+    assert_eq!(multi_eligibility["reason"], "account_recovery_required");
+    assert_eq!(multi_eligibility["email"], "");
+
+    let single_reset = reset("existing", "single-existing-reset").await.unwrap();
+    assert_eq!(single_reset["updated"], true);
+    let updated_hash = sqlx::query_scalar::<_, String>(
+        "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id='existing'",
+    )
+    .fetch_one(&fixture)
+    .await
+    .unwrap();
+    assert_ne!(updated_hash, "old-hash");
+
     let provisioned = runtime.execute_control_reducer(
         &connection,
         "control.accounts.provisionMemberLogin",
@@ -1073,6 +1106,182 @@ async fn whsec_2026_101_admin_passwords_are_create_only_and_check_authority() {
         }),
         "provision-developer",
     ).await.unwrap_err().to_string().contains("already exists"));
+    runtime.shutdown().await;
+    pools.close().await;
+}
+
+#[tokio::test]
+async fn single_tenant_password_reset_ignores_deleted_tenants_and_removed_tombstones() {
+    let data = tempfile::tempdir().unwrap();
+    let control_url = gonvex_store::database_url(&data.path().join("control.db"));
+    let tenant_a_url = gonvex_store::database_url(&data.path().join("tenant-a.db"));
+    let tenant_b_url = gonvex_store::database_url(&data.path().join("tenant-b.db"));
+    let deleted_missing_url = gonvex_store::database_url(&data.path().join("deleted-gone.db"));
+    let pools = PoolRegistry::new(PoolLimits::default());
+    let control = ControlPlane::connect(&control_url, pools.clone(), BTreeMap::new())
+        .await
+        .unwrap();
+    for (tenant_id, database_url) in [
+        ("tenant-a", tenant_a_url.clone()),
+        ("tenant-b", tenant_b_url.clone()),
+    ] {
+        control
+            .clone()
+            .provision_tenant_database(
+                TenantRoute {
+                    project_id: "project".into(),
+                    tenant_id: tenant_id.into(),
+                    database_url,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let fixture = pools.pool(&control_url).await.unwrap();
+    let tenant_a = pools.pool(&tenant_a_url).await.unwrap();
+    let tenant_b = pools.pool(&tenant_b_url).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','hybrid')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_runtime_tenants(relationship_id,project_id,tenant_id,name,database_url,status) VALUES('tenant-a','project','tenant-a','Tenant A',$1,'active'),('tenant-b','project','tenant-b','Tenant B',$2,'active')")
+        .bind(&tenant_a_url).bind(&tenant_b_url).execute(&fixture).await.unwrap();
+    // Permanently deleted tenant whose database file no longer exists on disk.
+    sqlx::query("INSERT INTO gonvex_runtime_tenants(relationship_id,project_id,tenant_id,name,database_url,status,deleted_at) VALUES('tenant-old','project','tenant-old','Old Tenant',$1,'deleted',1700000000000)")
+        .bind(&deleted_missing_url).execute(&fixture).await.unwrap();
+
+    for (account_id, email, role) in [
+        ("caller", "caller@example.test", "admin"),
+        ("recreated", "recreated@example.test", "leader"),
+        ("removed-elsewhere", "removed@example.test", "housekeeping"),
+        ("shared", "shared@example.test", "member"),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,$1)")
+            .bind(account_id)
+            .bind(email)
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO members(id,account_id,status,role) VALUES($1,$1,'active',$2)")
+            .bind(account_id)
+            .bind(role)
+            .execute(&tenant_a)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account_tenant_index(account_id,tenant_id,member_id,status) VALUES($1,'tenant-a',$1,'active')")
+            .bind(account_id).execute(&fixture).await.unwrap();
+        sqlx::query("INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash) VALUES('project',$1,'old-hash')")
+            .bind(account_id).execute(&fixture).await.unwrap();
+    }
+    // `recreated` has a legacy active index row in the deleted tenant (like El Rey).
+    sqlx::query("INSERT INTO account_tenant_index(account_id,tenant_id,member_id,status) VALUES('recreated','tenant-old','recreated-old','active')")
+        .execute(&fixture).await.unwrap();
+    // `removed-elsewhere` has a permanently removed tombstone in active tenant-b.
+    sqlx::query("INSERT INTO members(id,account_id,status,role) VALUES('rem-b','removed-elsewhere','removed','member')")
+        .execute(&tenant_b).await.unwrap();
+    sqlx::query("INSERT INTO account_tenant_index(account_id,tenant_id,member_id,status) VALUES('removed-elsewhere','tenant-b','rem-b','removed')")
+        .execute(&fixture).await.unwrap();
+    // `shared` is active in tenant-b and must remain blocked.
+    sqlx::query("INSERT INTO members(id,account_id,status,role) VALUES('shared-b','shared','active','member')")
+        .execute(&tenant_b).await.unwrap();
+
+    let identity = SessionIdentity {
+        project_id: "project".into(),
+        account: Account {
+            id: "caller".into(),
+            email: "caller@example.test".into(),
+            email_verified: true,
+            name: "Caller".into(),
+            avatar_url: String::new(),
+            provider: "password".into(),
+        },
+    };
+    let connection = ControlConnection {
+        project_id: "project".into(),
+        identity: Some(identity.clone()),
+        tenant: Some(TenantSession {
+            identity,
+            route: TenantRoute {
+                project_id: "project".into(),
+                tenant_id: "tenant-a".into(),
+                database_url: tenant_a_url.clone(),
+            },
+            member: Member {
+                id: "caller".into(),
+                account_id: "caller".into(),
+                status: "active".into(),
+                display_name: "Caller".into(),
+                avatar_url: String::new(),
+                role: "admin".into(),
+                permissions: serde_json::json!({}),
+                membership_revision: 1,
+            },
+            admission_revision: 0,
+            delegation: None,
+            developer_session: None,
+        }),
+        ..ControlConnection::default()
+    };
+
+    let runtime = Runtime::new(test_config(control_url.clone()));
+    runtime.start().await.unwrap();
+
+    for (member, expected_email) in [
+        ("recreated", "recreated@example.test"),
+        ("removed-elsewhere", "removed@example.test"),
+    ] {
+        let eligibility = runtime
+            .execute_control_query(
+                &connection,
+                "control.accounts.passwordResetEligibility",
+                &serde_json::json!({"memberId": member}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            eligibility["eligible"], true,
+            "member={member}: {eligibility}"
+        );
+        assert_eq!(eligibility["existingAccount"], true);
+        assert_eq!(eligibility["email"], expected_email);
+
+        let reset = runtime
+            .execute_control_reducer(
+                &connection,
+                "control.accounts.resetMemberPassword",
+                &serde_json::json!({"memberId": member, "newPassword": "new-password-1234"}),
+                &format!("reset-{member}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset["updated"], true);
+    }
+
+    let shared_eligibility = runtime
+        .execute_control_query(
+            &connection,
+            "control.accounts.passwordResetEligibility",
+            &serde_json::json!({"memberId": "shared"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shared_eligibility["eligible"], false);
+    assert_eq!(shared_eligibility["reason"], "account_recovery_required");
+
+    let shared_err = runtime
+        .execute_control_reducer(
+            &connection,
+            "control.accounts.resetMemberPassword",
+            &serde_json::json!({"memberId": "shared", "newPassword": "new-password-1234"}),
+            "reset-shared",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        shared_err.contains("ACCOUNT_RECOVERY_REQUIRED"),
+        "{shared_err}"
+    );
+
     runtime.shutdown().await;
     pools.close().await;
 }
