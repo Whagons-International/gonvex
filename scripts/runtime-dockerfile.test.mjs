@@ -12,12 +12,17 @@ const moduleCache = `${moduleRoot}/pkg/mod`;
 const buildCache = "/var/cache/gonvex/go-build";
 const temporaryBuildRoot = "/var/cache/gonvex/tmp";
 
-test("dashboard build and runtime use the same immutable fixed Node image", () => {
+test("dashboard ships the builder's Node binary on matching Alpine without package managers", () => {
   const dashboard = readFileSync(path.join(root, "Dockerfile.dashboard"), "utf8");
   const images = [...dashboard.matchAll(/^FROM (\S+)(?: AS \S+)?$/gm)].map((match) => match[1]);
   assert.equal(images.length, 2, "check both dashboard stages");
-  assert.match(images[0], /^node:22\.23\.4-alpine3\.24@sha256:[a-f0-9]{64}$/);
-  assert.equal(images[1], images[0], "build and runtime must share Node and Alpine versions");
+  assert.match(images[0], /^node:22\.24\.0-alpine3\.25@sha256:[a-f0-9]{64}$/);
+  assert.match(images[1], /^alpine:3\.25@sha256:[a-f0-9]{64}$/);
+  const runtime = dashboard.slice(dashboard.lastIndexOf("\nFROM "));
+  assert.match(runtime, /^COPY --from=build \/usr\/local\/bin\/node \/usr\/local\/bin\/node$/m);
+  assert.match(runtime, /'zlib>=1\.4-r0'/);
+  assert.doesNotMatch(runtime, /\b(?:npm|pnpm|yarn|corepack)\b/);
+  assert.match(runtime, /^USER node$/m);
 });
 
 test("runtime compiler state stays visible when persistent and tmpfs roots are mounted", () => {
