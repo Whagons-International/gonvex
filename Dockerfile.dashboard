@@ -1,4 +1,4 @@
-FROM node:22.23.4-alpine3.24@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914 AS build
+FROM node:22.24.0-alpine3.25@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
 WORKDIR /app
 ENV UV_THREADPOOL_SIZE=2 RAYON_NUM_THREADS=2
 ARG VITE_GONVEX_ALLOWED_EMAILS
@@ -29,7 +29,11 @@ RUN pnpm install --frozen-lockfile
 RUN pnpm --filter '@gonvex/react...' -r build
 RUN pnpm --filter @gonvex/dashboard build
 
-FROM node:22.23.4-alpine3.24@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914
+# The server uses Node built-ins only. Keep npm, pnpm and build tools out of the runtime.
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+RUN apk add --no-cache ca-certificates libstdc++ 'zlib>=1.4-r0' \
+    && addgroup -g 1000 -S node && adduser -u 1000 -S -G node node
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
 WORKDIR /app
 ENV NODE_ENV=production PORT=80
 COPY apps/dashboard/server.mjs ./server.mjs
