@@ -1,3 +1,4 @@
+import { executionReadColumns } from "./execution-read-columns.js";
 import { matchesDataPredicate, orderedDataRead } from "@gonvex/module-sdk";
 import type { DataRead, DataPredicate, JsonObject } from "@gonvex/module-sdk";
 import type { LocalPatch } from "./index.js";
@@ -62,19 +63,7 @@ export function primaryReadKeys(read: DataRead, key: string): string[] | undefin
   return undefined;
 }
 
-/** Preserve keys and predicates for overlays without fetching unrelated fields. */
-export function executionReadColumns(read: DataRead, key: string): string[] | undefined {
-  if (!read.columns) return undefined;
-  const columns = new Set([...read.columns, key]);
-  const collect = (where: DataPredicate): void => {
-    if ('and' in where) where.and.forEach(collect);
-    else if ('or' in where) where.or.forEach(collect);
-    else columns.add(where.column);
-  };
-  if (read.where) collect(read.where);
-  for (const order of read.orderBy ?? []) columns.add(order.column);
-  return [...columns];
-}
+export { executionReadColumns };
 
 export function projectDataRows(
   rows: JsonObject[],
