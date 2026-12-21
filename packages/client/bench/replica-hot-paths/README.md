@@ -6,7 +6,7 @@ Run from the repository root after `pnpm install --frozen-lockfile`:
 TMPDIR=/home/gabriel/.cache/sdk-wave1/tmp nice -n 10 node --expose-gc packages/client/bench/replica-hot-paths/run.mjs
 ```
 
-The runner builds `origin/staging` and the current source with the same esbuild settings, alternates baseline/candidate order, and runs Node followed by real headless Chromium. It requires the workspace Playwright Chromium installation. It runs one workload at a time and is deliberately outside CI. No npm packages are published. Baseline source is extracted under this worktree, without another checkout or shared/symlinked node_modules. Test files are excluded from extraction.
+The runner builds `origin/main` and the current source with the same esbuild settings, alternates baseline/candidate order, and runs Node followed by real headless Chromium. It requires the workspace Playwright Chromium installation. It runs one workload at a time and is deliberately outside CI. No npm packages are published. Baseline source is extracted under this worktree, without another checkout or shared/symlinked node_modules. Test files are excluded from extraction.
 
 Optional controls:
 

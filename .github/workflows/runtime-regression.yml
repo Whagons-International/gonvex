@@ -2,9 +2,9 @@ name: Runtime regression
 
 on:
   pull_request:
-  # Seed caches on the PR base, including Mergify's staging queue.
+  # Seed caches on the integration branch. Mergify batches run as PRs.
   push:
-    branches: [main, staging]
+    branches: [main]
 
 permissions:
   contents: read

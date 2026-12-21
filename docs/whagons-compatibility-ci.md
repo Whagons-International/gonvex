@@ -2,13 +2,20 @@
 
 Compatibility runs in the private `Whagons-International/whagons5-client` repository. It checks out an explicit Gonvex commit and runs against isolated runner services. Public Gonvex workflows cannot call private reusable workflows, so there is no cross-repository `uses` call here.
 
-The client workflow runs on client staging pushes and PRs. For a Gonvex-only candidate, dispatch it in the private repository:
+The client runs the suite against an exact production candidate on
+`release-candidate/<full-client-sha>`. To verify a specific Gonvex commit
+against that candidate, use the private workflow with both full SHAs.
+The candidate branch, its tip and `candidate_sha` must agree.
 
 ```sh
-gh workflow run release-compatibility.yml --repo Whagons-International/whagons5-client --ref staging -f gonvex_ref=<full-framework-sha> -f client_ref=<full-client-sha>
+gh workflow run release-compatibility.yml --repo Whagons-International/whagons5-client \
+  --ref "release-candidate/$CLIENT_SHA" -f candidate_sha="$CLIENT_SHA" \
+  -f client_ref="$CLIENT_SHA" -f gonvex_ref="$GONVEX_SHA"
 ```
 
-The private repository variable `GONVEX_COMPAT_REF` pins the framework for ordinary client runs. Test and mobile-checkout credentials remain private. Each run creates and cleans up a unique Firebase test actor. Reports record both source revisions, mobile commits, SDK versions, and live scenario outcomes.
+With no explicit framework SHA, the client uses `compatibility/gonvex-e2e-runtime-ref`,
+then `compatibility/gonvex-runtime-ref`, then its `GONVEX_COMPAT_REF` variable.
+Each run uses an isolated Firebase Auth Emulator. Reports record both source revisions, mobile commits, SDK versions, and live scenario outcomes.
 
 The canonical coverage and setup guide is `apps/docs/content/docs/internal/release-compatibility-ci.md` in the client repository. The client owns the support policy, inventories, bridge, and tests. Full mobile UI and Coolify rollout tests remain separate.
 

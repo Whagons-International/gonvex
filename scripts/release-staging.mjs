@@ -11,11 +11,11 @@ import { compareVersions, validateVersion } from "./release-version.mjs";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO = "Whagons-International/gonvex";
 
-export function assertStagingCandidate({ version, sha, head, staging, clean, versions, checks }) {
+export function assertStagingCandidate({ version, sha, head, main, clean, versions, checks }) {
   validateVersion(version);
   if (!/^\d+\.\d+\.\d+-staging\.\d+$/.test(version)) throw new Error("A staging prerelease version is required");
-  if (!/^[0-9a-f]{40}$/.test(sha) || head !== sha || staging !== sha) {
-    throw new Error("Release SHA must be the exact checked-out origin/staging commit");
+  if (!/^[0-9a-f]{40}$/.test(sha) || head !== sha || main !== sha) {
+    throw new Error("Release SHA must be the exact checked-out origin/main commit");
   }
   if (!clean) throw new Error("Release working tree must be clean");
   if (versions.length !== RELEASE_PACKAGES.length || versions.some(value => value !== version)) {
@@ -23,7 +23,7 @@ export function assertStagingCandidate({ version, sha, head, staging, clean, ver
   }
   const ci = checks.filter(check => check.name === "CI").sort((a, b) => b.id - a.id)[0];
   if (!ci || ci.status !== "completed" || ci.conclusion !== "success") {
-    throw new Error("Successful CI on the exact staging SHA is required");
+    throw new Error("Successful CI on the exact main SHA is required");
   }
 }
 
@@ -37,7 +37,7 @@ function release(args) {
   });
   if (args.includes("--prepare") && !args.includes("--publish")) {
     const branch = output("git", ["branch", "--show-current"]);
-    if (!branch || ["main", "production", "staging"].includes(branch)) throw new Error("Prepare the version on a feature branch for a staging PR");
+    if (!branch || ["main", "production", "staging"].includes(branch)) throw new Error("Prepare the version on a feature branch for a PR targeting main");
     for (const { manifest } of manifests) {
       if (compareVersions(version, manifest.version) < 0) throw new Error("Cannot decrease a package version");
     }
@@ -46,17 +46,17 @@ function release(args) {
     for (const { path, manifest } of manifests) {
       writeFileSync(path, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`);
     }
-    console.log(`Prepared ${manifests.length} packages at ${version} for a staging PR`);
+    console.log(`Prepared ${manifests.length} packages at ${version} for a PR targeting main`);
     return;
   }
   if (!args.includes("--publish") || args.includes("--prepare") || !args.includes("--sha")) {
     throw new Error("usage: --prepare --version X.Y.Z-staging.N | --publish --version X.Y.Z-staging.N --sha FULL_SHA [--dry-run]");
   }
   const sha = args[args.indexOf("--sha") + 1];
-  run("git", ["fetch", "origin", "staging"]);
+  run("git", ["fetch", "origin", "refs/heads/main"]);
   const pages = JSON.parse(output("gh", ["api", `repos/${REPO}/commits/${sha}/check-runs`, "--paginate", "--slurp"]));
   assertStagingCandidate({
-    version, sha, head: output("git", ["rev-parse", "HEAD"]), staging: output("git", ["rev-parse", "FETCH_HEAD"]),
+    version, sha, head: output("git", ["rev-parse", "HEAD"]), main: output("git", ["rev-parse", "FETCH_HEAD"]),
     clean: !output("git", ["status", "--porcelain"]), versions: manifests.map(({ manifest }) => manifest.version),
     checks: pages.flatMap(page => page.check_runs),
   });

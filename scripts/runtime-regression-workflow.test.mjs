@@ -55,3 +55,14 @@ test('contract rejects missing checks, serialization, skip paths and waived outc
   assert.throws(() => contract(source.replace('          test "$DUCKDB_RESULT" = success', '          true')));
   assert.throws(() => contract(source.replace('needs: [test, policies, native, duckdb]', 'needs: [test, policies, native]')));
 });
+
+test('main builds the runtime image but does not roll out a running service', () => {
+  const image = readFileSync(new URL('../.github/workflows/runtime-image.yml', import.meta.url), 'utf8');
+  const push = image.split('  push:\n')[1].split('  workflow_dispatch:')[0];
+  assert.match(push, /^      - main$/m);
+  assert.doesNotMatch(push, /^      - (staging|production)$/m);
+  assert.match(image, /if: \$\{\{ github.event_name == 'workflow_dispatch' && inputs.deploy_staging \}\}/);
+  const queue = readFileSync(new URL('../.mergify.yml', import.meta.url), 'utf8');
+  assert.deepEqual(queue.match(/base = \w+/g), ['base = main']);
+  assert.match(queue, /merge_method: merge$/m, 'keep both parents for fast-forward promotion');
+});

@@ -6,6 +6,7 @@ import {
   assertDashboardHealth,
   assertPromotionCandidate,
   assertRuntimeHealth,
+  captureRuntimeRollbackSHA,
   verifyDeployedEndpoints,
 } from "./release-gates.mjs";
 
@@ -57,12 +58,32 @@ test("requires public health and the exact runtime version after deployment", ()
   assert.throws(() => assertDashboardHealth("starting\n"), /not healthy/);
 });
 
-test("main and staging CI seed caches and leave deployment to Coolify auto-deploy", async () => {
+test("rollback captures the healthy live SHA even when branch metadata differs", async () => {
+  const live = "c".repeat(40);
+  const result = await captureRuntimeRollbackSHA("https://runtime.example", "test-operator-token", async (url, options) => {
+    assert.equal(url.pathname, "/healthz");
+    assert.equal(options.headers["Cache-Control"], "no-cache");
+    assert.equal(options.headers.Authorization, "Bearer test-operator-token");
+    assert.ok(options.signal instanceof AbortSignal);
+    return { ok: true, json: async () => ({ ok: true, version: live }) };
+  });
+  assert.equal(result, live);
+  assert.notEqual(result, productionSha);
+});
+
+test("rollback capture rejects unhealthy, unavailable and ambiguous runtime identity", async () => {
+  for (const payload of [{ ok: false, version: sha }, { ok: true, version: sha.slice(0, 7) }, { ok: true }, { ok: true, version: "HEAD" }]) {
+    await assert.rejects(captureRuntimeRollbackSHA("https://runtime.example", "test-operator-token", async () => ({ ok: true, json: async () => payload })));
+  }
+  await assert.rejects(captureRuntimeRollbackSHA("https://runtime.example", "test-operator-token", async () => ({ ok: false, status: 503 })), /503/);
+});
+
+test("main CI warms caches without deploying", async () => {
   const workflow = await readFile(
     new URL("../.github/workflows/runtime-regression.yml", import.meta.url),
     "utf8",
   );
-  assert.match(workflow, /push:\s*\n\s*branches: \[main, staging\]/);
+  assert.match(workflow, /push:\s*\n\s*branches: \[main\]/);
   assert.doesNotMatch(workflow, /deploy-dev-runtime/);
   assert.doesNotMatch(workflow, /scripts\/deploy-coolify\.mjs/);
 });
@@ -79,13 +100,18 @@ test("production promotion waits for approval and records the release only after
   const deploy = workflow.indexOf("Roll runtime, then dashboard");
   const smoke = workflow.indexOf("Verify public production endpoints");
   const finalize = workflow.indexOf("Atomically record the release branch and immutable tag");
-  const rollback = workflow.indexOf("Roll back deployment if release metadata cannot be finalized");
+  const baseline = workflow.indexOf("Capture the currently serving runtime for rollback");
+  const rollback = workflow.indexOf("Roll back to the captured live runtime after a failed promotion");
+  assert.ok(baseline >= 0 && baseline < deploy);
+  assert.match(workflow.slice(baseline, deploy), /GONVEX_RUNTIME_OPERATOR_TOKEN:/);
+  assert.match(workflow.slice(baseline, deploy), /node scripts\/release-gates\.mjs baseline/);
   assert.ok(deploy >= 0 && deploy < smoke);
   assert.ok(smoke < finalize);
   assert.ok(finalize < rollback);
   assert.match(workflow, /git push --atomic origin/);
-  assert.match(workflow, /GONVEX_DEPLOY_SHA: \$\{\{ needs\.validate\.outputs\.production_sha \}\}/);
-  assert.match(workflow, /failure\(\) && steps\.finalize\.outcome != 'success'/);
+  assert.match(workflow, /GONVEX_DEPLOY_SHA: \$\{\{ steps\.baseline\.outputs\.sha \}\}/);
+  assert.doesNotMatch(workflow, /GONVEX_DEPLOY_SHA: \$\{\{ needs\.validate\.outputs\.production_sha \}\}/);
+  assert.match(workflow, /failure\(\) && steps\.baseline\.outcome == 'success' && steps\.finalize\.outcome != 'success'/);
 });
 
 

@@ -44,7 +44,7 @@ benchmark measurements of reads, writes, startup, memory and upgrades.
 
 ## Advisory schema check
 
-`gonvex schema check --project . --base origin/staging --json` reports design
+`gonvex schema check --project . --base origin/main --json` reports design
 deltas. Codegen and dev print the same advisories. They reuse local schema
 compilation's SQLite connection and cache: no second schema registry or extra
 replay of historical migrations. The derived

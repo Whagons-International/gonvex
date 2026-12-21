@@ -8,7 +8,7 @@ Actions and Coolify only pulls and restarts them.
 
 | Piece | Where |
 |---|---|
-| Image build | `.github/workflows/runtime-image.yml`: buildx builds `Dockerfile.runtime` (`GONVEX_DUCKDB=false`) and pushes `ghcr.io/whagons-international/gonvex-runtime:<full sha>` plus a moving `:<branch-slug>` tag. It runs on pushes to `staging`, `deploy/**` and `perf/release-*`, and on manual dispatch (`ref` input = any commit). BuildKit layer cache in `:buildcache` (registry, `mode=max`). |
+| Image build | `.github/workflows/runtime-image.yml`: buildx builds `Dockerfile.runtime` (`GONVEX_DUCKDB=false`) and pushes `ghcr.io/whagons-international/gonvex-runtime:<full sha>` plus a moving `:<branch-slug>` tag. It runs on pushes to `main`, `deploy/**` and `perf/release-*`, and on manual dispatch (`ref` input = any commit). BuildKit layer cache in `:buildcache` (registry, `mode=max`). |
 | Manual fallback build | `scripts/build-runtime-image.sh <sha>` (arch3 or any Docker host, needs `docker login ghcr.io` with `write:packages`). |
 | Deploy / rollback | `scripts/deploy-staging-runtime.sh <sha>`, `--rollback`, `--status`. |
 | Deploy log | orphan branch `runtime-image/staging`: one commit per deploy, a single `Dockerfile.runtime` = `FROM ghcr.io/...:<sha>@sha256:<digest>`. |

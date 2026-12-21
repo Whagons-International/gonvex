@@ -15,7 +15,7 @@
   },
   {
     "id": "G1-staging-release",
-    "rule": "Publish staging SDKs only from the exact clean green staging SHA with coordinated prerelease versions",
+    "rule": "Publish staging SDKs only from the exact clean green main SHA with coordinated prerelease versions",
     "origin": "G1 release step 4; CORRECTIONS-1019 items 1/2, 2026-10-19",
     "why": "The existing stable release script pushes main; staging needs a separate prerelease publisher",
     "cost": {

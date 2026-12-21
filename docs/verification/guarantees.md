@@ -100,13 +100,13 @@ must be explicit product-contract exclusions, not quietly treated as verified.
 The runtime workflow's final `CI` job runs even after failures and requires
 runtime tests, policy proofs and native-storage checks to succeed. The receipt
 initialization step explicitly selects its five named native cases, requires
-PostgreSQL and the module host, and rejects ignored or missing execution. Both
-configured Mergify queues require `CI` before merge.
+PostgreSQL and the module host, and rejects ignored or missing execution. The
+`main` Mergify queue requires `CI` before merge.
 
-Staging branch protection was verified on 2026-11-02. It requires the aggregate
-`CI` check from the GitHub Actions app and applies to administrators. No
+The 2026-11-02 staging branch protection check recorded the aggregate
+`CI` check from the GitHub Actions app for all users, including administrators. No
 reviewer-approval gate was added. The required aggregate checks runtime tests,
-policy proofs and native-storage verification. The configured Mergify staging
+policy proofs and native-storage verification. The configured Mergify `main`
 queue tests a batch against the latest base before merging. GitHub's strict
 up-to-date-branch setting is disabled because that queue tests a separate batch
 PR rather than rewriting each original branch. Required CI remains enforced.

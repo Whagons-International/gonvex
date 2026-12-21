@@ -12,7 +12,7 @@ const here=path.dirname(fileURLToPath(import.meta.url));
 const root=path.resolve(here,'../../../..');
 const generated=path.join(here,'.generated');
 await fs.mkdir(generated,{recursive:true});
-const baselineRef=process.env.REPLICA_BASELINE_REF ?? 'origin/staging';
+const baselineRef=process.env.REPLICA_BASELINE_REF ?? 'origin/main';
 const baselineSHA=execFileSync('git',['rev-parse',baselineRef],{cwd:root,encoding:'utf8'}).trim();
 const baselineRoot=path.join(generated,baselineSHA);
 await fs.rm(baselineRoot,{recursive:true,force:true});

@@ -1,7 +1,7 @@
 # Whagons local workload
 
 This benchmark uses the Whagons generated references and published Gonvex SDK.
-It requires a separate Whagons staging checkout. No application functions belong
+It requires a separate Whagons client checkout pinned to a `main` commit. No application functions belong
 in this framework repository.
 
 The supplied trace aggregate covers 3,783 sampled client traces, 13 accounts and
@@ -133,7 +133,7 @@ Set these paths before invoking Compose:
 export LOAD_LAB_ROOT=$HOME/work/gonvex-load-lab
 export LOAD_BIN_DIR=$LOAD_LAB_ROOT/candidate-bin
 export LOAD_NPM_CACHE=$HOME/.npm
-export WHAGONS_CHECKOUT=/absolute/path/to/pinned/whagons-staging
+export WHAGONS_CHECKOUT=/absolute/path/to/pinned/whagons5-client
 export LOAD_DEPS_ROOT=$(realpath "$WHAGONS_CHECKOUT/node_modules")
 mkdir -p "$LOAD_LAB_ROOT/runtime"
 ```

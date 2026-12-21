@@ -11,7 +11,7 @@ name: Runtime image
 on:
   push:
     branches:
-      - staging
+      - main
       - "deploy/**"
       - "perf/release-*"
     paths-ignore:
