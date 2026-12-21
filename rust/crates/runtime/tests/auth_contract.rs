@@ -1321,7 +1321,11 @@ async fn whsec_2026_158_empty_email_existing_account_fails_closed_for_password_r
         ("valid", "valid@example.test"),
     ] {
         sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,$1)")
-            .bind(account_id).bind(email).execute(&fixture).await.unwrap();
+            .bind(account_id)
+            .bind(email)
+            .execute(&fixture)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash) VALUES('project',$1,'old-hash')")
             .bind(account_id).execute(&fixture).await.unwrap();
     }
@@ -1376,7 +1380,10 @@ async fn whsec_2026_158_empty_email_existing_account_fails_closed_for_password_r
             )
             .await
             .unwrap();
-        assert_eq!(eligibility["eligible"], false, "member={member}: {eligibility}");
+        assert_eq!(
+            eligibility["eligible"], false,
+            "member={member}: {eligibility}"
+        );
         assert_eq!(eligibility["reason"], "account_recovery_required");
         assert_eq!(eligibility["existingAccount"], true);
         assert_eq!(eligibility["email"], "");
@@ -1391,7 +1398,10 @@ async fn whsec_2026_158_empty_email_existing_account_fails_closed_for_password_r
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("ACCOUNT_RECOVERY_REQUIRED"), "member={member}: {err}");
+        assert!(
+            err.contains("ACCOUNT_RECOVERY_REQUIRED"),
+            "member={member}: {err}"
+        );
         let stored_hash: String = sqlx::query_scalar(
             "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id=$1",
         )
