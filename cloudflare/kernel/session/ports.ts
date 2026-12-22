@@ -204,6 +204,8 @@ export interface TenantPort {
   presenceLeave?(route: TenantRoute, connectionId: string, host: string, previous?: ConnectionReport | null): Promise<void>;
   /** K10: the socket's subscriptions were dropped (`epoch` is its new subscription epoch). */
   connectionReset?(route: TenantRoute, connectionId: string, epoch: number): Promise<void>;
+  /** 0065/0069: the socket closed cleanly after in-flight tenant work settled; release tenant authority. */
+  connectionRelease?(route: TenantRoute, connectionId: string, epoch: number): Promise<void>;
 }
 
 export interface Ports {

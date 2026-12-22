@@ -403,6 +403,11 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
   }
   async presenceLeave(id: string, host: string, previous?: ConnectionReport | null): Promise<void> { await this.presence.leave(id, host, previous ?? null); }
   override async connectionReset(id: string, epoch: number): Promise<void> { await super.connectionReset(id, epoch); this.queries.live.clear(id); }
+  override async connectionRelease(id: string, epoch: number): Promise<{ v: 1; status: "retired" | "stale" }> {
+    const result = await super.connectionRelease(id, epoch);
+    if (result.status === "retired") this.queries.live.clear(id);
+    return result;
+  }
   override async alarm(): Promise<void> {
     await this.setupScheduled();
     if (this.alarms) {

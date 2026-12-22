@@ -46,6 +46,8 @@ export interface TenantRpc {
   serviceCall?(grant: ServiceGrant, call: ServiceTenantCall): Promise<ServiceTenantOutcome>;
   /** K10: implemented by tenant objects; the session stand-in and the K07-only object answer with a no-op. */
   connectionReset?(connectionId: string, epoch: number): Promise<void>;
+  /** 0065/0069: terminal release on confirmed socket close; frees authority after serialized quiescence. */
+  connectionRelease?(connectionId: string, epoch: number): Promise<{ v: 1; status: "retired" | "stale" }>;
 }
 
 export interface ControlRpc {

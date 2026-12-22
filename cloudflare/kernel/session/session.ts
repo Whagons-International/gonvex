@@ -19,7 +19,7 @@ import { replicaDirective, type ReplicaDirective } from "./directive";
 import { AUTH_ERRORS, CLOSE, type CloseFrame, LIMITS, UNAUTHENTICATED, echoTrace, exceedsUtf8, frames } from "./protocol";
 import {
   type Connection, type Failure, type ModuleInfo, NO_CONNECTION, type Ports, type RevalidationItem,
-  type SocketView, type TenantSession, authErrorCode,
+  type SocketView, type TenantRoute, type TenantSession, authErrorCode,
 } from "./ports";
 import { DEFAULT_PRESENCE_CONFIG, type PresenceConfig } from "../presence/hub";
 import { type PresenceRecord, SocketPresence, type SupportRecord } from "../presence/socket";
@@ -104,6 +104,8 @@ export interface SessionRecord {
   errorSession?: ErrorSessionRecord | null;
   /** K15: `telemetry_device`, the last `auth` frame's `device` (at most 2 KiB of JSON; larger is not kept). */
   telemetryDevice?: Json | null;
+  /** 0065/0069: tenants whose in-flight RPCs had an ambiguous failure/timeout; never terminally released on close. */
+  ambiguousTenants?: string[];
 }
 
 /** Where frames go. The host maps it onto a hibernatable WebSocket. */
@@ -280,6 +282,8 @@ export class Session {
   private readonly payloadBytes: number;
   /** Error and performance telemetry on this socket (K15). */
   readonly telemetry: SocketTelemetry;
+  /** 0065/0069: per-tenant in-flight RPC and ambiguity tracking for confirmed terminal release on close. */
+  private readonly tenantActivity = new Map<string, { route: TenantRoute; inFlight: Set<Promise<void>>; ambiguous: boolean }>();
 
   private constructor(record: SessionRecord, options: SessionOptions) {
     this.record = record;
@@ -326,13 +330,21 @@ export class Session {
     this.publicGuard = options.publicGuard;
     this.payloadBytes = options.publicGuard?.limits.payloadBytes ?? LIMITS.publicPayloadBytes;
     const presence = options.presence ?? { ...DEFAULT_PRESENCE_CONFIG, enabled: options.ready.presence };
+    if (record.tenant && !record.tenant.anonymous) this.noteTenantRoute(record.tenant.route);
+    const presencePorts = {
+      control: this.ports.control,
+      tenants: {
+        dispatch: (view: SocketView, frame: { type: "presence.set"; state: string } | { type: "presence.subscribe"; id: string } | { type: "presence.unsubscribe" }) => this.dispatchTenant(view, frame),
+        ...(this.ports.tenants?.presenceLeave ? { presenceLeave: this.ports.tenants.presenceLeave.bind(this.ports.tenants) } : {}),
+      },
+    };
     this.presence = new SocketPresence({
       record: this.record,
       view: () => this.view(),
       send: (text) => this.send(text),
       sendItem: (text) => this.sendItem(text),
       persist: () => this.hooks.persist?.(),
-    }, this.ports, presence, echoTrace);
+    }, presencePorts, presence, echoTrace);
     this.telemetry = new SocketTelemetry(
       { record: this.record, persist: () => this.hooks.persist?.() },
       this.ports.telemetry,
@@ -540,7 +552,7 @@ export class Session {
       if (f.type === "query.unsubscribe") { delete this.record.controlQueries?.[f.id]; this.hooks.recoveryChanged?.(); }
       this.hooks.persist?.();
     };
-    const toTenant = async (f: ClientFrame) => { await this.forward(this.ports.tenants.dispatch(this.view(), f)); };
+    const toTenant = async (f: ClientFrame) => { await this.forward(this.dispatchTenant(this.view(), f)); };
     switch (frame.type) {
       case "auth":
         if (frame.token !== undefined && !frame.public && frame.token.trim().startsWith(SERVICE_TOKEN_PREFIX)) return this.serviceAuth(frame);
@@ -550,7 +562,7 @@ export class Session {
       case "query.call":
         if (frame.scope === "control") return control(frame);
         if (tenant) {
-          const replies = await this.forward(this.ports.tenants.dispatch(this.view(), frame));
+          const replies = await this.forward(this.dispatchTenant(this.view(), frame));
           this.awaitWatermark(replies);
           return;
         }
@@ -564,7 +576,7 @@ export class Session {
           this.hooks.recoveryChanged?.();
           this.hooks.persist?.();
           if (this.closed) return;
-          await this.forward(this.ports.tenants.dispatch({ ...this.view(), initialRequests: [initial] }, frame), initial);
+          await this.forward(this.dispatchTenant({ ...this.view(), initialRequests: [initial] }, frame), initial);
           return;
         }
         return this.send(frames.queryError(frame.id, frame.path, UNAUTHENTICATED.subscribe));
@@ -610,7 +622,7 @@ export class Session {
           const turnWaitMs = this.turnWaitMs;
           if(!this.prepareAction(frame.id, frame.path))return;
           const called = this.now();
-          const replies = await this.forward(this.ports.tenants.dispatch({ ...this.view(), actionGeneration: this.record.actionGenerations?.[frame.id] }, frame));
+          const replies = await this.forward(this.dispatchTenant({ ...this.view(), actionGeneration: this.record.actionGenerations?.[frame.id] }, frame));
           span("gateway.call", { kind: "action", path: frame.path, turnWaitMs, rpcMs: this.now() - called });
           // Review r4608249098: no early return here. `finishAction` starts no port call and must run
           // on a closed socket too: it settles the waiter that a pending `actionFinished()` awaits.
@@ -699,7 +711,7 @@ export class Session {
       let busy: BusyReply | undefined;
       // A resend (attempt > 0) is marked: the tenant gives it no fresh-event allowance for recovery barriers (#557 R2).
       const view = { ...this.view(), initialRequests: refs, ...(acceptsBusy ? { acceptsBusy: true } : {}), ...(attempt > 0 ? { busyRetry: true } : {}) } as SocketView;
-      await this.forward(this.ports.tenants.dispatch(view, frame), refs, acceptsBusy ? (reply) => { busy = reply; } : undefined);
+      await this.forward(this.dispatchTenant(view, frame), refs, acceptsBusy ? (reply) => { busy = reply; } : undefined);
       if (!busy || this.closed) return;
       const held = new Set((busy as BusyReply).ids);
       const list = frame.type === "replica.open" ? [frame] : frame.opens;
@@ -769,7 +781,7 @@ export class Session {
       return;
     }
     const turnWaitMs = this.turnWaitMs, called = this.now();
-    const replies = await this.forward(call.scope === "control" ? this.ports.control.dispatch(this.view(), call) : this.ports.tenants.dispatch(this.view(), call));
+    const replies = await this.forward(call.scope === "control" ? this.ports.control.dispatch(this.view(), call) : this.dispatchTenant(this.view(), call));
     // X13i: gateway side of one Reducer call: queue turn, then the port call (deferral + hops + tenant) to send.
     span("gateway.call", { kind: "reducer", path: call.path, turnWaitMs, rpcMs: this.now() - called });
     if (call.scope !== "control") this.awaitWatermark(replies);
@@ -882,7 +894,7 @@ export class Session {
       const recover = async () => {
         if (this.closed || epoch !== (this.record.subscriptionEpoch ?? 0)) return;
         for (const request of Object.values(this.record.liveQueries ?? {})) {
-          const replies = await this.ports.tenants.dispatch({ ...this.view(), queryRecovery: true } as RecoverySocketView, request);
+          const replies = await this.dispatchTenant({ ...this.view(), queryRecovery: true } as RecoverySocketView, request);
           if (this.closed || epoch !== (this.record.subscriptionEpoch ?? 0)) return;
           await this.forward(Promise.resolve(replies.filter((text) => !text.startsWith('{"type":"query.progress"')).map((text) => text.replace('"reason":"initial"', '"reason":"reconnect"'))));
         }
@@ -951,7 +963,7 @@ export class Session {
    * tenant handler. Returned challenge epochs never supply identity or data. */
   private async observeRecoveryScope(tenantId: string, epoch: number): Promise<void> {
     this.requireRecoveryScope(tenantId, epoch);
-    const replies = await this.ports.tenants.dispatch({ ...this.view(), queryRecovery: true } as RecoverySocketView, { type: "replica.openMany", opens: [] });
+    const replies = await this.dispatchTenant({ ...this.view(), queryRecovery: true } as RecoverySocketView, { type: "replica.openMany", opens: [] });
     this.requireRecoveryScope(tenantId, epoch);
     if (replies.length) throw new Error("delivery scope registration was refused");
   }
@@ -973,7 +985,7 @@ export class Session {
       ];
       for (const { request, pending } of requests) {
         this.requireRecoveryScope(tenantId, epoch);
-        const replies = await this.ports.tenants.dispatch({ ...this.view(), queryRecovery: true } as RecoverySocketView, request);
+        const replies = await this.dispatchTenant({ ...this.view(), queryRecovery: true } as RecoverySocketView, request);
         this.requireRecoveryScope(tenantId, epoch);
         for (const text of replies) {
           const initial = pending ? this.record.initialRequests?.[String((request as { initialGeneration?: number }).initialGeneration)] : undefined;
@@ -1087,9 +1099,52 @@ export class Session {
     return enqueued ? "enqueued" : "obsolete";
   }
 
+  private noteTenantRoute(route: TenantRoute): { route: TenantRoute; inFlight: Set<Promise<void>>; ambiguous: boolean } {
+    const id = route.tenantId;
+    let entry = this.tenantActivity.get(id);
+    if (!entry) {
+      entry = { route, inFlight: new Set(), ambiguous: Boolean(this.record.ambiguousTenants?.includes(id)) };
+      this.tenantActivity.set(id, entry);
+    } else {
+      entry.route = route;
+    }
+    return entry;
+  }
+
+  private markTenantAmbiguous(route: TenantRoute): void {
+    const entry = this.noteTenantRoute(route);
+    entry.ambiguous = true;
+    if (!this.closed) {
+      const list = this.record.ambiguousTenants ??= [];
+      if (!list.includes(route.tenantId)) {
+        list.push(route.tenantId);
+        this.hooks.persist?.();
+      }
+    }
+  }
+
+  private trackTenantRpc<T>(route: TenantRoute, promise: Promise<T>): Promise<T> {
+    const entry = this.noteTenantRoute(route);
+    let done!: () => void;
+    const tracker = new Promise<void>((resolve) => { done = resolve; });
+    entry.inFlight.add(tracker);
+    return promise.then(
+      (value) => { entry.inFlight.delete(tracker); done(); return value; },
+      (error) => { this.markTenantAmbiguous(route); entry.inFlight.delete(tracker); done(); throw error; },
+    );
+  }
+
+  private dispatchTenant(view: SocketView, frame: ClientFrame): Promise<string[]> {
+    const tenant = view.tenant;
+    const promise = this.ports.tenants.dispatch(view, frame);
+    if (!tenant || tenant.anonymous) return promise;
+    return this.trackTenantRpc(tenant.route, promise);
+  }
+
   /** The socket's subscriptions are gone (re-auth without preservation, discard, reload, close): tell the tenant. */
-  private resetSubscriptions(previous: TenantSession | null): void {
+  private resetSubscriptions(previous: TenantSession | null, terminal = false): Promise<void> {
     this.record.subscriptionEpoch = (this.record.subscriptionEpoch ?? 0) + 1;
+    const epoch = this.record.subscriptionEpoch;
     this.record.liveQueries = Object.create(null);
     this.record.pendingLiveQueries = Object.create(null);
     this.record.initialRequests = Object.create(null);
@@ -1103,10 +1158,54 @@ export class Session {
     // and its entire semantic book must agree before that recovery write;
     // pending old-epoch initials are invalid even during a scope transition.
     this.delivery.forget();
-    if (!previous || previous.anonymous || !this.ports.tenants.connectionReset) return;
-    const work = this.ports.tenants.connectionReset(previous.route, this.record.connectionId, this.record.subscriptionEpoch)
-      .catch((error) => console.error("session: tenant reset notice failed", error));
-    this.hooks.waitUntil?.(work);
+    if (!terminal) {
+      if (!previous || previous.anonymous || !this.ports.tenants?.connectionReset) return Promise.resolve();
+      const work = this.trackTenantRpc(
+        previous.route,
+        this.ports.tenants.connectionReset(previous.route, this.record.connectionId, epoch),
+      ).catch((error) => console.error("session: tenant reset notice failed", error));
+      this.hooks.waitUntil?.(work);
+      return work;
+    }
+    if (previous && !previous.anonymous) this.noteTenantRoute(previous.route);
+    if (!this.tenantActivity.size) return Promise.resolve();
+    const connectionId = this.record.connectionId;
+    const immediate: Array<Promise<void>> = [];
+    for (const entry of this.tenantActivity.values()) {
+      const route = entry.route;
+      const canRelease = Boolean(this.ports.tenants?.connectionRelease) && !entry.ambiguous && !this.stalledOut;
+      if (!canRelease) {
+        if (!this.ports.tenants?.connectionReset) continue;
+        const resetWork = this.ports.tenants.connectionReset(route, connectionId, epoch)
+          .catch((error) => console.error("session: tenant reset notice failed", error));
+        this.hooks.waitUntil?.(resetWork);
+        immediate.push(resetWork);
+        continue;
+      }
+      if (entry.inFlight.size === 0) {
+        const releaseWork = this.ports.tenants.connectionRelease!(route, connectionId, epoch)
+          .catch((error) => console.error("session: tenant release notice failed", error));
+        this.hooks.waitUntil?.(releaseWork);
+        immediate.push(releaseWork);
+        continue;
+      }
+      const snapshot = [...entry.inFlight];
+      const resetWork = this.ports.tenants?.connectionReset
+        ? this.ports.tenants.connectionReset(route, connectionId, epoch)
+            .catch((error) => {
+              entry.ambiguous = true;
+              console.error("session: tenant reset notice failed", error);
+            })
+        : Promise.resolve();
+      this.hooks.waitUntil?.(resetWork);
+      immediate.push(resetWork);
+      const deferredRelease = Promise.all([...snapshot, resetWork]).then(async () => {
+        if (entry.ambiguous || this.stalledOut || entry.inFlight.size > 0) return;
+        await this.ports.tenants.connectionRelease!(route, connectionId, epoch);
+      }).catch((error) => console.error("session: deferred tenant release notice failed", error));
+      this.hooks.waitUntil?.(deferredRelease);
+    }
+    return immediate.length ? Promise.all(immediate).then(() => {}) : Promise.resolve();
   }
 
   // ---- auth ----------------------------------------------------------------------
@@ -1285,6 +1384,7 @@ export class Session {
     record.replica = directive && typeof directive === "object" ? { scope: String((directive as ReplicaDirective).scope), visibilityScope: String((directive as ReplicaDirective).visibilityScope) } : null;
     const previous = record.tenant;
     record.tenant = next;
+    if (next && !next.anonymous) this.noteTenantRoute(next.route);
     record.connection = connection;
     record.revalidateAt = connection.authToken ? this.now() + LIMITS.revalidateMs : null;
     if (next && !preserved) record.sentRevision = next.admissionRevision;
@@ -1759,7 +1859,7 @@ export class Session {
     // BUG-9: every server-initiated close is attributable. Close codes and reasons are fixed protocol strings.
     console.log("session: server close", { code: frame.code, reason: frame.reason, socket: this.record.tenant ? "tenant" : "control" });
     if (this.delivery.batcher.hasOpen) this.delivery.batcher.flush();
-    this.resetSubscriptions(this.record.tenant);
+    this.resetSubscriptions(this.record.tenant, true);
     this.closed = true;
     this.reportConnection(true);
     const previous = this.record.tenant;
@@ -1768,17 +1868,17 @@ export class Session {
     this.hooks.waitUntil?.(this.presence.closed(previous));
   }
 
-  /** The peer closed or the socket failed. Resolves once presence has been told (K14). */
+  /** The peer closed or the socket failed. Resolves once presence and terminal release have been told (K14, 0065/0069). */
   closedByPeer(): Promise<void> {
     // A closed socket settles every Action waiter, even one whose dispatch was abandoned by a stall
     // and never resumes (review r4608249098): a waiting `actionFinished()` then answers "obsolete".
     for (const waiter of this.actionWaiters.values()) { waiter.resolve(null); waiter.done(); }
     if (this.closed) return Promise.resolve();
-    this.resetSubscriptions(this.record.tenant);
+    const release = this.resetSubscriptions(this.record.tenant, true);
     this.closed = true;
     this.reportConnection(true);
     if (this.record.tenant) this.hooks.tenantChanged?.(this.record.tenant, null);
-    return this.presence.closed(this.record.tenant);
+    return Promise.all([this.presence.closed(this.record.tenant), release]).then(() => {});
   }
 }
 

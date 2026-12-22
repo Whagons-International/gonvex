@@ -44,6 +44,17 @@ export function sessionPorts(env: SessionBindingsEnv): Ports {
       serviceCall: (grant, call) => rpc<Required<TenantRpc>>(env.TENANT_STUB, tenantObjectName(grant.route)).serviceCall(grant, call),
       // K10: tenant objects without replica delivery answer it with a no-op (0048 §1).
       connectionReset: (route, connectionId, epoch) => rpc<Required<TenantRpc>>(env.TENANT_STUB, tenantObjectName(route)).connectionReset(connectionId, epoch),
+      // 0065/0069: terminal release with rollout-skew fallback to connectionReset when tenant lacks it.
+      connectionRelease: async (route, connectionId, epoch) => {
+        const stub = rpc<Required<TenantRpc>>(env.TENANT_STUB, tenantObjectName(route));
+        try {
+          await stub.connectionRelease(connectionId, epoch);
+        } catch (error) {
+          const message = String((error as Error | undefined)?.message ?? "");
+          if (!message.includes("does not implement") || !message.includes('"connectionRelease"')) throw error;
+          await stub.connectionReset(connectionId, epoch);
+        }
+      },
     },
   };
 }

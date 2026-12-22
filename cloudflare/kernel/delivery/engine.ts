@@ -49,6 +49,8 @@ import {
 export const OPEN_BATCH_LIMIT = 256;
 /** Opens waiting in one tenant object (Rust: process-wide admission, `GONVEX_REPLICA_OPEN_MAX_WAITING`). */
 export const MAX_WAITING_OPENS = 4096;
+/** Bounded FIFO ring of terminally retired `(connectionId -> terminalEpoch)` fences. */
+export const MAX_RETIRED_FENCES = 8192;
 /** X17: the same socket work without its watermark certificate (a reply sent ahead of its holder's backlog). */
 function withoutWatermark(work: SocketWork): SocketWork {
   if (work.watermark === undefined) return work;
@@ -495,6 +497,8 @@ export class ReplicaDeliveryEngine {
   private readonly connectionList: Connection[] = [];
   /** Reset fences also cover a request already in flight when its connection was dropped. */
   private readonly epochs = new Map<string, number>();
+  /** Bounded FIFO fences for confirmed-terminal connections so late old-epoch RPCs cannot resurrect authority. */
+  private readonly retired = new Map<string, number>();
   private readonly authority = new AuthorityAdmission();
   private delivered: { epoch: string; revision: number } | undefined;
   private wanted = 0;
@@ -893,7 +897,9 @@ export class ReplicaDeliveryEngine {
   }
 
   queryUnsubscribe(socket: SocketView, id: string): boolean {
-    if ((socket.subscriptionEpoch ?? 0) < (this.epochs.get(socket.connectionId) ?? 0)) return false;
+    const epoch = socket.subscriptionEpoch ?? 0;
+    const retiredEpoch = this.retired.get(socket.connectionId);
+    if ((retiredEpoch !== undefined && epoch <= retiredEpoch) || epoch < (this.epochs.get(socket.connectionId) ?? 0)) return false;
     const pending = this.deferredQueries.get(socket.connectionId);
     if (pending) {
       const rest: DeferredQuery[] = [];
@@ -913,6 +919,8 @@ export class ReplicaDeliveryEngine {
   /** The socket's session changed (re-auth without preservation, discard, close): its subscriptions go. */
   reset(connectionId: string, epoch: number): void {
     if (Number.isSafeInteger(epoch) && epoch < (this.epochs.get(connectionId) ?? 0)) return;
+    const retiredEpoch = this.retired.get(connectionId);
+    if (Number.isSafeInteger(epoch) && retiredEpoch !== undefined && epoch <= retiredEpoch) return;
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("invalid tenant subscription epoch");
     this.authority.set(connectionId, 1024 + connectionId.length * 8);
     this.epochs.set(connectionId, epoch);
@@ -924,6 +932,72 @@ export class ReplicaDeliveryEngine {
     this.accepted.delete(connectionId);
     this.deleteConnection(connectionId);
     this.options.activity?.();
+  }
+
+  private recordRetired(connectionId: string, epoch: number): void {
+    const prev = this.retired.get(connectionId);
+    const next = prev === undefined ? epoch : Math.max(prev, epoch);
+    if (prev !== undefined) {
+      this.retired.delete(connectionId);
+    } else if (this.retired.size >= MAX_RETIRED_FENCES) {
+      const oldest = this.retired.keys().next().value;
+      if (oldest !== undefined) this.retired.delete(oldest);
+    }
+    this.retired.set(connectionId, next);
+  }
+
+  /**
+   * 0065/0069 terminal release for a confirmed-closed connection.
+   * Immediately fences `<= epoch` and drops active state, then serializes behind
+   * any in-flight tenant work before deleting `epochs` and releasing `AuthorityAdmission`.
+   * Stale releases (`epoch < currentEpoch`) leave newer state untouched.
+   */
+  async release(connectionId: string, epoch: number): Promise<{ v: 1; status: "retired" | "stale" }> {
+    if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("invalid tenant subscription epoch");
+    const currentEpoch = this.epochs.get(connectionId);
+    if (currentEpoch !== undefined && epoch < currentEpoch) return { v: 1, status: "stale" };
+    const existingRetired = this.retired.get(connectionId);
+    const active = currentEpoch !== undefined || this.connections.has(connectionId) || this.authority.has(connectionId) || this.deferredQueries.has(connectionId);
+    if (existingRetired !== undefined && epoch <= existingRetired && !active) {
+      return { v: 1, status: "retired" };
+    }
+    // Fence immediately so queued/late <= epoch RPCs cannot enter while waiting for serial quiescence.
+    this.recordRetired(connectionId, epoch);
+    if (currentEpoch !== undefined) this.epochs.set(connectionId, epoch);
+    this.deleteDeferredQueries(connectionId);
+    const connection = this.connections.get(connectionId);
+    if (connection && epoch >= connection.epoch) {
+      this.options.live?.clear(connectionId);
+      this.drop(connection);
+      this.accepted.delete(connectionId);
+      this.deleteConnection(connectionId);
+    }
+    return this.options.serial(async () => {
+      const liveEpoch = this.epochs.get(connectionId);
+      if (liveEpoch !== undefined && liveEpoch > epoch) return { v: 1, status: "stale" };
+      this.deleteDeferredQueries(connectionId);
+      const conn = this.connections.get(connectionId);
+      if (conn && epoch >= conn.epoch) {
+        this.options.live?.clear(connectionId);
+        this.drop(conn);
+        this.accepted.delete(connectionId);
+        this.deleteConnection(connectionId);
+      } else if (!conn) {
+        this.options.live?.clear(connectionId);
+        this.accepted.delete(connectionId);
+      }
+      this.epochs.delete(connectionId);
+      this.authority.release(connectionId);
+      this.recordRetired(connectionId, epoch);
+      this.options.activity?.();
+      return { v: 1, status: "retired" };
+    });
+  }
+
+  /** Authority admission and fence counters (tests and diagnostics). */
+  authorityStats(): { count: number; bytes: number; epochs: number; retired: number } {
+    const { count, bytes } = this.authority.stats();
+    return { count, bytes, epochs: this.epochs.size, retired: this.retired.size };
   }
 
   /**
@@ -1055,6 +1129,8 @@ export class ReplicaDeliveryEngine {
   private connection(socket: SocketView, session: TenantSession): Connection | undefined {
     const epoch = (socket as SocketView & { subscriptionEpoch?: number }).subscriptionEpoch ?? 0;
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("invalid tenant subscription epoch");
+    const retiredEpoch = this.retired.get(socket.connectionId);
+    if (retiredEpoch !== undefined && epoch <= retiredEpoch) return undefined;
     if (epoch < (this.epochs.get(socket.connectionId) ?? 0)) return undefined;
     // X17m: a first registration, or a new admission on this connection, is checked against the Member's current row.
     const registered = this.connections.get(socket.connectionId);

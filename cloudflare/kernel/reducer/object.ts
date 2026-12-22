@@ -175,6 +175,8 @@ export abstract class ReducerTenantObject<E extends ReducerTenantEnv = ReducerTe
   async attachGateway(gateway: string): Promise<void> { await this.gateways.attach(gateway); }
   /** K10's subscription reset (K05 `TenantPort.connectionReset`): this object holds none; `ReplicaTenantObject` overrides it. */
   async connectionReset(_connectionId: string, _epoch: number): Promise<void> {}
+  /** 0065/0069 terminal connection release: this object holds no subscriptions; `ReplicaTenantObject` overrides it. */
+  async connectionRelease(_connectionId: string, _epoch: number): Promise<{ v: 1; status: "retired" | "stale" }> { return { v: 1, status: "retired" }; }
   async detachGateway(gateway: string): Promise<void> { await this.gateways.detach(gateway); }
   async registeredGateways(): Promise<string[]> { return this.gateways.list(); }
 

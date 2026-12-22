@@ -60,6 +60,8 @@ export class TenantStubObject extends DurableObject<TenantStubEnv> implements Te
 
   /** K10's subscription reset: this stand-in holds no subscriptions. */
   async connectionReset(_connectionId: string, _epoch: number): Promise<void> {}
+  /** 0065/0069 terminal release: this stand-in holds no subscriptions. */
+  async connectionRelease(_connectionId: string, _epoch: number): Promise<{ v: 1; status: "retired" | "stale" }> { return { v: 1, status: "retired" }; }
 
   /** Test seam: the tenant's published Members. */
   async presencePublished(projectId: string): Promise<PresenceMember[]> { return this.presence.published(projectId); }
