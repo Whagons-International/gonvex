@@ -210,6 +210,17 @@ export abstract class ReplicaTenantObject<E extends ReducerTenantEnv = ReducerTe
     this.delivery.reset(connectionId, epoch);
   }
 
+  /** 0065/0069 terminal release: drops subscriptions, serializes behind in-flight work, frees authority. */
+  override async connectionRelease(connectionId: string, epoch: number): Promise<{ v: 1; status: "retired" | "stale" }> {
+    return this.delivery.release(connectionId, epoch);
+  }
+
+  /** Authority admission and fence counters (tests and diagnostics). */
+  async authorityStats(): Promise<{ count: number; bytes: number; epochs: number; retired: number }> {
+    await this.delivery.settled();
+    return this.delivery.authorityStats();
+  }
+
   /** Delivery counters (tests and the PR's numbers). */
   async deliveryStats(): Promise<unknown> {
     await this.delivery.settled();

@@ -1,6 +1,7 @@
-// 0065 provisional admission for active/UNKNOWN tenant scope authority.
-// No TTL, eviction or caller-side timeout is quiescence. Until a proven
-// terminal-release protocol lands, charges remain for this tenant instance.
+// 0065/0069 bounded admission for active/UNKNOWN tenant scope authority.
+// No TTL, eviction or caller-side timeout is quiescence. Active and UNKNOWN
+// entries retain their peak charge until confirmed terminal release after
+// serialized tenant-side quiescence.
 export const TENANT_AUTHORITY_COUNT = 4096;
 const TENANT_BYTES = 16 * 1024 * 1024;
 const ISOLATE_COUNT = 16_384;
@@ -25,6 +26,8 @@ export class AuthorityAdmission {
   count=0;bytes=0;
   for(const ref of owners){const live=ref.deref();if(!live)owners.delete(ref);else{count+=live.entries.size;bytes+=live.retained;}}
  }
+ has(id:string):boolean { return this.entries.has(id); }
+ stats():{count:number;bytes:number} { return {count:this.entries.size,bytes:this.retained}; }
  set(id:string,estimate:number):void {
   const previous=this.entries.get(id)??0;
   // Do not release estimated in-flight/deferred copies just because their
@@ -36,5 +39,16 @@ export class AuthorityAdmission {
    ||count+Number(fresh)>ISOLATE_COUNT||bytes+additional>ISOLATE_BYTES)throw new DeliveryAdmissionError();
   this.entries.set(id,estimate);this.retained+=additional;
   count+=Number(fresh);bytes+=additional;owners.add(this.owner);
+ }
+ /** Releases a confirmed-terminal, quiescent connection's authority charge. */
+ release(id:string):boolean {
+  const previous=this.entries.get(id);
+  if(previous===undefined)return false;
+  this.entries.delete(id);
+  this.retained-=previous;
+  count=Math.max(0,count-1);
+  bytes=Math.max(0,bytes-previous);
+  if(this.entries.size===0)owners.delete(this.owner);
+  return true;
  }
 }

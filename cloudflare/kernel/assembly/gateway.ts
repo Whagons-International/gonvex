@@ -246,6 +246,15 @@ export function assemblyPorts(env: AssemblyGatewayEnv): Ports {
       serviceCall: (grant, call) => tenant(grant.route).serviceCall(grant, call),
       presenceLeave: (route, id, host, previous) => tenant(route).presenceLeave(id, host, previous ?? null),
       connectionReset: (route, id, epoch) => tenant(route).connectionReset(id, epoch),
+      // 0065/0069: terminal release with rollout-skew fallback to connectionReset when tenant lacks it.
+      connectionRelease: async (route, id, epoch) => {
+        try {
+          await tenant(route).connectionRelease(id, epoch);
+        } catch (error) {
+          if (!missingMethod(error, "connectionRelease")) throw error;
+          await tenant(route).connectionReset(id, epoch);
+        }
+      },
     },
     telemetry: controlTelemetryPort(control),
   };
