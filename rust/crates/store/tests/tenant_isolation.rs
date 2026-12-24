@@ -489,6 +489,15 @@ async fn tenant_database_is_the_final_membership_authority() {
         .renew_action(&tenant_session.route, &claimed.id, claimed.attempts + 1)
         .await
         .unwrap());
+    assert!(!control
+        .park_action(
+            &tenant_session.route,
+            &claimed.id,
+            claimed.attempts + 1,
+            "wrong lease",
+        )
+        .await
+        .unwrap());
     assert!(control
         .renew_action(&tenant_session.route, &claimed.id, claimed.attempts)
         .await
