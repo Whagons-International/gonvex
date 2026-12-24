@@ -1419,8 +1419,34 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// Releases a failed delivery; it becomes due again after `attempts`
-    /// seconds (clamped to 1–10).
+    /// Keep the payload and provenance for operator recovery without redelivering.
+    /// Existing tenant schemas only accept pending and processing. Use the last
+    /// millisecond of year 9999, representable by SQLite and the export format.
+    /// A stale delivery must never park a newer lease.
+    pub async fn park_action(
+        &self,
+        route: &TenantRoute,
+        action_id: &str,
+        attempts: i32,
+        error: &str,
+    ) -> Result<bool, DatabaseError> {
+        let pool = self.pools.pool(&route.database_url).await?;
+        let _admission = self.pools.admit(&route.database_url).await?;
+        let result = sqlx::query(
+            r#"UPDATE _gonvex_action_outbox
+               SET status = 'pending', locked_at = NULL,
+                   available_at = 253402300799999, last_error = $3
+               WHERE id = $1 AND status = 'processing' AND attempts = $2"#,
+        )
+        .bind(action_id)
+        .bind(attempts)
+        .bind(error)
+        .execute(&pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Releases a failed delivery using the exponential retry delay.
     pub async fn retry_action(
         &self,
         route: &TenantRoute,

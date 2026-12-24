@@ -800,6 +800,9 @@ fn module_error(module_id: &str, function: &str, err: ModuleError) -> WireError 
         ModuleError::InvalidResult(message) => {
             WireError::new(codes::INVALID_RESULT, format!("{where_}: {message}"))
         }
+        ModuleError::FetchOriginDenied => {
+            WireError::new(codes::FETCH_ORIGIN_DENIED, format!("{where_}: {err}"))
+        }
         ModuleError::Execution(message) => {
             WireError::new(codes::EXECUTION_FAILED, format!("{where_}: {message}"))
         }

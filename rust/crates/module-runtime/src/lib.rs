@@ -538,6 +538,8 @@ pub enum ModuleError {
     InvalidArguments(String),
     #[error("module result is invalid: {0}")]
     InvalidResult(String),
+    #[error("fetch origin is not declared for this Action")]
+    FetchOriginDenied,
     #[error("module execution failed: {0}")]
     Execution(String),
 }
