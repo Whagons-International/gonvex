@@ -96,7 +96,11 @@ test("standard Actions are capability-empty unless explicitly declared", () => {
 });
 
 test("capability declarations reject ambient network and secret access", () => {
+  assert.deepEqual(action({ capabilities: { networkOrigins: ["https://*"] } }).options.capabilities.networkOrigins, ["https://*"]);
   assert.throws(() => action({ capabilities: { networkOrigins: ["https://api.openai.com/v1"] } }), /exact HTTP\(S\) origin/);
+  assert.throws(() => action({ capabilities: { networkOrigins: ["http://*"] } }), /exact HTTP\(S\) origin/);
+  assert.throws(() => action({ capabilities: { networkOrigins: ["https://*.example.com"] } }), /exact HTTP\(S\) origin/);
+  assert.throws(() => action({ capabilities: { networkOrigins: ["https://*:8443"] } }), /exact HTTP\(S\) origin/);
   assert.throws(() => action({ capabilities: { secrets: ["openai-key"] } }), /uppercase environment names/);
   assert.throws(() => action({ capabilities: { tools: { search: { kind: "query", function: "tasks.search" } } } }), /profile "agent"/);
   assert.throws(() => action({ capabilities: { sandbox: {} } }), /sandbox requires profile "agent"/);

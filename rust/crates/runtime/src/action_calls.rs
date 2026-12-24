@@ -1,12 +1,15 @@
 //! Capability-scoped Action host operations.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use gonvex_module_host::protocol::HostCallFrame;
+use gonvex_module_runtime::{is_public_ip, AllowedNetworkOrigins};
 use gonvex_store::TenantSession;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::{Attempt, Policy};
 use serde::Deserialize;
 use serde_json::Value;
@@ -395,12 +398,9 @@ impl ActionHostCalls {
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err("fetch only supports absolute http and https URLs".to_owned());
         }
-        let allowed = network_origins
-            .iter()
-            .map(|origin| origin.trim().to_owned())
-            .collect::<BTreeSet<_>>();
+        let allowed = AllowedNetworkOrigins::from_declared(&network_origins);
         let requested_origin = origin(&parsed)?;
-        if !allowed.contains(&requested_origin) {
+        if !allowed.permits_url(&parsed) {
             return Err(format!(
                 "fetch origin {requested_origin:?} is not declared for this Action"
             ));
@@ -412,15 +412,17 @@ impl ActionHostCalls {
             .as_millis() as u64;
         let timeout = action_fetch_timeout(deadline_unix_ms, now_unix_ms)?;
         let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(30));
+        if allowed.allows_any_https() {
+            builder = builder.dns_resolver(Arc::new(WildcardPublicDnsResolver {
+                exact_hosts: allowed.exact_hosts().clone(),
+            }));
+        }
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
         let client = builder
             .redirect(Policy::custom(move |attempt: Attempt<'_>| {
-                let permitted = origin(attempt.url())
-                    .map(|origin| redirect_allowed.contains(&origin))
-                    .unwrap_or(false);
-                if permitted {
+                if redirect_allowed.permits_url(attempt.url()) {
                     attempt.follow()
                 } else {
                     attempt.error("redirect origin is not declared for this Action")
@@ -648,6 +650,45 @@ fn origin(url: &Url) -> Result<String, String> {
     Ok(format!("{}://{host}{port}", url.scheme()))
 }
 
+struct WildcardPublicDnsResolver {
+    exact_hosts: BTreeSet<String>,
+}
+
+fn filter_wildcard_resolved_addrs(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, &'static str> {
+    if addrs.is_empty() {
+        return Err("wildcard https host resolved to no addresses");
+    }
+    if !addrs.iter().all(|addr| is_public_ip(addr.ip())) {
+        return Err("wildcard https host resolved to a non-public IP address");
+    }
+    Ok(addrs)
+}
+
+impl Resolve for WildcardPublicDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let exact_declared = self.exact_hosts.contains(&host.to_ascii_lowercase());
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+                .collect();
+            if exact_declared {
+                return Ok(Box::new(addrs.into_iter()) as Addrs);
+            }
+            let public_addrs = filter_wildcard_resolved_addrs(addrs).map_err(
+                |message| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        message,
+                    ))
+                },
+            )?;
+            Ok(Box::new(public_addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
 #[cfg(test)]
 mod fetch_tests {
     use super::*;
@@ -852,5 +893,108 @@ mod fetch_tests {
         );
         assert!(action_fetch_timeout(Some(1_000), 1_000).is_err());
         assert!(action_fetch_timeout(Some(999), 1_000).is_err());
+    }
+
+    #[tokio::test]
+    async fn wildcard_https_fetch_rejects_http_private_and_malformed_urls() {
+        let bodies = OpenFetchBodies::default();
+        for url in [
+            "http://example.com/article",
+            "https://127.0.0.1/admin",
+            "https://localhost/admin",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/admin",
+            "https://10.0.0.1/internal",
+            "https://user:pass@example.com/path",
+            "https://*",
+        ] {
+            let err = ActionHostCalls::fetch(
+                serde_json::json!({ "url": url }),
+                vec!["https://*".to_owned()],
+                None,
+                bodies.clone(),
+            )
+            .await
+            .expect_err(&format!("expected {url} to be rejected"));
+            assert!(
+                err.contains("is not declared for this Action"),
+                "unexpected error for {url}: {err}"
+            );
+        }
+
+        for malformed in ["", "not-a-url", "/relative/path", "file:///etc/passwd"] {
+            let err = ActionHostCalls::fetch(
+                serde_json::json!({ "url": malformed }),
+                vec!["https://*".to_owned()],
+                None,
+                bodies.clone(),
+            )
+            .await
+            .expect_err(&format!("expected {malformed} to be rejected"));
+            assert!(
+                err.contains("fetch only supports absolute http and https URLs"),
+                "unexpected error for {malformed}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wildcard_https_blocks_http_downgrade_and_private_redirects() {
+        for (location, label) in [
+            ("http://example.com/downgrade", "http downgrade"),
+            (
+                "https://169.254.169.254/latest/meta-data/",
+                "metadata private IP",
+            ),
+            ("https://localhost/internal", "localhost"),
+        ] {
+            let head: &'static str = Box::leak(
+                format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                    .into_boxed_str(),
+            );
+            let (origin, server) =
+                serve_once(head, vec![], Arc::new(tokio::sync::Notify::new())).await;
+            let bodies = OpenFetchBodies::default();
+            let err = ActionHostCalls::fetch(
+                serde_json::json!({ "url": format!("{origin}/start") }),
+                vec![origin.clone(), "https://*".to_owned()],
+                None,
+                bodies,
+            )
+            .await
+            .expect_err(&format!("expected {label} redirect to be blocked"));
+            assert!(
+                err.contains("error following redirect")
+                    || err.contains("redirect origin is not declared for this Action"),
+                "unexpected redirect error for {label}: {err}"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn wildcard_dns_resolver_rejects_non_public_addresses() {
+        assert!(filter_wildcard_resolved_addrs(vec![
+            "93.184.216.34:443".parse().unwrap(),
+            "[2606:4700:4700::1111]:443".parse().unwrap(),
+        ])
+        .is_ok());
+
+        for bad in [
+            vec![],
+            vec!["127.0.0.1:443".parse().unwrap()],
+            vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            ],
+            vec!["169.254.169.254:443".parse().unwrap()],
+            vec!["[::1]:443".parse().unwrap()],
+            vec!["[::ffff:127.0.0.1]:443".parse().unwrap()],
+        ] {
+            assert!(
+                filter_wildcard_resolved_addrs(bad.clone()).is_err(),
+                "expected {bad:?} to be rejected by wildcard DNS filter"
+            );
+        }
     }
 }

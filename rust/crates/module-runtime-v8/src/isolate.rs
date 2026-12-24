@@ -19,8 +19,8 @@ use deno_core::{
     extension, op2, v8, JsRuntime, ModuleSpecifier, OpState, PollEventLoopOptions, RuntimeOptions,
 };
 use gonvex_module_runtime::{
-    Capabilities, FunctionContract, FunctionKind, HostCall, HostError, HostResponse, InlineHost,
-    Invocation, InvocationResult, ModuleError,
+    AllowedNetworkOrigins, Capabilities, FunctionContract, FunctionKind, HostCall, HostError,
+    HostResponse, InlineHost, Invocation, InvocationResult, ModuleError,
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -595,7 +595,7 @@ struct InvocationSlot {
 
 struct ActiveCall {
     kind: FunctionKind,
-    network_origins: Option<BTreeSet<String>>,
+    network_origins: Option<AllowedNetworkOrigins>,
     capabilities: Capabilities,
     action_tools: BTreeSet<String>,
     host: mpsc::UnboundedSender<HostRequest>,
@@ -652,20 +652,16 @@ async fn host_call(state: Rc<RefCell<OpState>>, request: String) -> HostCallOutc
             return HostCallOutcome::denied(message);
         }
         if let (HostCall::Fetch { request }, Some(allowed)) = (&call, &active.network_origins) {
-            let origin = serde_json::from_slice::<serde_json::Value>(request)
+            let permitted = serde_json::from_slice::<serde_json::Value>(request)
                 .ok()
                 .and_then(|value| {
                     value
                         .get("url")
                         .and_then(serde_json::Value::as_str)
-                        .and_then(|raw| url::Url::parse(raw).ok())
+                        .map(|raw| allowed.permits_raw_url(raw))
                 })
-                .filter(|url| matches!(url.scheme(), "http" | "https"))
-                .map(|url| url.origin().ascii_serialization());
-            if !origin
-                .as_ref()
-                .is_some_and(|origin| allowed.contains(origin))
-            {
+                .unwrap_or(false);
+            if !permitted {
                 let message = "fetch origin is not declared for this Action".to_owned();
                 active
                     .violation
@@ -1291,17 +1287,17 @@ impl ModuleIsolate {
                 kind: spec.contract.kind.clone(),
                 network_origins: spec.contract.metadata.get("actionCapabilities").map(
                     |capabilities| {
-                        capabilities
+                        let origins = capabilities
                             .get("networkOrigins")
                             .and_then(serde_json::Value::as_array)
                             .map(|origins| {
                                 origins
                                     .iter()
                                     .filter_map(serde_json::Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
+                                    .collect::<Vec<_>>()
                             })
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        AllowedNetworkOrigins::from_declared(origins)
                     },
                 ),
                 capabilities: spec.capabilities,
