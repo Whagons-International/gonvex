@@ -4598,28 +4598,38 @@ async fn check_member_password_reset_eligibility(
         .trim()
         .to_ascii_lowercase();
 
+    // Never allow a tenant admin to reset an existing account without a
+    // non-empty Control Plane email: owner/developer and foreign invitation
+    // checks match by email, so empty/whitespace email must fail closed.
+    if account_email.is_empty() {
+        control_tx.commit().await?;
+        return Ok(PasswordResetEligibility {
+            eligible: false,
+            reason: Some("account_recovery_required"),
+            existing_account: true,
+            target_account_id: target_account,
+            account_email,
+        });
+    }
+
     // Never allow a tenant admin to reset a project owner, developer, or
     // pending project developer invitation.
-    let privileged_account: bool = if account_email.is_empty() {
-        false
-    } else {
-        sqlx::query_scalar(
-            r#"SELECT
-                 EXISTS(SELECT 1 FROM gonvex_runtime_projects project
-                        WHERE project.id=$1 AND project.owner_email<>''
-                          AND lower(project.owner_email)=$2)
-                 OR EXISTS(SELECT 1 FROM gonvex_project_members developer
-                           WHERE developer.project_id=$1 AND lower(developer.email)=$2)
-                 OR EXISTS(SELECT 1 FROM gonvex_project_invitations inv
-                           WHERE inv.project_id=$1 AND lower(inv.email)=$2
-                             AND inv.accepted_at IS NULL AND inv.expires_at > $3)"#,
-        )
-        .bind(project_id)
-        .bind(&account_email)
-        .bind(now_ms)
-        .fetch_one(&mut **control_tx.transaction())
-        .await?
-    };
+    let privileged_account: bool = sqlx::query_scalar(
+        r#"SELECT
+             EXISTS(SELECT 1 FROM gonvex_runtime_projects project
+                    WHERE project.id=$1 AND project.owner_email<>''
+                      AND lower(project.owner_email)=$2)
+             OR EXISTS(SELECT 1 FROM gonvex_project_members developer
+                       WHERE developer.project_id=$1 AND lower(developer.email)=$2)
+             OR EXISTS(SELECT 1 FROM gonvex_project_invitations inv
+                       WHERE inv.project_id=$1 AND lower(inv.email)=$2
+                         AND inv.accepted_at IS NULL AND inv.expires_at > $3)"#,
+    )
+    .bind(project_id)
+    .bind(&account_email)
+    .bind(now_ms)
+    .fetch_one(&mut **control_tx.transaction())
+    .await?;
     if privileged_account {
         control_tx.commit().await?;
         return Ok(PasswordResetEligibility {
