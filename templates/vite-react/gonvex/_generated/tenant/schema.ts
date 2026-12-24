@@ -3,39 +3,10 @@
 export const schema = {
   scope: "tenant",
   tables: {
-    messages: {
-      columns: {
-        author: {
-          nullable: false,
-          primaryKey: false,
-          type: "string",
-        },
-        body: {
-          nullable: false,
-          primaryKey: false,
-          type: "string",
-        },
-        created_at: {
-          nullable: false,
-          primaryKey: false,
-          type: "time",
-        },
-        id: {
-          nullable: false,
-          primaryKey: true,
-          type: "id",
-        },
-      },
-      indexes: {
-        by_created_at: {
-          columns: ["created_at"],
-          unique: false,
-        },
-      },
-    },
   },
 } as const;
 
+export const tenant = schema;
 export const tables = schema.tables;
 
 export type TableName = keyof typeof tables;

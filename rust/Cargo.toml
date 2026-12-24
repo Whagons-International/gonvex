@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/admin-cli",
+  "crates/protocol",
+  "crates/store",
+  "crates/profiler",
+  "crates/runtime",
+  "crates/websocket",
+  "crates/module-runtime",
+  "crates/module-runtime-v8",
+  "crates/module-host",
+  "crates/server",
+  "crates/sandbox-worker",
+]
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+# deno_core moves its op, module, and event-loop APIs between minor releases,
+# so the V8 adapter tracks one version deliberately instead of floating.
+deno_core = "0.320"
+base64 = "0.22"
+axum = { version = "0.8", features = ["ws"] }
+async-trait = "0.1"
+aes-gcm = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+cron = "0.15"
+futures-util = "0.3"
+hmac = "0.12"
+ipnet = "2"
+libc = "0.2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+ryu-js = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "regexp", "json", "chrono", "uuid", "bigdecimal"] }
+bigdecimal = "0.4"
+calamine = "0.36.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+rand = "0.8"
+pbkdf2 = "0.12"
+subtle = "2"
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+url = "2"
+thiserror = "2"
+deno_ast = { version = "0.53.3", features = ["transpiling"] }
+duckdb = { version = "=1.4.1", features = ["bundled"] }
+tokio = { version = "1", features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# The runtime binary is CPU-bound on JSON, SQL and protocol work. Cross-crate
+# inlining (thin LTO, fewer codegen units) targets CPU per request; the
+# measured effect is recorded in docs/performance/sqlite-capacity.md.
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Local capacity runs: release code generation, with debug assertions kept so
+# the test-only auth-emulator guard stays available. Never deploy this profile.
+[profile.local-load]
+inherits = "release"
+debug-assertions = true
+
+# serde_json with `preserve_order` (enabled by deno_core) stores every JSON
+# object in an IndexMap with std SipHash, ~7 % of runtime CPU at 1,000 users.
+# The vendored copy only swaps the map's hasher for foldhash; see
+# docs/performance/fast-hash.md. Drop this patch when upgrading serde_json
+# (re-apply the 4-line change in vendor/serde_json/src/map.rs).
+[patch.crates-io]
+serde_json = { path = "vendor/serde_json" }
+

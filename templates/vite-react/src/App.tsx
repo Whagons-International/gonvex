@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../gonvex/_generated/api";
-import { useMutation, useQuery } from "../gonvex/_generated/react";
+import { useLiveQuery, useReducer } from "../gonvex/_generated/react";
 
 type Message = {
   id: string;
@@ -10,8 +10,8 @@ type Message = {
 };
 
 export default function App(props: { runtimeURL: string }) {
-  const messages = useQuery<Message[]>(api.messages.list, {}) ?? [];
-  const sendMessage = useMutation(api.messages.send);
+  const messages = useLiveQuery<Message[]>(api.messages.list, {}) ?? [];
+  const sendMessage = useReducer(api.messages.send);
   const [body, setBody] = useState("");
 
   async function submit() {
@@ -25,9 +25,9 @@ export default function App(props: { runtimeURL: string }) {
     <main className="shell">
       <section className="hero">
         <div className="status">Connected to {props.runtimeURL}</div>
-        <h1>Gonvex app code. Go backend. Realtime React.</h1>
+        <h1>Gonvex app code. TypeScript backend. Realtime React.</h1>
         <p>
-          Edit <code>gonvex/messages.go</code> or <code>gonvex/schema.go</code>. The CLI regenerates bindings and syncs safe schema changes to the runtime.
+          Edit <code>gonvex/messages.ts</code> or the versioned SQL migration in <code>migrations/</code>. The CLI regenerates bindings and applies migrations to the runtime.
         </p>
       </section>
 

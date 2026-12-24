@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { lazyReferenceRuntime, renderLazyReferences } from "./lazy-reference-bindings.js";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -9,101 +10,39 @@ import { dirname, join, relative, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-type FunctionKind = "query" | "mutation" | "action" | "http" | "internalMutation" | "liveGrid" | "sync";
+import {
+  buildModuleArtifact,
+  detectProjectLanguage,
+  moduleManifestFunctions,
+  moduleSourceFiles,
+  isModuleSchema,
+  type ProjectLanguage,
+} from "./module-artifact.js";
+import { renderFunctionCatalog, type FunctionCatalogFormat } from "./function-catalog.js";
+import { localBindings, projectLocalSchema } from "./local-bindings.js";
+import { reportSchemaAdvisories, schemaReport } from './schema-check.js';
+import {
+  analyzeLocalReducerDependencies,
+  formatLocalDependencyViolations,
+  localDependencyTables,
+  localDependencyViolations,
+} from "./local-dependencies.js";
+import type {
+  FunctionEntry,
+  JsonValue,
+  Manifest,
+  ModuleSchema,
+  SchemaDefinition,
+  Table,
+} from "./manifest-types.js";
 
-type FunctionEntry = {
-  kind: FunctionKind;
-  handler: string;
-  file: string;
-  accountScoped?: boolean;
-  dependencies?: FunctionDependencies;
-  sync?: SyncDefinition;
-};
+export type * from "./manifest-types.js";
+export type { ProjectLanguage } from "./module-artifact.js";
+export * from "./function-catalog.js";
 
-type SyncDefinition = {
-  table: string;
-  key: string;
-  columns: string[];
-  equalFilters?: Record<string, string>;
-  excludeWhenSet?: string[];
-  visibilityTables?: string[];
-  orderBy?: string;
-  orderDirection?: "asc" | "desc";
-  mode?: "eager" | "progressive";
-  maxRows?: number;
-  maxBytes?: number;
-};
-
-type ReadDependency = {
-  table: string;
-  columns?: string[];
-  filters?: string[];
-  ordersBy?: string[];
-  windowed?: boolean;
-  predicate?: string;
-};
-
-type WriteDependency = {
-  table: string;
-  columns?: string[];
-};
-
-type FunctionDependencies = {
-  reads?: ReadDependency[];
-  writes?: WriteDependency[];
-  readsEphemeral?: boolean;
-  writesEphemeral?: boolean;
-  shareByPermissions?: boolean;
-	shareByVisibility?: string;
-	shareResultFrom?: string;
-	shareResultField?: string;
-	optimisticMutation?: OptimisticMutationDefinition;
-	optimisticProjection?: OptimisticProjectionDefinition;
-};
-
-type OptimisticMutationDefinition = {
-  entity: string;
-  rowIdPath: string[];
-  fieldsPath: string[];
-};
-
-type OptimisticProjectionDefinition = {
-  entity: string;
-  key: string;
-  resultPath: string[];
-};
-
-type Column = {
-  type: string;
-  nullable: boolean;
-  primaryKey: boolean;
-};
-
-type Table = {
-  columns: Record<string, Column>;
-  indexes: Record<string, { columns: string[]; unique: boolean; kind?: string }>;
-};
-
-type SchemaDefinition = {
-  tables: Record<string, Table>;
-  landlordTables: Record<string, Table>;
-  tenantTables: Record<string, Table>;
-};
-
-type Manifest = {
-  project: string;
-  generatedAt: string;
-  functions: Record<string, FunctionEntry>;
-  schema: SchemaDefinition;
-  bundle?: SourceBundle;
-};
-
-type SourceBundle = {
-  hash: string;
-  modulePath: string;
-  packageName: string;
-  goVersion?: string;
-  files: Record<string, string>;
+type BackendSources = {
+  moduleFiles: string[];
+  config: ProjectConfig;
 };
 
 type Settings = {
@@ -118,6 +57,32 @@ type ProjectConfig = {
   backendDir?: string;
   generatedDir?: string;
   tenantMode?: string;
+  /** Gonvex v2 accepts only "typescript". */
+  language?: string;
+  module?: {
+    /** Project-relative module entrypoint. */
+    entrypoint?: string;
+    /** Project-relative ESM output path under gonvex/_build. */
+    bundle?: string;
+    /**
+     * Also emit a Query/Reducer-only bundle (`reducerBundle`) so hosts can run
+     * Queries and Reducers without loading Action-only code. Actions keep
+     * running from the complete bundle. Default false.
+     */
+    split?: boolean;
+    /**
+     * Project-relative tsconfig whose compiler options (paths, module
+     * resolution) apply to the backend. Used by the local Reducer dependency
+     * analysis; defaults to gonvex/tsconfig.json, then tsconfig.json.
+     */
+    tsconfig?: string;
+    /**
+     * How codegen treats a locally executing Reducer that touches data the
+     * device cannot hold. "error" (default) fails the build; "warn" prints the
+     * report and continues, for projects still migrating.
+     */
+    localDependencyCheck?: "error" | "warn";
+  };
   auth?: {
     providers?: {
       google?: {
@@ -146,7 +111,7 @@ type ProjectGoogleAuth = {
   databaseMode?: string;
 };
 
-type AppAuthUser = {
+type AppAuthAccount = {
   id: string;
   email?: string;
   name?: string;
@@ -305,6 +270,17 @@ export async function main(argv = process.argv.slice(2)) {
     await runCodegen(argv.slice(1));
     return;
   }
+  if (command === 'schema') {
+    if(argv[1]!=='check')throw new Error('Usage: gonvex schema check [--project <path>] [--base <git-ref>] [--json]');
+    const report=await schemaReport(resolve(valueFor(argv,'--project')??'.'),valueFor(argv,'--base'));
+    const {inspection:_,...output}=report;
+    console.log(JSON.stringify(output,null,2));
+    return;
+  }
+  if (command === "functions") {
+    await runFunctions(argv.slice(1));
+    return;
+  }
   if (command === "init") {
     await runInit(argv.slice(1));
     return;
@@ -344,6 +320,42 @@ export async function main(argv = process.argv.slice(2)) {
 
   printHelp();
   throw new Error(`unknown command ${command}`);
+}
+
+async function runFunctions(argv: string[]) {
+  const action = argv[0];
+  if (!action || !["emit", "check"].includes(action)) {
+    throw new Error("usage: gonvex functions <emit|check> [--format ndjson|typescript] [--output FILE] [--project PATH]");
+  }
+  const root = resolve(valueFor(argv, "--project") ?? ".");
+  const sources = await collectBackendSources(root);
+  const settings = await loadSettings(root, {});
+  const manifest = await buildManifest(root, sources, settings.projectID);
+  const targets: Array<{ format: FunctionCatalogFormat; output: string }> = action === "check"
+    ? [
+      { format: "ndjson", output: resolve(root, "agent-api.ndjson") },
+      { format: "typescript", output: resolve(root, "agent-api.d.ts") },
+    ]
+    : [{
+      format: normalizeCatalogFormat(valueFor(argv, "--format") ?? "ndjson"),
+      output: resolve(root, valueFor(argv, "--output") ?? (valueFor(argv, "--format") === "typescript" ? "agent-api.d.ts" : "agent-api.ndjson")),
+    }];
+  for (const target of targets) {
+    const expected = renderFunctionCatalog(manifest.module, target.format);
+    if (action === "check") {
+      const actual = await readFile(target.output, "utf8").catch(() => "");
+      if (actual !== expected) throw new Error(`${relative(root, target.output)} is stale; run gonvex functions emit --format ${target.format} --output ${relative(root, target.output)}`);
+      continue;
+    }
+    await mkdir(dirname(target.output), { recursive: true });
+    await writeFile(target.output, expected);
+    console.log(`[gonvex] wrote ${relative(root, target.output)} for artifact ${manifest.module.hash}`);
+  }
+}
+
+function normalizeCatalogFormat(value: string): FunctionCatalogFormat {
+  if (value === "ndjson" || value === "typescript") return value;
+  throw new Error("--format must be ndjson or typescript");
 }
 
 export async function runCreate(argv: string[]) {
@@ -684,10 +696,14 @@ async function runCodegen(argv: string[]) {
   });
   const backendDir = join(projectRoot, "gonvex");
   await mkdir(backendDir, { recursive: true });
-  const files = await goFiles(backendDir);
-  const manifest = await buildManifest(projectRoot, files, settings.projectID);
+  const sources = await collectBackendSources(projectRoot);
+  const manifest = await buildManifest(projectRoot, sources, settings.projectID);
   await writeBindings(projectRoot, manifest);
-  console.log(`[gonvex] generated ${Object.keys(manifest.functions).length} function binding(s) without runtime sync`);
+  console.log(`[gonvex] generated ${Object.keys(manifest.functions).length} TypeScript function binding(s)`);
+  if (manifest.module) {
+    const fileCount = Object.keys(manifest.module.files).length;
+    console.log(`[gonvex] built ${manifest.module.language} module artifact ${manifest.module.hash.slice(0, 12)} from ${fileCount} file(s)`);
+  }
 }
 
 async function runEnv(argv: string[]) {
@@ -774,7 +790,7 @@ async function runEnv(argv: string[]) {
 }
 
 export async function runAuth(argv: string[]) {
-  const optionsWithValues = ["--project", "--runtime-url", "--project-id", "--key", "--origin", "--callback-path", "--signup-mode", "--tenant", "--email", "--owner", "--role", "--user"];
+  const optionsWithValues = ["--project", "--runtime-url", "--project-id", "--key", "--origin", "--callback-path", "--signup-mode", "--tenant", "--email", "--owner", "--role", "--member", "--account", "--mode", "--firebase-project-id", "--firebase-tenant-id", "--issuer", "--audience", "--jwks-url", "--admin-credentials-file"];
   const positional = positionalArgs(argv, optionsWithValues);
   const action = positional[0];
   if (!action || action === "help") {
@@ -789,6 +805,45 @@ export async function runAuth(argv: string[]) {
   });
   if (!settings.key) throw new Error("GONVEX_PROJECT_KEY is required for project auth commands");
   const endpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/google`;
+
+  if (action === "configure") {
+    const provider = positional[1];
+    if (provider !== "firebase" && provider !== "external-oidc") {
+      throw new Error("usage: gonvex auth configure firebase|external-oidc [options]");
+    }
+    const providerEndpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/providers/${provider}`;
+    const firebaseProjectId = valueFor(argv, "--firebase-project-id") ?? "";
+    if (provider === "firebase" && !firebaseProjectId) throw new Error("--firebase-project-id is required");
+    const issuer = valueFor(argv, "--issuer") ?? "";
+    const audience = valueFor(argv, "--audience") ?? "";
+    const jwksUrl = valueFor(argv, "--jwks-url") ?? "";
+    if (provider === "external-oidc" && (!issuer || !audience || !jwksUrl)) {
+      throw new Error("external-oidc requires --issuer, --audience, and --jwks-url");
+    }
+    let adminCredentials = "";
+    const credentialsFile = valueFor(argv, "--admin-credentials-file");
+    if (credentialsFile) {
+      adminCredentials = await readFile(resolve(projectRoot, credentialsFile), "utf8");
+      if (Buffer.byteLength(adminCredentials) > 1 << 20) throw new Error("admin credentials file exceeds 1 MiB");
+    }
+    await runtimeJSON(await fetch(providerEndpoint, {
+      method: "PUT",
+      headers: { ...projectAuthHeaders(settings), "content-type": "application/json" },
+      body: JSON.stringify({
+        authMode: valueFor(argv, "--mode") ?? provider,
+        enabled: true,
+        signupMode: normalizeAuthSignupMode(valueFor(argv, "--signup-mode") ?? "inviteOnly"),
+        ...(firebaseProjectId ? { firebaseProjectId } : {}),
+        ...(valueFor(argv, "--firebase-tenant-id") ? { firebaseTenantId: valueFor(argv, "--firebase-tenant-id") } : {}),
+        ...(issuer ? { issuer } : {}),
+        ...(audience ? { audience } : {}),
+        ...(jwksUrl ? { jwksUrl } : {}),
+        ...(adminCredentials ? { adminCredentials } : {}),
+      }),
+    }));
+    console.log(`[gonvex] configured ${provider} authentication for ${settings.projectID}`);
+    return;
+  }
 
   if (action === "add" || action === "enable") {
     const provider = positional[1];
@@ -844,6 +899,14 @@ export async function runAuth(argv: string[]) {
     return;
   }
 
+  if (action === "status" && (positional[1] === "firebase" || positional[1] === "external-oidc")) {
+    const provider = positional[1]!;
+    const providerEndpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/providers/${provider}`;
+    const configured = await runtimeJSON<Record<string, unknown>>(await fetch(providerEndpoint, { headers: projectAuthHeaders(settings) }));
+    console.log(JSON.stringify(configured, null, 2));
+    return;
+  }
+
   if (action === "status") {
     const configured = await runtimeJSON<ProjectGoogleAuth>(await fetch(endpoint, { headers: projectAuthHeaders(settings) }));
     if (argv.includes("--json")) {
@@ -884,20 +947,20 @@ export async function runAuth(argv: string[]) {
     return;
   }
 
-  if (action === "users" || action === "accounts") {
-    const usersEndpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/users`;
-    const payload = await runtimeJSON<{ users?: AppAuthUser[] }>(await fetch(usersEndpoint, { headers: projectAuthHeaders(settings) }));
-    const users = payload.users ?? [];
+  if (action === "accounts") {
+    const accountsEndpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/accounts`;
+    const payload = await runtimeJSON<{ accounts?: AppAuthAccount[] }>(await fetch(accountsEndpoint, { headers: projectAuthHeaders(settings) }));
+    const accounts = payload.accounts ?? [];
     if (argv.includes("--json")) {
-      console.log(JSON.stringify(users, null, 2));
+      console.log(JSON.stringify(accounts, null, 2));
       return;
     }
-    if (users.length === 0) {
+    if (accounts.length === 0) {
       console.log(`[gonvex] no app accounts for ${settings.projectID}`);
       return;
     }
-    for (const user of users) {
-      console.log(`${user.id}\t${user.email ?? ""}\t${user.name ?? ""}\t${user.provider}`);
+    for (const account of accounts) {
+      console.log(`${account.id}\t${account.email ?? ""}\t${account.name ?? ""}\t${account.provider}`);
     }
     return;
   }
@@ -935,14 +998,14 @@ export async function runAuth(argv: string[]) {
     if (!tenant) throw new Error("--tenant is required for membership commands");
     const membershipEndpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/memberships?tenant=${encodeURIComponent(tenant)}`;
     if (operation === "list" || operation === "ls") {
-      const payload = await runtimeJSON<{ members?: Array<{ userId: string; email: string; name: string; role: string }>; invitations?: Array<{ email: string; role: string; expiresAt?: string }> }>(
+      const payload = await runtimeJSON<{ members?: Array<{ memberId: string; email: string; name: string; role: string }>; invitations?: Array<{ email: string; role: string; expiresAt?: string }> }>(
         await fetch(membershipEndpoint, { headers: projectAuthHeaders(settings) }),
       );
       if (argv.includes("--json")) {
         console.log(JSON.stringify(payload, null, 2));
         return;
       }
-      for (const member of payload.members ?? []) console.log(`${member.userId}\t${member.email}\t${member.role}\t${member.name}`);
+      for (const member of payload.members ?? []) console.log(`${member.memberId}\t${member.email}\t${member.role}\t${member.name}`);
       for (const invitation of payload.invitations ?? []) console.log(`invited\t${invitation.email}\t${invitation.role}\t${invitation.expiresAt ?? ""}`);
       return;
     }
@@ -958,40 +1021,40 @@ export async function runAuth(argv: string[]) {
       return;
     }
     if (operation === "remove" || operation === "rm") {
-      const user = valueFor(argv, "--user");
+      const member = valueFor(argv, "--member");
       const email = valueFor(argv, "--email");
-      if (!user && !email) throw new Error("--user is required to remove a member, or --email to revoke an invitation");
-      const target = user ? `user=${encodeURIComponent(user)}` : `email=${encodeURIComponent(email!)}`;
+      if (!member && !email) throw new Error("--member is required to remove a member, or --email to revoke an invitation");
+      const target = member ? `member=${encodeURIComponent(member)}` : `email=${encodeURIComponent(email!)}`;
       await runtimeJSON(await fetch(`${membershipEndpoint}&${target}`, {
         method: "DELETE", headers: projectAuthHeaders(settings),
       }));
-      console.log(user
-        ? `[gonvex] removed ${user} from tenant ${tenant}`
+      console.log(member
+        ? `[gonvex] removed ${member} from tenant ${tenant}`
         : `[gonvex] revoked the invitation for ${email} from tenant ${tenant}`);
       return;
     }
     throw new Error(`unknown auth memberships command ${operation}`);
   }
 
-  if (action === "user") {
+  if (action === "account") {
     const operation = positional[1];
-    const user = valueFor(argv, "--user") ?? positional[2];
-    if (!operation || !user) throw new Error("usage: gonvex auth user <disable|enable|delete> <user-id>");
-    const userEndpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/users/${encodeURIComponent(user)}`;
+    const account = valueFor(argv, "--account") ?? positional[2];
+    if (!operation || !account) throw new Error("usage: gonvex auth account <disable|enable|delete> <account-id>");
+    const accountEndpoint = `${settings.runtimeURL}/dev/projects/${encodeURIComponent(settings.projectID)}/auth/accounts/${encodeURIComponent(account)}`;
     if (operation === "disable" || operation === "enable") {
-      await runtimeJSON(await fetch(userEndpoint, {
+      await runtimeJSON(await fetch(accountEndpoint, {
         method: "PATCH", headers: { ...projectAuthHeaders(settings), "content-type": "application/json" },
         body: JSON.stringify({ disabled: operation === "disable" }),
       }));
-      console.log(`[gonvex] ${operation}d app account ${user}`);
+      console.log(`[gonvex] ${operation}d app account ${account}`);
       return;
     }
     if (operation === "delete" || operation === "remove") {
-      await runtimeJSON(await fetch(userEndpoint, { method: "DELETE", headers: projectAuthHeaders(settings) }));
-      console.log(`[gonvex] deleted app account ${user}`);
+      await runtimeJSON(await fetch(accountEndpoint, { method: "DELETE", headers: projectAuthHeaders(settings) }));
+      console.log(`[gonvex] deleted app account ${account}`);
       return;
     }
-    throw new Error(`unknown auth user command ${operation}`);
+    throw new Error(`unknown auth account command ${operation}`);
   }
 
   printAuthHelp();
@@ -1099,8 +1162,8 @@ async function wireViteReactGoogleAuth(root: string) {
   let app = await readFile(appPath, "utf8");
   if (main.includes('from "../gonvex/auth"') && app.includes("GoogleSignInButton")) return true;
   const providerImport = 'import { GonvexProvider } from "../gonvex/_generated/react";';
-  const reactImport = 'import { useMutation, useQuery } from "../gonvex/_generated/react";';
-  const appStart = 'export default function App(props: { runtimeURL: string }) {\n  const messages = useQuery<Message[]>(api.messages.list, {}) ?? [];';
+  const reactImport = 'import { useLiveQuery, useReducer } from "../gonvex/_generated/react";';
+  const appStart = 'export default function App(props: { runtimeURL: string }) {\n  const messages = useLiveQuery<Message[]>(api.messages.list, {}) ?? [];';
   if (!main.includes(providerImport) || !main.includes("<GonvexProvider client={gonvex}>") || !app.includes(reactImport) || !app.includes(appStart)) {
     return false;
   }
@@ -1121,9 +1184,9 @@ async function wireViteReactGoogleAuth(root: string) {
       "",
       "function AuthenticatedApp(props: { runtimeURL: string }) {",
       "  const auth = useGonvexAuth();",
-      '  const messages = useQuery<Message[]>(api.messages.list, {}) ?? [];',
+      '  const messages = useLiveQuery<Message[]>(api.messages.list, {}) ?? [];',
     ].join("\n"))
-    .replace('<div className="status">Connected to {props.runtimeURL}</div>', '<div className="status"><span>Connected to {props.runtimeURL} as {auth.user?.email}</span><GoogleSignInButton /></div>');
+    .replace('<div className="status">Connected to {props.runtimeURL}</div>', '<div className="status"><span>Connected to {props.runtimeURL} as {auth.account?.email}</span><GoogleSignInButton /></div>');
   await writeFile(mainPath, main);
   await writeFile(appPath, app);
   return true;
@@ -1139,10 +1202,16 @@ async function watchProject(root: string, settings: Settings, once: boolean, sig
   let lastRuntimeCheck = initialState?.lastRuntimeCheck ?? 0;
 
   while (!signal?.aborted) {
-    const files = await goFiles(backendDir);
+    const sources = await collectBackendSources(root);
     // Watch migrations too: editing or adding one must trigger a re-sync,
-    // otherwise a new migration sits unapplied until an unrelated .go edit.
-    const fingerprint = await filesFingerprint([...files, ...await migrationFiles(join(root, "migrations"))]);
+    // otherwise a new migration sits unapplied until an unrelated module edit.
+    // gonvex.json selects the TypeScript entrypoint and bundle destination. It
+    // belongs in the fingerprint, while gonvex/_build is excluded from source
+    // collection so writing the generated ESM cannot trigger a rebuild loop.
+    const configPath = join(root, "gonvex.json");
+    const fingerprintFiles = [...sources.moduleFiles, ...await migrationFiles(join(root, "migrations"))];
+    if (existsSync(configPath)) fingerprintFiles.push(configPath);
+    const fingerprint = await filesFingerprint(fingerprintFiles);
     const now = Date.now();
     const shouldBuild = fingerprint !== lastFingerprint;
     const shouldRetryRuntimeSync = !once && !lastSyncSucceeded && lastManifest !== null && now - lastSyncAttempt > runtimeSyncRetryMs;
@@ -1152,7 +1221,7 @@ async function watchProject(root: string, settings: Settings, once: boolean, sig
       lastFingerprint = fingerprint;
       let manifest: Manifest;
       if (shouldBuild) {
-        manifest = await buildManifest(root, files, settings.projectID);
+        manifest = await buildManifest(root, sources, settings.projectID);
       } else {
         manifest = lastManifest!;
       }
@@ -1165,17 +1234,19 @@ async function watchProject(root: string, settings: Settings, once: boolean, sig
       }
       lastSyncAttempt = now;
       try {
-        await syncRuntime(settings, manifest);
+        const observedSchema = await syncRuntime(settings, manifest);
+        if (observedSchema) {
+          manifest.schema = observedSchema;
+          lastManifest = manifest;
+          await writeBindings(root, manifest);
+        }
         lastSyncSucceeded = true;
         lastRuntimeCheck = now;
         console.log(`[gonvex] synced project ${settings.projectID || "(key-inferred)"} to ${settings.runtimeURL}`);
       } catch (error) {
         lastSyncSucceeded = false;
         const detail = error instanceof Error ? error.message : String(error);
-        const valkeyHint = isLocalRuntimeURL(settings.runtimeURL)
-          ? " Local runtimes require a reachable VALKEY_URL (or REDIS_URL), for example VALKEY_URL=redis://127.0.0.1:6380/0."
-          : "";
-        console.error(`[gonvex] runtime sync failed: ${detail}.${valkeyHint}`);
+        console.error(`[gonvex] runtime sync failed: ${detail}`);
       }
     } else if (shouldVerifyRuntimeState) {
       const manifest = lastManifest;
@@ -1185,7 +1256,12 @@ async function watchProject(root: string, settings: Settings, once: boolean, sig
         const inSync = await runtimeHasManifest(settings, manifest);
         if (!inSync) {
           lastSyncAttempt = now;
-          await syncRuntime(settings, manifest);
+          const observedSchema = await syncRuntime(settings, manifest);
+          if (observedSchema) {
+            manifest.schema = observedSchema;
+            lastManifest = manifest;
+            await writeBindings(root, manifest);
+          }
           lastSyncSucceeded = true;
           console.log(`[gonvex] runtime state was missing; re-synced project ${settings.projectID || "(key-inferred)"}`);
         }
@@ -1202,419 +1278,118 @@ async function watchProject(root: string, settings: Settings, once: boolean, sig
   return { lastFingerprint, lastManifest, lastSyncAttempt, lastSyncSucceeded, lastRuntimeCheck };
 }
 
-async function buildManifest(root: string, files: string[], projectID: string): Promise<Manifest> {
-  const functions: Record<string, FunctionEntry> = {};
-  const schema = emptySchemaDefinition();
-  let packageName = "app";
-  for (const file of files) {
-    Object.assign(functions, await parseRegistrations(root, file));
-    mergeSchemaDefinition(schema, await parseSchema(file));
-    if (packageName === "app") {
-      packageName = await detectPackageName(file);
-    }
-  }
-  const bundle = await buildSourceBundle(root, files, projectID, packageName);
+// Backend sources are collected once per build so the fingerprint, the
+// manifest, and the shipped artifact all agree on the same file set.
+async function collectBackendSources(root: string): Promise<BackendSources> {
+  const backendDir = join(root, "gonvex");
+  const config = await loadConfig(root);
+  const module = await moduleSourceFiles(backendDir);
+  await detectProjectLanguage(backendDir, config.language);
+  return {
+    moduleFiles: module,
+    config,
+  };
+}
+
+async function buildManifest(root: string, sources: BackendSources, projectID: string): Promise<Manifest> {
+  const module = await buildModuleArtifact({
+      root,
+      backendDir: join(root, "gonvex"),
+      files: sources.moduleFiles,
+      migrations: await migrationFiles(join(root, "migrations")),
+      entrypoint: sources.config.module?.entrypoint,
+      bundle: sources.config.module?.bundle,
+      split: sources.config.module?.split === true,
+    });
+  const functions = moduleManifestFunctions(module);
+  await applyLocalDependencies(root, sources, functions);
   return {
     project: projectID,
     generatedAt: new Date().toISOString(),
     functions,
-    schema,
-    bundle,
+    schema: emptySchemaDefinition(),
+    module,
+    ...(Object.keys(module.visibility).length > 0 ? { visibility: module.visibility } : {}),
   };
 }
 
-async function buildSourceBundle(root: string, files: string[], projectID: string, packageName: string): Promise<SourceBundle> {
-  const backendDir = join(root, "gonvex");
-  const encodedFiles: Record<string, string> = {};
-  for (const file of files) {
-    const source = await readFile(file);
-    const rel = relative(backendDir, file).replace(/\\/g, "/");
-    encodedFiles[`app/${rel}`] = Buffer.from(source).toString("base64");
+/**
+ * Record each locally executing Reducer's table dependencies in the manifest
+ * and reject dependencies that no generated local collection can satisfy.
+ * See local-dependencies.ts for the analysis and its precision limits.
+ */
+async function applyLocalDependencies(root: string, sources: BackendSources, functions: Record<string, FunctionEntry>) {
+  const reducers = Object.entries(functions)
+    .filter(([, entry]) => entry.kind === "reducer" && entry.localExecution === 1 && !entry.internal)
+    .map(([path, entry]) => ({ path, file: entry.file, exportName: entry.handler }));
+  if (!reducers.length) return;
+  const mode = sources.config.module?.localDependencyCheck ?? "error";
+  if (mode !== "error" && mode !== "warn") throw new Error('gonvex.json module.localDependencyCheck must be "error" or "warn"');
+  const analyses = await analyzeLocalReducerDependencies({
+    root, backendDir: join(root, "gonvex"), files: sources.moduleFiles, reducers, tsconfig: sources.config.module?.tsconfig,
+  });
+  const schema = await projectLocalSchema(root);
+  const tableKeys = new Map(Object.entries(schema).map(([table, shape]) => [table, shape.key]));
+  const localTables = new Set(Object.entries(functions)
+    .filter(([path, entry]) => path.startsWith("__local.") && entry.replica)
+    .map(([, entry]) => entry.replica!.table));
+  for (const analysis of analyses) functions[analysis.path]!.localDependencies = localDependencyTables(analysis, tableKeys);
+  const violations = localDependencyViolations(analyses, localTables, tableKeys);
+  if (!violations.length) return;
+  const report = formatLocalDependencyViolations(violations);
+  if (mode === "error") {
+    throw new Error(`Local Reducer dependency check failed. ${report}\nSet gonvex.json module.localDependencyCheck to "warn" only while migrating.`);
   }
-  // Versioned SQL migrations ship in the bundle under migrations/, which is
-  // where the runtime looks for them. Without this the runtime sees no
-  // migrations at all and silently applies only the declarative schema.
-  for (const file of await migrationFiles(join(root, "migrations"))) {
-    const source = await readFile(file);
-    const rel = relative(join(root, "migrations"), file).replace(/\\/g, "/");
-    encodedFiles[`migrations/${rel}`] = Buffer.from(source).toString("base64");
-  }
-  const hash = createHash("sha256");
-  // Match projectbundle.HashFiles exactly. The runtime temporarily accepts the
-  // older path+":"+content+";" framing only for persisted manifest migration.
-  for (const path of Object.keys(encodedFiles).sort(canonicalFilenameCompare)) {
-    hash.update(path);
-    hash.update("\0");
-    hash.update(encodedFiles[path]!);
-    hash.update("\0");
-  }
-  return {
-    hash: hash.digest("hex"),
-    modulePath: `gonvexapp/${sanitizeProjectID(projectID)}`,
-    packageName,
-    files: encodedFiles,
-  };
-}
-
-// Source-bundle filenames are ordered by UTF-8 bytes in both the CLI and Go
-// runtime. Do not use JavaScript's default UTF-16 ordering here: it reverses
-// some BMP/non-BMP filename pairs.
-function canonicalFilenameCompare(left: string, right: string) {
-  return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
-}
-
-async function detectPackageName(file: string) {
-  const source = await readFile(file, "utf8");
-  const match = source.match(/^package\s+([A-Za-z_][A-Za-z0-9_]*)/m);
-  return match?.[1] ?? "app";
-}
-
-function sanitizeProjectID(projectID: string) {
-  const trimmed = projectID.trim();
-  if (!trimmed) return "project";
-  return trimmed.replace(/[^a-zA-Z0-9._-]+/g, "-");
-}
-
-async function parseRegistrations(root: string, file: string) {
-  const source = await readFile(file, "utf8");
-  const pattern = /app\.(Query|Mutation|Action|HTTP|PublicHTTP|InternalMutation|LiveGrid|Sync)\(\s*"([^"]+)"\s*,\s*([A-Za-z_][A-Za-z0-9_]*)/g;
-  const entries: Record<string, FunctionEntry> = {};
-  for (const match of source.matchAll(pattern)) {
-    const entry: FunctionEntry = {
-      kind: functionKind(match[1]!),
-      handler: match[3]!,
-      file: relative(root, file),
-    };
-    const openParen = source.indexOf("(", match.index);
-    const closeParen = findClosingParen(source, openParen);
-    if (openParen >= 0 && closeParen > openParen) {
-      const callBody = source.slice(openParen + 1, closeParen);
-      if (/(?:gonvex\.)?AccountScoped\s*\(\s*\)/.test(callBody)) {
-        entry.accountScoped = true;
-      }
-      const dependencies = parseFunctionDependencies(callBody);
-      if (Object.keys(dependencies).length > 0) entry.dependencies = dependencies;
-      if (match[1] === "Sync") {
-        entry.sync = parseSyncDefinition(callBody);
-      }
-    }
-    entries[match[2]!] = entry;
-  }
-  return entries;
-}
-
-function parseSyncDefinition(callBody: string): SyncDefinition | undefined {
-  const match = /(?:gonvex\.)?SyncTable\s*\(/.exec(callBody);
-  if (!match) return undefined;
-  const openParen = callBody.indexOf("(", match.index);
-  const closeParen = findClosingParen(callBody, openParen);
-  if (closeParen < 0) return undefined;
-  const table = stringArgs(callBody.slice(openParen + 1, closeParen))[0];
-  if (!table) return undefined;
-  const definition: SyncDefinition = { table, key: "id", columns: [], mode: "eager" };
-  let cursor = closeParen + 1;
-  while (cursor < callBody.length) {
-    const chain = chainedGoMethod(
-      callBody,
-      cursor,
-      "Key|Columns|EqualArg|ExcludeWhenSet|VisibilityDependsOn|OrderBy|Eager|Progressive|Budget",
-    );
-    if (!chain) break;
-    const chainOpen = chain.openParen;
-    const chainClose = findClosingParen(callBody, chainOpen);
-    if (chainClose < 0) break;
-    const method = chain.method;
-    const body = callBody.slice(chainOpen + 1, chainClose);
-    const values = stringArgs(body);
-    if (method === "Key" && values[0]) definition.key = values[0];
-    if (method === "Columns") definition.columns = values;
-    if (method === "EqualArg" && values[0]) {
-      (definition.equalFilters ??= {})[values[0]] = values[1] ?? values[0];
-    }
-    if (method === "ExcludeWhenSet") definition.excludeWhenSet = values;
-    if (method === "VisibilityDependsOn") definition.visibilityTables = values;
-    if (method === "OrderBy" && values[0]) {
-      definition.orderBy = values[0];
-      definition.orderDirection = values[1]?.toLowerCase() === "asc" ? "asc" : "desc";
-    }
-    if (method === "Eager") definition.mode = "eager";
-    if (method === "Progressive") definition.mode = "progressive";
-    if (method === "Budget") {
-      const numbers = body.split(",").map((value) => Number(value.trim()));
-      if (Number.isFinite(numbers[0]) && numbers[0]! > 0) definition.maxRows = numbers[0];
-      if (Number.isFinite(numbers[1]) && numbers[1]! > 0) definition.maxBytes = numbers[1];
-    }
-    cursor = chainClose + 1;
-  }
-  if (!definition.columns.includes(definition.key)) definition.columns.push(definition.key);
-  return definition;
-}
-
-function parseFunctionDependencies(callBody: string): FunctionDependencies {
-  const dependencies: FunctionDependencies = {};
-  const pattern = /(?:gonvex\.)?(Reads|Writes|ReadsEphemeral|WritesEphemeral|ShareByPermissions|ShareByVisibility|ShareResultFrom|OptimisticMutation|OptimisticProjection)\s*\(/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(callBody)) !== null) {
-    const option = match[1]!;
-    const openParen = callBody.indexOf("(", match.index);
-    const closeParen = findClosingParen(callBody, openParen);
-    if (closeParen < 0) break;
-
-    if (option === "ReadsEphemeral") {
-      dependencies.readsEphemeral = true;
-      pattern.lastIndex = closeParen + 1;
-      continue;
-    }
-
-    if (option === "WritesEphemeral") {
-      dependencies.writesEphemeral = true;
-      pattern.lastIndex = closeParen + 1;
-      continue;
-    }
-
-    if (option === "ShareByPermissions") {
-      dependencies.shareByPermissions = true;
-      pattern.lastIndex = closeParen + 1;
-      continue;
-    }
-
-		if (option === "ShareByVisibility") {
-			dependencies.shareByVisibility = stringArgs(callBody.slice(openParen + 1, closeParen))[0];
-			pattern.lastIndex = closeParen + 1;
-			continue;
-		}
-
-		if (option === "ShareResultFrom") {
-			const values = stringArgs(callBody.slice(openParen + 1, closeParen));
-			dependencies.shareResultFrom = values[0];
-			dependencies.shareResultField = values[1];
-			pattern.lastIndex = closeParen + 1;
-			continue;
-		}
-
-    if (option === "OptimisticMutation") {
-      const entity = stringArgs(callBody.slice(openParen + 1, closeParen))[0];
-      const definition: OptimisticMutationDefinition = { entity: entity?.trim() ?? "", rowIdPath: [], fieldsPath: [] };
-      let cursor = closeParen + 1;
-      while (cursor < callBody.length) {
-        const chain = chainedGoMethod(callBody, cursor, "RowIDArg|FieldsArg");
-        if (!chain) break;
-        const chainClose = findClosingParen(callBody, chain.openParen);
-        if (chainClose < 0) break;
-        const path = cleanParsedOptimisticPath(
-          stringArgs(callBody.slice(chain.openParen + 1, chainClose))[0] ?? "",
-        );
-        if (chain.method === "RowIDArg") definition.rowIdPath = path;
-        if (chain.method === "FieldsArg") definition.fieldsPath = path;
-        cursor = chainClose + 1;
-      }
-      if (definition.entity) dependencies.optimisticMutation = definition;
-      pattern.lastIndex = cursor;
-      continue;
-    }
-
-    if (option === "OptimisticProjection") {
-      const entity = stringArgs(callBody.slice(openParen + 1, closeParen))[0];
-      const definition: OptimisticProjectionDefinition = { entity: entity?.trim() ?? "", key: "id", resultPath: [] };
-      let cursor = closeParen + 1;
-      while (cursor < callBody.length) {
-        const chain = chainedGoMethod(callBody, cursor, "Key|ResultPath");
-        if (!chain) break;
-        const chainClose = findClosingParen(callBody, chain.openParen);
-        if (chainClose < 0) break;
-        const value = stringArgs(callBody.slice(chain.openParen + 1, chainClose))[0] ?? "";
-        if (chain.method === "Key" && value.trim()) definition.key = value.trim();
-        if (chain.method === "ResultPath") definition.resultPath = cleanParsedOptimisticPath(value);
-        cursor = chainClose + 1;
-      }
-      if (definition.entity) dependencies.optimisticProjection = definition;
-      pattern.lastIndex = cursor;
-      continue;
-    }
-
-    const tables = stringArgs(callBody.slice(openParen + 1, closeParen));
-    const start = option === "Reads"
-      ? (dependencies.reads ??= []).push(...tables.map((table) => ({ table }))) - tables.length
-      : (dependencies.writes ??= []).push(...tables.map((table) => ({ table }))) - tables.length;
-
-    let cursor = closeParen + 1;
-    while (cursor < callBody.length) {
-      const chain = chainedGoMethod(
-        callBody,
-        cursor,
-        "Columns|Filters|OrdersBy|Windowed|Predicate",
-      );
-      if (!chain) break;
-      const chainOpen = chain.openParen;
-      const chainClose = findClosingParen(callBody, chainOpen);
-      if (chainClose < 0) break;
-      const method = chain.method;
-      const values = stringArgs(callBody.slice(chainOpen + 1, chainClose));
-
-      if (option === "Reads") {
-        for (const dependency of (dependencies.reads ?? []).slice(start)) {
-          if (method === "Columns" && values.length > 0) dependency.columns = values;
-          if (method === "Filters" && values.length > 0) dependency.filters = values;
-          if (method === "OrdersBy" && values.length > 0) dependency.ordersBy = values;
-          if (method === "Windowed") dependency.windowed = true;
-          if (method === "Predicate" && values[0]) dependency.predicate = values[0];
-        }
-      } else if (method === "Columns") {
-        for (const dependency of (dependencies.writes ?? []).slice(start)) {
-          if (values.length > 0) dependency.columns = values;
-        }
-      }
-      cursor = chainClose + 1;
-    }
-    pattern.lastIndex = cursor;
-  }
-  return dependencies;
-}
-
-function chainedGoMethod(source: string, start: number, methods: string) {
-  let cursor = skipGoTrivia(source, start);
-  if (source[cursor] !== ".") return undefined;
-  cursor = skipGoTrivia(source, cursor + 1);
-  const match = new RegExp(`^(${methods})\\b`).exec(source.slice(cursor));
-  if (!match) return undefined;
-  const method = match[1]!;
-  cursor = skipGoTrivia(source, cursor + match[0].length);
-  if (source[cursor] !== "(") return undefined;
-  return { method, openParen: cursor };
-}
-
-function skipGoTrivia(source: string, start: number): number {
-  let cursor = start;
-  while (cursor < source.length) {
-    const char = source[cursor]!;
-    const next = source[cursor + 1] ?? "";
-    if (/\s/.test(char)) {
-      cursor += 1;
-      continue;
-    }
-    if (char === "/" && next === "/") {
-      const newline = source.indexOf("\n", cursor + 2);
-      return newline < 0 ? source.length : skipGoTrivia(source, newline + 1);
-    }
-    if (char === "/" && next === "*") {
-      const close = source.indexOf("*/", cursor + 2);
-      return close < 0 ? source.length : skipGoTrivia(source, close + 2);
-    }
-    break;
-  }
-  return cursor;
-}
-
-function findClosingParen(source: string, openParen: number) {
-  if (openParen < 0 || source[openParen] !== "(") return -1;
-  let depth = 0;
-  let quote = "";
-  let escaped = false;
-  let lineComment = false;
-  let blockComment = false;
-  for (let index = openParen; index < source.length; index += 1) {
-    const char = source[index]!;
-    const next = source[index + 1] ?? "";
-    if (lineComment) {
-      if (char === "\n") lineComment = false;
-      continue;
-    }
-    if (blockComment) {
-      if (char === "*" && next === "/") {
-        blockComment = false;
-        index += 1;
-      }
-      continue;
-    }
-    if (quote) {
-      if (quote !== "`" && escaped) {
-        escaped = false;
-        continue;
-      }
-      if (quote !== "`" && char === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (char === quote) quote = "";
-      continue;
-    }
-    if (char === "/" && next === "/") {
-      lineComment = true;
-      index += 1;
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      blockComment = true;
-      index += 1;
-      continue;
-    }
-    if (char === '"' || char === "'" || char === "`") {
-      quote = char;
-      continue;
-    }
-    if (char === "(") depth += 1;
-    if (char === ")") {
-      depth -= 1;
-      if (depth === 0) return index;
-    }
-  }
-  return -1;
-}
-
-async function parseSchema(file: string) {
-  const source = await readFile(file, "utf8");
-  const tablePattern = /s\.(Table|TenantTable|LandlordTable)\(\s*"([^"]+)"\s*,\s*func\([^)]*\)\s*\{([\s\S]*?)\n\s*\}\s*\)/g;
-  const columnPattern = /t\.(ID|String|Text|Int|Int64|Float64|Bool|Time|JSON)\(\s*"([^"]+)"([^)]*)\)/g;
-  const indexPattern = /t\.(Index|UniqueIndex|TrigramIndex)\(\s*"([^"]+)"([^)]*)\)/g;
-  const schema = emptySchemaDefinition();
-  for (const tableMatch of source.matchAll(tablePattern)) {
-    const table: Table = { columns: {}, indexes: {} };
-    const scope = tableMatch[1]!;
-    const name = tableMatch[2]!;
-    const body = tableMatch[3]!;
-    for (const columnMatch of body.matchAll(columnPattern)) {
-      const kind = columnMatch[1]!;
-      table.columns[columnMatch[2]!] = {
-        type: columnType(kind),
-        nullable: columnMatch[3]!.includes("gonvex.Nullable"),
-        primaryKey: kind === "ID",
-      };
-    }
-    for (const indexMatch of body.matchAll(indexPattern)) {
-      table.indexes[indexMatch[2]!] = {
-        columns: stringArgs(indexMatch[3]!),
-        unique: indexMatch[1] === "UniqueIndex",
-        ...(indexMatch[1] === "TrigramIndex" ? { kind: "trigram" } : {}),
-      };
-    }
-    if (scope === "LandlordTable") {
-      schema.landlordTables[name] = table;
-    } else {
-      schema.tenantTables[name] = table;
-      schema.tables[name] = table;
-    }
-  }
-  return schema;
+  console.warn(color.yellow(`[gonvex] warning: ${report}`));
 }
 
 async function writeBindings(root: string, manifest: Manifest): Promise<BindingWriteResult> {
   const dir = join(root, "gonvex", "_generated");
   await mkdir(dir, { recursive: true });
+  await rm(join(dir, "landlord"), { recursive: true, force: true });
   let changedFiles = 0;
   if (await writeManifestIfChanged(join(dir, "manifest.json"), manifest)) changedFiles += 1;
+  const local = await localBindings(root, manifest);
+  const inspection=await reportSchemaAdvisories(root);
+  if (local["local-reducers.js"]) await rm(join(dir, "local-reducers.ts"), { force: true });
   const outputs: Record<string, string> = {
+    ...local,
+    // Derived inspection only: never imported by application code. CI can
+    // compare it at the exact PR base without replaying historical migrations.
+    'schema-inspection.json': JSON.stringify(inspection,null,2)+'\n',
     "api.ts": renderAPI(manifest),
-    "client.ts": '// Generated by gonvex dev. Do not edit.\nexport { GonvexClient, ConvexReactClient } from "@gonvex/client";\n',
-    "react.ts": '// Generated by gonvex dev. Do not edit.\nexport { ConvexProvider, ConvexProviderWithAuth, ConvexReactClient, createGonvexAuth, GonvexAuthProvider, GonvexGoogleAuthButton, GonvexProvider, useAction, useConvex, useConvexAuth, useConvexConnectionState, useGonvexAuth, useMutation, usePaginatedQuery, useQuery, useSync, useSyncSelector } from "@gonvex/react";\nexport type { GonvexAuthConfig, GonvexAuthTenant, GonvexAuthUser, GonvexAuthValue } from "@gonvex/react";\n',
+    "client.ts": local["local-runtime.ts"]
+      ? '// Generated by Gonvex. Do not edit.\nimport { GonvexClient as BaseClient, type GonvexClientOptions } from "@gonvex/client";\nimport { localRuntime } from "./local-runtime.js";\nexport class GonvexClient extends BaseClient { constructor(url: string, options: GonvexClientOptions = {}) { super(url, { ...options, localRuntime: options.localRuntime ?? localRuntime }); } }\nexport { createFirebaseAuthAdapter } from "@gonvex/client";\n'
+      : '// Generated by gonvex dev. Do not edit.\nexport { GonvexClient, createFirebaseAuthAdapter } from "@gonvex/client";\nexport type { GonvexExternalAuthAdapter, GonvexExternalIdentityHint, GonvexFirebaseAuthAdapterOptions } from "@gonvex/client";\n',
+    "react.ts": '// Generated by gonvex dev. Do not edit.\nexport { createFirebaseAuthAdapter, createGonvexAuth, GonvexAuthProvider, GonvexGoogleAuthButton, GonvexProvider, GonvexProviderWithAuth, useAction, useControlQuery, useCurrentTenantProfile, useEntity, useGonvexAuth, useGonvexAuthState, useGonvexClient, useGonvexConnectionState, useInvitationList, useLiveQuery, useLiveQueryState, useQuery, useReducer, useReplicaCollection, useReplicaCollectionState, useReplicaEntities, useReplicaSelector, useRetainedLiveQuery } from "@gonvex/react";\nexport type { GonvexAuthAccount, GonvexAuthConfig, GonvexAuthProviderName, GonvexAuthTenant, GonvexAuthValue, GonvexDeveloperModeState, GonvexExternalAuthAdapter, GonvexExternalIdentityHint, GonvexFirebaseAuthAdapterOptions } from "@gonvex/react";\n',
     "types.ts": "// Generated by gonvex dev. Do not edit.\nexport type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };\n",
     "schema.ts": renderSchemaIndex(manifest),
-    "landlord/schema.ts": renderScopedSchemaModule("landlord", manifest.schema.landlordTables),
-    "landlord/tables.ts": renderScopedTablesModule("landlord", manifest.schema.landlordTables),
+    "control-plane/schema.ts": renderScopedSchemaModule("control-plane", manifest.schema.controlPlaneTables),
+    "control-plane/tables.ts": renderScopedTablesModule("control-plane", manifest.schema.controlPlaneTables),
     "tenant/schema.ts": renderScopedSchemaModule("tenant", manifest.schema.tenantTables),
     "tenant/tables.ts": renderScopedTablesModule("tenant", manifest.schema.tenantTables),
+    // Module-artifact projects emit the artifact next to the manifest so the
+    // deploy payload is inspectable without re-running codegen.
+    ...(manifest.module ? { "module.json": `${JSON.stringify(manifest.module, null, 2)}\n` } : {}),
   };
   for (const [name, contents] of Object.entries(outputs)) {
     if (await writeFileIfChanged(join(dir, name), contents)) changedFiles += 1;
+  }
+  // Agent catalogs are checked into some applications and imported by their
+  // browser bundle. Once a project opts in by creating either conventional
+  // output, keep it on the exact artifact built by `gonvex dev`/`codegen`.
+  // Otherwise a backend hot reload can activate a new artifact while the
+  // browser continues sending the old hash, making every delegated call fail
+  // with STALE_AGENT_CATALOG until somebody manually re-emits the files.
+  for (const [name, format] of [
+    ["agent-api.ndjson", "ndjson"],
+    ["agent-api.d.ts", "typescript"],
+  ] as const) {
+    const output = join(root, name);
+    if (existsSync(output) && await writeFileIfChanged(output, renderFunctionCatalog(manifest.module, format))) {
+      changedFiles += 1;
+      console.log(`[gonvex] refreshed ${name} for artifact ${manifest.module.hash}`);
+    }
   }
   return { changedFiles };
 }
@@ -1696,126 +1471,232 @@ function functionEntryChanged(previous: Manifest, current: Manifest, path: strin
   const previousEntry = previous.functions[path]!;
   const currentEntry = current.functions[path]!;
   if (JSON.stringify(previousEntry) !== JSON.stringify(currentEntry)) return true;
-  const previousBundleFile = bundleFileForFunction(previousEntry);
-  const currentBundleFile = bundleFileForFunction(currentEntry);
-  return previous.bundle?.files[previousBundleFile] !== current.bundle?.files[currentBundleFile];
+  return sourceForFunction(previous, previousEntry) !== sourceForFunction(current, currentEntry);
 }
 
-function bundleFileForFunction(entry: FunctionEntry) {
-  const normalized = entry.file.replace(/\\/g, "/").replace(/^\.?\//, "");
-  const withoutGonvexPrefix = normalized.startsWith("gonvex/") ? normalized.slice("gonvex/".length) : normalized;
-  return `app/${withoutGonvexPrefix}`;
+function sourceForFunction(manifest: Manifest, entry: FunctionEntry) {
+  return manifest.module.files[normalizedFunctionFile(entry)];
+}
+
+function normalizedFunctionFile(entry: FunctionEntry) {
+  return entry.file.replace(/\\/g, "/").replace(/^\.?\//, "");
 }
 
 function renderAPI(manifest: Manifest) {
-  const root: Record<string, any> = {};
-  const optimisticWrites: Record<string, WriteDependency[]> = {};
-  const optimisticMutations: Record<string, OptimisticMutationDefinition> = {};
-  for (const [path, entry] of Object.entries(manifest.functions).sort(([a], [b]) => a.localeCompare(b))) {
+  const publicRoot: Record<string, any> = {};
+  const internalRoot: Record<string, any> = {};
+  const optimisticTransactions: Record<string, JsonValue> = {};
+  const functionTypes: Array<{ path: string; args: string; result: string }> = [];
+  for (const [path, entry] of Object.entries(manifest.functions).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const parts = path.split(".").filter(Boolean);
     if (parts.length === 0) continue;
-    let target = root;
+    let target = entry.internal ? internalRoot : publicRoot;
     for (const part of parts.slice(0, -1)) {
       target = target[part] ??= {};
     }
-    const reference: Record<string, unknown> = { kind: entry.kind, path };
-    const projection = entry.kind === "sync" && entry.sync
-      ? { entity: entry.sync.table, key: entry.sync.key, resultPath: [] }
-      : entry.dependencies?.optimisticProjection;
-    const mutation = entry.dependencies?.optimisticMutation;
-    if (projection || mutation) {
-      reference.optimistic = {
-        ...(projection ? { projection } : {}),
-        ...(mutation ? { mutation } : {}),
-      };
+    const reference: Record<string, unknown> = {
+      kind: entry.kind,
+      path,
+      __argsType: functionTypeName(path, "Args"),
+      __resultType: functionTypeName(path, "Result"),
+      ...(entry.delivery ? { delivery: entry.delivery } : {}),
+      ...(entry.delivery === "replica" && entry.replica ? { replica: entry.replica } : {}),
+      ...(entry.offline !== undefined ? { offline: entry.offline } : {}),
+      ...(entry.localExecution !== undefined ? { localExecution: entry.localExecution } : {}),
+      // Args/Result are phantom types below. Validation schemas remain in the
+      // module manifest and agent catalog; the browser never consumes them.
+    };
+    if (entry.delivery === "live" && entry.dependencies?.liveQueryPlan) {
+      const plan = entry.dependencies.liveQueryPlan;
+      reference.live = { entity: plan.table, key: plan.key, resultPath: plan.resultPath ?? [], plan };
+    }
+    const transaction = entry.kind === "reducer" ? entry.optimistic : undefined;
+    if (transaction !== undefined) {
+      reference.optimistic = { transaction };
     }
     target[parts[parts.length - 1]!] = reference;
-    if (entry.kind === "mutation" && entry.dependencies?.writes?.length) {
-      optimisticWrites[path] = entry.dependencies.writes;
-    }
-    if (entry.kind === "mutation" && mutation) optimisticMutations[path] = mutation;
+    if (entry.kind === "reducer" && transaction !== undefined) optimisticTransactions[path] = transaction;
+    functionTypes.push({
+      path,
+      args: functionTypeName(path, "Args"),
+      result: functionTypeName(path, "Result"),
+    });
   }
   const lines = [
     "// Generated by gonvex dev. Do not edit.",
     "",
-    `export const api = ${renderObject(root, 0)} as const;`,
+    "import { control as gonvexControl, type LiveQueryPlan } from \"@gonvex/client\";",
     "",
-    "export const internal = api;",
+    "export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };",
+    "export type FunctionKind = \"query\" | \"reducer\" | \"action\";",
+    "export type OptimisticID = string | readonly string[];",
+    "export type OptimisticValue = JsonValue | { readonly $arg: string | readonly string[] } | readonly OptimisticValue[] | { readonly [key: string]: OptimisticValue };",
+    "export type OptimisticEffectDefinition =",
+    "  | { readonly operation: \"patch\"; readonly entity: string; readonly id: OptimisticID; readonly fields: Readonly<Record<string, OptimisticValue>> }",
+    "  | { readonly operation: \"upsert\"; readonly entity: string; readonly id: OptimisticID; readonly value: Readonly<Record<string, OptimisticValue>> }",
+    "  | { readonly operation: \"delete\"; readonly entity: string; readonly id: OptimisticID };",
+    "export type OptimisticTransactionDefinition = { readonly effects: readonly OptimisticEffectDefinition[]; readonly expectedRevision?: number };",
+    "export type FunctionReference<Kind extends FunctionKind = FunctionKind, Args = JsonValue, Result = JsonValue> = {",
+    "  readonly kind: Kind;",
+    "  readonly path: string;",
+    "  readonly delivery?: \"oneShot\" | \"live\" | \"replica\";",
+    "  readonly replica?: { readonly table: string; readonly key: string; readonly columns?: readonly string[] };",
+    "  readonly offline?: { readonly mode: \"forbidden\" | \"allowed\" | \"onlineOnly\"; readonly conflict?: \"reject\" | \"expectedVersion\" | \"merge\"; readonly reason?: string };",
+    "  readonly localExecution?: 1;",
+    "  readonly args?: Args;",
+    "  readonly result?: Result;",
+    "  readonly live?: { readonly entity: string; readonly key: string; readonly resultPath?: readonly string[]; readonly plan: LiveQueryPlan };",
+    "  readonly optimistic?: { readonly transaction?: OptimisticTransactionDefinition };",
+    "};",
+    "",
+    ...functionTypes.flatMap(({ path, args, result }) => [
+      `export type ${args} = ${renderSchemaType(manifest.functions[path]?.args)};`,
+      `export type ${result} = ${renderSchemaType(manifest.functions[path]?.result)};`,
+    ]),
+    "",
+    lazyReferenceRuntime,
+    "",
+    `export const api = ${renderLazyReferences(publicRoot, 0, isFunctionRef, renderObject)};`,
+    "",
+    "export const control = gonvexControl;",
+    "",
+    `export const internal = ${renderLazyReferences(internalRoot, 0, isFunctionRef, renderObject)};`,
     "export type Api = typeof api;",
     "",
-    `export const optimisticWrites: Record<string, Array<{ table: string; columns?: string[] }>> = ${renderObject(optimisticWrites, 0)};`,
-    `export const optimisticMutations: Record<string, { entity: string; rowIdPath: string[]; fieldsPath: string[] }> = ${renderObject(optimisticMutations, 0)};`,
+    `export const optimisticTransactions: Record<string, OptimisticTransactionDefinition> = ${renderObject(optimisticTransactions, 0)};`,
+    "",
+    "export type ApiArgs = {",
+    ...functionTypes.map(({ path, args }) => `  ${JSON.stringify(path)}: ${args};`),
+    "};",
+    "",
+    "export type ApiResults = {",
+    ...functionTypes.map(({ path, result }) => `  ${JSON.stringify(path)}: ${result};`),
+    "};",
     "",
     "export function optimisticPatchesFor(",
     "  path: string,",
     "  args: Record<string, unknown>,",
-    "): Array<{ entity?: string; collection?: string; rowId: string; op: \"patch\"; fields: Record<string, unknown> }> {",
-    "  const mutation = Object.prototype.hasOwnProperty.call(optimisticMutations, path)",
-    "    ? optimisticMutations[path]",
+    "): Array<{ entity?: string; collection?: string; rowId: string; op: \"patch\" | \"insert\" | \"upsert\" | \"delete\"; fields?: Record<string, unknown> }> {",
+    "  const transaction = Object.prototype.hasOwnProperty.call(optimisticTransactions, path)",
+    "    ? optimisticTransactions[path]",
     "    : undefined;",
-    "  if (mutation) {",
-    "    const readPath = (value: unknown, segments: string[]): unknown =>",
+    "  if (transaction && Array.isArray(transaction.effects) && transaction.effects.length > 0) {",
+    "    const readPath = (value: unknown, segments: readonly string[]): unknown =>",
     "      segments.reduce<unknown>((current, segment) =>",
     "        current && typeof current === \"object\" ? (current as Record<string, unknown>)[segment] : undefined, value);",
-    "    const rowId = String(readPath(args, mutation.rowIdPath) ?? args.id ?? args._id ?? \"\");",
-    "    const nested = readPath(args, mutation.fieldsPath);",
-    "    if (rowId && nested && typeof nested === \"object\" && !Array.isArray(nested)) {",
-    "      return [{ entity: mutation.entity, rowId, op: \"patch\" as const, fields: { ...(nested as Record<string, unknown>) } }];",
+    "    const resolveValue = (value: unknown): unknown => {",
+    "      if (Array.isArray(value)) return value.map(resolveValue);",
+    "      if (!value || typeof value !== \"object\") return value;",
+    "      const record = value as Record<string, unknown>;",
+    "      if (Object.keys(record).length === 1 && Object.prototype.hasOwnProperty.call(record, \"$arg\")) {",
+    "        const path = record.$arg;",
+    "        const segments = Array.isArray(path)",
+    "          ? path.filter((part): part is string => typeof part === \"string\" && part.trim().length > 0)",
+    "          : typeof path === \"string\" ? path.split(\".\").map((part) => part.trim()).filter(Boolean) : [];",
+    "        return segments.length > 0 ? readPath(args, segments) : undefined;",
+    "      }",
+    "      return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, resolveValue(item)]));",
+    "    };",
+    "    const containsUndefined = (value: unknown): boolean =>",
+    "      value === undefined || (Array.isArray(value)",
+    "        ? value.some(containsUndefined)",
+    "        : !!value && typeof value === \"object\" && Object.values(value as Record<string, unknown>).some(containsUndefined));",
+    "    const patches: Array<{ entity?: string; collection?: string; rowId: string; op: \"patch\" | \"insert\" | \"upsert\" | \"delete\"; fields?: Record<string, unknown> }> = [];",
+    "    for (const effect of transaction.effects) {",
+    "      const rawId = Array.isArray(effect.id) ? readPath(args, effect.id) : effect.id;",
+    "      const rowId = String(rawId ?? \"\").trim();",
+    "      if (!rowId || !effect.entity) return [];",
+    "      if (effect.operation === \"delete\") {",
+    "        patches.push({ entity: effect.entity, rowId, op: \"delete\" });",
+    "        continue;",
+    "      }",
+    "      const template = effect.operation === \"patch\" ? effect.fields : effect.value;",
+    "      if (!template || typeof template !== \"object\" || Array.isArray(template)) return [];",
+    "      const fields = resolveValue(template);",
+    "      if (!fields || typeof fields !== \"object\" || Array.isArray(fields) || containsUndefined(fields)) return [];",
+    "      patches.push({ entity: effect.entity, rowId, op: effect.operation === \"upsert\" ? \"upsert\" : \"patch\", fields: { ...(fields as Record<string, unknown>) } });",
     "    }",
+    "    return patches;",
     "  }",
-    "  const writes = optimisticWrites[path];",
-    "  const rowId = String(args.id ?? args._id ?? \"\");",
-    "  if (!Array.isArray(writes) || rowId === \"\") return [];",
-    "",
-    "  return writes.map(({ table, columns }) => ({",
-    "    collection: table,",
-    "    rowId,",
-    "    op: \"patch\" as const,",
-    "    fields: Object.fromEntries(",
-    "      Object.entries(args).filter(([key]) =>",
-    "        columns",
-    "          ? columns.includes(key)",
-    "          : key !== \"id\" && key !== \"_id\" && key !== \"tenantId\",",
-    "      ),",
-    "    ),",
-    "  }));",
+    "  return [];",
     "}",
     "",
   ];
   return lines.join("\n");
 }
 
+function functionTypeName(path: string, suffix: "Args" | "Result"): string {
+  const parts = path.split(/[^A-Za-z0-9_$]+/).filter(Boolean);
+  const stem = parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join("") || "Function";
+  return `${/^[0-9]/.test(stem) ? "Fn" : ""}${stem}${suffix}`;
+}
+
+function renderSchemaType(schema: ModuleSchema | undefined): string {
+  if (!schema) return "JsonValue";
+  switch (schema.kind) {
+    case "string": return "string";
+    case "number": return "number";
+    case "boolean": return "boolean";
+    case "null": return "null";
+    case "any": return "JsonValue";
+    case "id": return "string";
+    case "literal": return renderLiteralType(schema.value);
+    case "array": return `Array<${renderSchemaType(schema.items)}>`;
+    case "record": return `Record<string, ${renderSchemaType(schema.values)}>`;
+    case "optional": return `${renderSchemaType(schema.value)} | undefined`;
+    case "object": {
+      const fields = Object.entries(schema.fields).map(([key, value]) => {
+        const property = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+        const optional = value.kind === "optional" ? "?" : "";
+        return `  ${property}${optional}: ${renderSchemaType(value)};`;
+      });
+      if (schema.allowUnknown) fields.push("  [key: string]: JsonValue;");
+      return fields.length === 0 ? "{ }" : `{\n${fields.join("\n")}\n}`;
+    }
+  }
+}
+
+function renderLiteralType(value: JsonValue): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean" || typeof value === "number") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(renderLiteralType).join(", ")}]`;
+  const fields = Object.entries(value).map(([key, nested]) => `${JSON.stringify(key)}: ${renderLiteralType(nested)}`);
+  return fields.length === 0 ? "{ }" : `{ ${fields.join(", ")} }`;
+}
+
 function renderSchemaIndex(manifest: Manifest) {
-  const landlord = renderSchemaObject("landlord", manifest.schema.landlordTables, 0);
+  const controlPlane = renderSchemaObject("control-plane", manifest.schema.controlPlaneTables, 0);
   const tenant = renderSchemaObject("tenant", manifest.schema.tenantTables, 0);
   return [
     "// Generated by gonvex dev. Do not edit.",
     "",
-    `export const landlord = ${landlord} as const;`,
+    `export const controlPlane = ${controlPlane} as const;`,
     "",
     `export const tenant = ${tenant} as const;`,
     "",
     "export const tables = tenant.tables;",
     "",
     "export const schema = {",
-    "  landlord,",
+    "  controlPlane,",
     "  tenant,",
     "  tables,",
     "} as const;",
     "",
-    "export type LandlordTableName = keyof typeof landlord.tables;",
+    "export type ControlPlaneTableName = keyof typeof controlPlane.tables;",
     "export type TenantTableName = keyof typeof tenant.tables;",
     "export type TableName = TenantTableName;",
     "",
   ].join("\n");
 }
 
-function renderScopedSchemaModule(scope: "landlord" | "tenant", tables: Record<string, Table>) {
+function renderScopedSchemaModule(scope: "control-plane" | "tenant", tables: Record<string, Table>) {
   return [
     "// Generated by gonvex dev. Do not edit.",
     "",
     `export const schema = ${renderSchemaObject(scope, tables, 0)} as const;`,
     "",
+    ...(scope === "control-plane" ? ["export const controlPlane = schema;"] : ["export const tenant = schema;"]),
     "export const tables = schema.tables;",
     "",
     "export type TableName = keyof typeof tables;",
@@ -1823,7 +1704,7 @@ function renderScopedSchemaModule(scope: "landlord" | "tenant", tables: Record<s
   ].join("\n");
 }
 
-function renderScopedTablesModule(scope: "landlord" | "tenant", tables: Record<string, Table>) {
+function renderScopedTablesModule(scope: "control-plane" | "tenant", tables: Record<string, Table>) {
   return [
     "// Generated by gonvex dev. Do not edit.",
     "",
@@ -1836,15 +1717,16 @@ function renderScopedTablesModule(scope: "landlord" | "tenant", tables: Record<s
   ].join("\n");
 }
 
-function renderSchemaObject(scope: "landlord" | "tenant", tables: Record<string, Table>, depth: number) {
+function renderSchemaObject(scope: "control-plane" | "tenant", tables: Record<string, Table>, depth: number) {
   return renderObject({ scope, tables }, depth);
 }
 
 function renderObject(value: any, depth: number): string {
   if (!value || typeof value !== "object" || Array.isArray(value)) return JSON.stringify(value);
-  const entries = Object.entries(value).sort(([a], [b]) => a.localeCompare(b));
+  const entries = Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   if (isFunctionRef(value)) {
-    return `{ kind: ${JSON.stringify(value.kind)}, path: ${JSON.stringify(value.path)} }`;
+    const visible = Object.fromEntries(entries.filter(([key]) => !key.startsWith("__")));
+    return `${renderObject(visible, depth)} as unknown as FunctionReference<${JSON.stringify(value.kind)}, ${value.__argsType}, ${value.__resultType}>`;
   }
   const indent = "  ".repeat(depth);
   const childIndent = "  ".repeat(depth + 1);
@@ -1857,7 +1739,10 @@ function renderObject(value: any, depth: number): string {
 }
 
 function isFunctionRef(value: any) {
-  return typeof value.kind === "string" && typeof value.path === "string" && Object.keys(value).length === 2;
+  return typeof value.kind === "string"
+    && typeof value.path === "string"
+    && typeof value.__argsType === "string"
+    && typeof value.__resultType === "string";
 }
 
 function propertyKey(key: string) {
@@ -1867,18 +1752,18 @@ function propertyKey(key: string) {
 function emptySchemaDefinition(): SchemaDefinition {
   return {
     tables: {},
-    landlordTables: {},
+    controlPlaneTables: {},
     tenantTables: {},
   };
 }
 
 function mergeSchemaDefinition(target: SchemaDefinition, source: SchemaDefinition) {
-  Object.assign(target.landlordTables, source.landlordTables);
+  Object.assign(target.controlPlaneTables, source.controlPlaneTables);
   Object.assign(target.tenantTables, source.tenantTables);
   target.tables = target.tenantTables;
 }
 
-async function syncRuntime(settings: Settings, manifest: Manifest) {
+async function syncRuntime(settings: Settings, manifest: Manifest): Promise<SchemaDefinition | undefined> {
   const response = await fetch(`${settings.runtimeURL.replace(/\/$/, "")}/dev/sync`, {
     method: "POST",
     headers: {
@@ -1889,6 +1774,8 @@ async function syncRuntime(settings: Settings, manifest: Manifest) {
     body: JSON.stringify(manifest),
   });
   if (!response.ok) throw new Error(`runtime returned ${response.status} ${response.statusText}: ${await response.text()}`);
+  const payload = await response.json() as { schemaDefinition?: SchemaDefinition };
+  return payload.schemaDefinition;
 }
 
 async function fetchProjectEnv(settings: Settings): Promise<RuntimeEnvVariable[]> {
@@ -2007,8 +1894,12 @@ async function runtimeHasManifest(settings: Settings, manifest: Manifest) {
   if (!response.ok) return false;
   const current = await response.json() as Manifest;
   return current.project === manifest.project
-    && current.bundle?.hash === manifest.bundle?.hash
+    && deployedSourceHash(current) === deployedSourceHash(manifest)
     && Object.keys(current.functions ?? {}).length === Object.keys(manifest.functions ?? {}).length;
+}
+
+function deployedSourceHash(manifest: Manifest) {
+  return manifest.module.hash;
 }
 
 async function ensureProjectSettings(root: string, settings: Settings, options: { keyWasExplicit: boolean; runtimeWasExplicit: boolean }): Promise<Settings> {
@@ -2131,7 +2022,6 @@ async function writeProjectEnv(root: string, runtimeURL: string, projectID: stri
     VITE_GONVEX_PROJECT_ID: projectID,
     VITE_GONVEX_URL: runtimeURL,
     VITE_GONVEX_WS_URL: webSocketURL(runtimeURL),
-    ...(isLocalRuntimeURL(runtimeURL) ? { VALKEY_URL: "redis://127.0.0.1:6380/0" } : {}),
   }, overwrite);
 }
 
@@ -2454,22 +2344,6 @@ function readFileSyncText(path: string) {
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
-async function goFiles(root: string): Promise<string[]> {
-  if (!existsSync(root)) return [];
-  const entries = await readdir(root, { withFileTypes: true });
-  const files: string[] = [];
-  for (const entry of entries) {
-    const path = join(root, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name === "_generated") continue;
-      files.push(...await goFiles(path));
-    } else if (entry.isFile() && entry.name.endsWith(".go")) {
-      files.push(path);
-    }
-  }
-  return files.sort();
-}
-
 async function migrationFiles(root: string): Promise<string[]> {
   if (!existsSync(root)) return [];
   const entries = await readdir(root, { withFileTypes: true });
@@ -2503,6 +2377,7 @@ async function copyTemplate(template: string, target: string, options: { overwri
 async function copyDir(source: string, target: string, overwrite: boolean) {
   await mkdir(target, { recursive: true });
   for (const entry of await readdir(source, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === "dist" || entry.name === "_build") continue;
     const sourcePath = join(source, entry.name);
     const targetPath = join(target, entry.name === "_gitignore" ? ".gitignore" : entry.name);
     if (entry.isDirectory()) {
@@ -2534,58 +2409,13 @@ async function writeEnvLocal(root: string, project: string, runtime: string) {
   const envPath = join(root, ".env.local");
   if (existsSync(envPath)) return;
   const wsURL = runtime.replace(/^http:/, "ws:").replace(/^https:/, "wss:").replace(/\/$/, "") + "/ws";
-  const valkey = isLocalRuntimeURL(runtime) ? "VALKEY_URL=redis://127.0.0.1:6380/0\n" : "";
-  await writeFile(envPath, `GONVEX_PROJECT_ID=${project}\nGONVEX_RUNTIME_URL=${runtime}\nGONVEX_PROJECT_KEY=\n${valkey}VITE_GONVEX_PROJECT_ID=${project}\nVITE_GONVEX_URL=${runtime}\nVITE_GONVEX_WS_URL=${wsURL}\n`);
-}
-
-function isLocalRuntimeURL(runtime: string) {
-  try {
-    const hostname = new URL(runtime).hostname;
-    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
-  } catch {
-    return false;
-  }
+  await writeFile(envPath, `GONVEX_PROJECT_ID=${project}\nGONVEX_RUNTIME_URL=${runtime}\nGONVEX_PROJECT_KEY=\nVITE_GONVEX_PROJECT_ID=${project}\nVITE_GONVEX_URL=${runtime}\nVITE_GONVEX_WS_URL=${wsURL}\n`);
 }
 
 function templateDir(template: string) {
   const packageTemplate = resolve(dirname(fileURLToPath(import.meta.url)), "templates", template);
   if (existsSync(packageTemplate)) return packageTemplate;
   return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "templates", template);
-}
-
-function functionKind(raw: string): FunctionKind {
-  if (raw === "InternalMutation") return "internalMutation";
-  if (raw === "LiveGrid") return "liveGrid";
-  if (raw === "Sync") return "sync";
-  if (raw === "PublicHTTP") return "http";
-  return raw.toLowerCase() as FunctionKind;
-}
-
-function columnType(kind: string) {
-  if (kind === "ID") return "id";
-  if (kind === "Int64") return "int64";
-  if (kind === "Float64") return "float64";
-  return kind.toLowerCase();
-}
-
-function stringArgs(input: string) {
-  const values: string[] = [];
-  for (const match of input.matchAll(/"((?:\\.|[^"\\])*)"|`([^`]*)`/g)) {
-    if (match[2] !== undefined) {
-      values.push(match[2]);
-      continue;
-    }
-    try {
-      values.push(JSON.parse(`"${match[1] ?? ""}"`) as string);
-    } catch {
-      values.push(match[1] ?? "");
-    }
-  }
-  return values;
-}
-
-function cleanParsedOptimisticPath(value: string) {
-  return value.split(".").map((segment) => segment.trim()).filter(Boolean);
 }
 
 function valueFor(args: string[], key: string) {
@@ -2634,9 +2464,12 @@ function sleep(ms: number, signal?: AbortSignal) {
 }
 
 function printHelp() {
-  console.log("Usage: gonvex <dev|codegen|init|create|env|auth|login|logout|whoami|project|token> [options]");
+  console.log("Usage: gonvex <dev|codegen|schema|functions|init|create|env|auth|login|logout|whoami|project|token> [options]");
+  console.log('  gonvex schema check [--project <path>] [--base <git-ref>] [--json]');
   console.log("  gonvex dev [--project <path>] [--runtime-url <url>] [--project-id <id>] [--key <key>] [--once] [--verbose-logs] [-- <command>]");
   console.log("  gonvex codegen [--project <path>] [--project-id <id>]");
+  console.log("  gonvex functions emit --format ndjson|typescript [--output FILE] [--project <path>]");
+  console.log("  gonvex functions check [--project <path>]");
   console.log("  gonvex init [--template vite-react] [--project <id>] [--runtime <url>]");
   console.log("  gonvex create <app-name> [--runtime-url <url>] [--provision] [--database-mode single|multiTenant] [--google-auth] [--origin <url>]... [--signup-mode personal|inviteOnly] [--owner <email>]");
   console.log("  gonvex env <list|get|set|push|remove> [--project <path>] [--runtime-url <url>] [--project-id <id>] [--key <key>]");
@@ -2651,16 +2484,18 @@ function printHelp() {
 function printAuthHelp() {
   console.log("Usage: gonvex auth <command> [options]");
   console.log("  gonvex auth add google [--origin URL]... [--callback-path /] [--signup-mode personal|inviteOnly]");
+  console.log("  gonvex auth configure firebase --firebase-project-id ID [--firebase-tenant-id ID] [--mode firebase|hybrid] [--admin-credentials-file FILE]");
+  console.log("  gonvex auth configure external-oidc --issuer URL --audience VALUE --jwks-url URL [--mode external-oidc|hybrid]");
   console.log("  gonvex auth remove google [--origin URL]... [--callback-path /]");
   console.log("  gonvex auth status [--json]");
   console.log("  gonvex auth doctor [--json]");
-  console.log("  gonvex auth users [--json]");
+  console.log("  gonvex auth accounts [--json]");
   console.log("  gonvex auth tenants list [--json]");
   console.log("  gonvex auth tenants create <name> [--owner <email>]");
   console.log("  gonvex auth memberships list --tenant <tenant-id> [--json]");
   console.log("  gonvex auth memberships add --tenant <tenant-id> --email <email> [--role member]");
-  console.log("  gonvex auth memberships remove --tenant <tenant-id> (--user <user-id> | --email <invited-email>)");
-  console.log("  gonvex auth user <disable|enable|delete> <user-id>");
+  console.log("  gonvex auth memberships remove --tenant <tenant-id> (--member <member-id> | --email <invited-email>)");
+  console.log("  gonvex auth account <disable|enable|delete> <account-id>");
 }
 
 function printEnvHelp() {

@@ -5,7 +5,7 @@ description: Add Gonvex to a Vite React app, connect a runtime, and start the de
 
 <div className="docs-hero">
   <div className="docs-hero__label">Existing app · about 5 minutes</div>
-  <h2>Bring your frontend.<br /><em>Add a realtime Go backend.</em></h2>
+  <h2>Bring your frontend.<br /><em>Add a realtime TypeScript backend.</em></h2>
   <p>
     Run one command from the root of an existing Vite React project. Gonvex adds a
     colocated backend, generated TypeScript bindings, and local runtime settings.
@@ -83,8 +83,8 @@ missing Vite starter files such as `vite.config.ts`, `tsconfig.json`, or files u
 
 ```txt
 gonvex/
-├── schema.go
-├── messages.go
+├── index.ts
+├── messages.ts
 └── _generated/
     ├── api.ts
     ├── client.ts
@@ -189,8 +189,6 @@ This builds and starts:
 | --- | --- | --- |
 | Runtime | `http://localhost:8080` | Functions, HTTP, WebSockets, and project routing |
 | Dashboard | `http://localhost:3000` | Local project and runtime inspection |
-| Postgres | `localhost:5432` | Control-plane and application data |
-| Valkey | `localhost:6380` | Cache and realtime coordination |
 | MinIO API | `http://localhost:9000` | Optional S3-compatible file storage |
 | MinIO console | `http://localhost:9001` | Local storage administration |
 
@@ -240,7 +238,8 @@ VITE_GONVEX_WS_URL=wss://gonvex.example.com/ws
 ```
 
 At minimum, replace all development credentials, terminate TLS at a reverse proxy,
-use durable Postgres and Valkey services, persist runtime data, and configure backups.
+mount a durable volume at the runtime's `GONVEX_DATA_DIR` (its SQLite files),
+persist runtime data, and configure backups.
 S3-compatible storage is optional unless your app uses file APIs.
 
 Gonvex is still beta: production auth, migrations, tenant operations, and deployment
@@ -253,11 +252,11 @@ Import the generated API references and React hooks from your app:
 
 ```tsx
 import { api } from "./gonvex/_generated/api";
-import { useMutation, useQuery } from "./gonvex/_generated/react";
+import { useQuery, useReducer } from "./gonvex/_generated/react";
 
 export function Messages() {
   const messages = useQuery(api.messages.list, {});
-  const send = useMutation(api.messages.send);
+  const send = useReducer(api.messages.send);
 
   return (
     <button onClick={() => send({ body: "Hello from Gonvex" })}>
@@ -296,5 +295,5 @@ is accessed as `api.messages.list`.
 ## Next steps
 
 - Define your data model in [Schema](./schema).
-- Add queries and mutations in [Functions and Bindings](./functions-and-bindings).
+- Add Queries and Reducers in [Functions and Bindings](./functions-and-bindings).
 - Understand the current command surface in [CLI Reference](./cli-reference).

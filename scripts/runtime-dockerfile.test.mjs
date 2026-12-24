@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import test from "node:test";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dockerfile = readFileSync(path.join(root, "Dockerfile.runtime"), "utf8");
+const packageJSON = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+const localCompose = readFileSync(path.join(root, "docker-compose.yml"), "utf8");
+const productionCompose = readFileSync(path.join(root, "docker-compose.production.yml"), "utf8");
 const persistentRoot = "/var/lib/gonvex";
-const moduleRoot = "/opt/gonvex/go";
-const moduleCache = `${moduleRoot}/pkg/mod`;
-const buildCache = "/var/cache/gonvex/go-build";
-const temporaryBuildRoot = "/var/cache/gonvex/tmp";
 
 test("dashboard ships the builder's Node binary on matching Alpine without package managers", () => {
   const dashboard = readFileSync(path.join(root, "Dockerfile.dashboard"), "utf8");
@@ -25,51 +24,75 @@ test("dashboard ships the builder's Node binary on matching Alpine without packa
   assert.match(runtime, /^USER node$/m);
 });
 
-test("runtime compiler state stays visible when persistent and tmpfs roots are mounted", () => {
-  const buildStart = dockerfile.indexOf("FROM runtime-base AS build\n");
-  const runtimeStart = dockerfile.indexOf("\nFROM runtime-base\n", buildStart);
-  assert.ok(buildStart >= 0 && runtimeStart > buildStart);
-  const build = dockerfile.slice(buildStart, runtimeStart);
-  const runtime = dockerfile.slice(runtimeStart + 1);
+test("runtime image contains no application compiler or Go plugin state", () => {
+  const stages = dockerfile.split(/(?=^FROM )/m).filter((stage) => stage.startsWith("FROM "));
+  const build = stages.find((stage) => / AS rust-build\s*$/m.test(stage));
+  const runtime = stages.at(-1);
+  assert.ok(build, "Rust build stage must exist");
+  assert.ok(runtime, "runtime stage must exist");
 
-  assert.match(build, new RegExp(`GOCACHE=${buildCache}`));
-  assert.match(build, new RegExp(`GOMODCACHE=${moduleCache}`));
-  assert.match(build, new RegExp(`GOPATH=${moduleRoot}`));
-  assert.match(runtime, new RegExp(`GOCACHE=${buildCache}`));
-  assert.match(runtime, new RegExp(`GOMODCACHE=${moduleCache}`));
-  assert.match(runtime, new RegExp(`GOPATH=${moduleRoot}`));
-  assert.match(runtime, new RegExp(`TMPDIR=${temporaryBuildRoot}(?:\\s|$)`));
-  assert.match(
-    runtime,
-    new RegExp(`COPY --from=build[^\\n]* ${moduleCache} ${moduleCache}`),
-  );
-  for (const compilerPath of [moduleRoot, moduleCache, buildCache, temporaryBuildRoot]) {
-    assert.equal(
-      compilerPath.startsWith(`${persistentRoot}/`),
-      false,
-      `${compilerPath} must not be hidden by the production volume`,
-    );
-  }
-  assert.equal(
-    temporaryBuildRoot === "/tmp" || temporaryBuildRoot.startsWith("/tmp/"),
-    false,
-    `${temporaryBuildRoot} must not live on the production noexec tmpfs`,
-  );
-  assert.match(runtime, /GONVEX_DATA_DIR=\/var\/lib\/gonvex\/data/);
-  assert.doesNotMatch(dockerfile, /COPY --from=build[^\n]* \/go\/pkg\/mod/);
+  assert.match(build, /^FROM rust:1\.94-bookworm AS rust-build$/m);
+  assert.match(build, /cargo build --locked --release/);
+  assert.match(build, /-p gonvex-admin/);
+  assert.match(build, /-p gonvex-runtime/);
+  assert.match(runtime, /^FROM debian:bookworm-slim/m);
+  assert.match(runtime, /GONVEX_DATA_DIR=\/data/);
+  assert.doesNotMatch(runtime, /GOCACHE|GOMODCACHE|GOPATH|GONVEX_PLUGIN_CACHE_DIR|GONVEX_MODULE_ROOT/);
+  assert.doesNotMatch(dockerfile, /^FROM golang:/m);
+  assert.doesNotMatch(dockerfile, /buildmode=plugin|plugin\.Open|project bundle|synced project bundles/i);
+  assert.match(runtime, /COPY --from=rust-build \/out\/gonvex-admin \/usr\/local\/bin\/gonvex-admin/);
   assert.match(runtime, /WORKDIR \/var\/lib\/gonvex\nUSER 0:0/);
   assert.doesNotMatch(runtime, /useradd|groupadd|chown/);
 });
 
-test("both runtime stages inherit the Debian Brotli security update", () => {
-  const stages = [...dockerfile.matchAll(/^FROM (\S+)(?: AS (\S+))?$/gm)];
-  assert.equal(stages.length, 3);
-  assert.match(stages[0][1], /^golang:1\.26@sha256:[a-f0-9]{64}$/);
-  assert.equal(stages[0][2], "runtime-base");
-  assert.equal(stages[1][1], "runtime-base");
-  assert.equal(stages[2][1], "runtime-base");
-  const base = dockerfile.slice(stages[0].index, stages[1].index);
-  assert.match(base, /apt-get update/);
-  assert.match(base, /apt-get install -y --no-install-recommends --only-upgrade libbrotli1/);
-  assert.match(base, /dpkg --compare-versions .*dpkg-query .*libbrotli1.* ge '1\.1\.0-2\+deb13u1'/);
+test("runtime has no Go sandbox runner or compiler dependency", () => {
+  assert.equal(
+    existsSync(path.join(root, "server/internal/sandbox/go_runner.go")),
+    false,
+    "the removed Go sandbox runner must not return",
+  );
+  const runtime = dockerfile.split(/(?=^FROM )/m).filter((stage) => stage.startsWith("FROM ")).at(-1);
+  assert.ok(runtime);
+  assert.doesNotMatch(runtime, /golang|\bgo\s+run\b|GOCACHE|GOMODCACHE|GOPATH/i);
+});
+
+test("runtime image always contains and supervises the Rust TypeScript module host", () => {
+  const stages = dockerfile.split(/(?=^FROM )/m).filter((stage) => stage.startsWith("FROM "));
+  const rustBuild = stages.find((stage) => / AS rust-build\s*$/m.test(stage));
+  const runtime = stages.at(-1);
+  assert.ok(rustBuild, "Rust module-host build stage must exist");
+  assert.ok(runtime, "runtime stage must exist");
+
+  assert.match(rustBuild, /COPY rust\/Cargo\.toml rust\/Cargo\.lock \.\//);
+  assert.match(rustBuild, /COPY rust\/crates \.\/crates/);
+  assert.match(rustBuild, /-p gonvex-module-host/);
+  assert.match(
+    runtime,
+    /COPY --from=rust-build \/out\/gonvex-module-host \/usr\/local\/bin\/gonvex-module-host/,
+  );
+  assert.match(runtime, /GONVEX_MODULE_HOST_ENABLED=true/);
+  assert.match(runtime, /GONVEX_MODULE_HOST_BINARY=\/usr\/local\/bin\/gonvex-module-host/);
+  assert.match(runtime, /COPY --from=rust-build \/out\/gonvex-sandbox-worker \/usr\/local\/bin\/gonvex-sandbox-worker/);
+  assert.match(runtime, /GONVEX_SANDBOX_WORKER_BINARY=\/usr\/local\/bin\/gonvex-sandbox-worker/);
+});
+
+test("local runtime development starts the Rust server and selects its workers", () => {
+  const command = packageJSON.scripts?.["dev:runtime"] ?? "";
+  assert.match(command, /cargo build --locked --manifest-path rust\/Cargo\.toml -p gonvex-module-host -p gonvex-sandbox-worker/);
+  assert.match(command, /GONVEX_MODULE_HOST_BINARY=.*rust\/target\/debug\/gonvex-module-host/);
+  assert.match(command, /GONVEX_SANDBOX_WORKER_BINARY=.*rust\/target\/debug\/gonvex-sandbox-worker/);
+  assert.match(command, /cargo run --locked --manifest-path rust\/Cargo\.toml -p gonvex-runtime/);
+  assert.doesNotMatch(command, /\bair\b|\bgo run\b/);
+});
+
+test("compose deployments keep every database in the SQLite data directory", () => {
+  for (const [name, compose] of [["local", localCompose], ["production", productionCompose]]) {
+    assert.match(compose, /GONVEX_DATA_DIR: \/data\n/, `${name} compose must place SQLite databases in /data`);
+    assert.match(compose, /- [a-z-]*sqlite-data:\/data\n/, `${name} compose must persist /data`);
+    assert.doesNotMatch(compose, /DATABASE_URL|postgres/i, `${name} compose must not configure a database server`);
+    assert.doesNotMatch(compose, /GONVEX_LANDLORD_DATABASE_URL:/, `${name} compose must not configure the legacy landlord alias`);
+    assert.doesNotMatch(compose, /GOCACHE|GOMODCACHE|GONVEX_PLUGIN_CACHE_DIR/, `${name} compose must not configure removed Go application caches`);
+    assert.match(compose, /GONVEX_SANDBOX_ENABLED: \$\{GONVEX_SANDBOX_ENABLED:-false\}/, `${name} sandbox must be opt-in`);
+    assert.match(compose, /cap_add:\s*\n\s*- CHOWN\s*\n\s*- SYS_CHROOT\s*\n\s*- SETUID\s*\n\s*- SETGID/, `${name} must let the runtime prepare the workspace and let the worker chroot and drop privileges`);
+  }
 });

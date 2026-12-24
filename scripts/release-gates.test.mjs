@@ -7,6 +7,7 @@ import {
   assertPromotionCandidate,
   assertRuntimeHealth,
   captureRuntimeRollbackSHA,
+  verifyDeployedEndpoints,
 } from "./release-gates.mjs";
 
 const sha = "a".repeat(40);
@@ -18,7 +19,10 @@ function candidate(overrides = {}) {
     productionSha,
     mainComparison: { status: "ahead", behind_by: 0 },
     productionComparison: { status: "ahead", behind_by: 0 },
-    checkRuns: [{ name: "CI", status: "completed", conclusion: "success" }],
+    checkRuns: [
+      { name: "CI", status: "completed", conclusion: "success" },
+      { name: "Whagons compatibility", status: "completed", conclusion: "success" },
+    ],
     devApplications: {
       runtime: { status: "running:healthy" },
       dashboard: { status: "running:healthy" },
@@ -56,9 +60,11 @@ test("requires public health and the exact runtime version after deployment", ()
 
 test("rollback captures the healthy live SHA even when branch metadata differs", async () => {
   const live = "c".repeat(40);
-  const result = await captureRuntimeRollbackSHA("https://runtime.example", async (url, options) => {
+  const result = await captureRuntimeRollbackSHA("https://runtime.example", "test-operator-token", async (url, options) => {
     assert.equal(url.pathname, "/healthz");
     assert.equal(options.headers["Cache-Control"], "no-cache");
+    assert.equal(options.headers.Authorization, "Bearer test-operator-token");
+    assert.ok(options.signal instanceof AbortSignal);
     return { ok: true, json: async () => ({ ok: true, version: live }) };
   });
   assert.equal(result, live);
@@ -67,12 +73,12 @@ test("rollback captures the healthy live SHA even when branch metadata differs",
 
 test("rollback capture rejects unhealthy, unavailable and ambiguous runtime identity", async () => {
   for (const payload of [{ ok: false, version: sha }, { ok: true, version: sha.slice(0, 7) }, { ok: true }, { ok: true, version: "HEAD" }]) {
-    await assert.rejects(captureRuntimeRollbackSHA("https://runtime.example", async () => ({ ok: true, json: async () => payload })));
+    await assert.rejects(captureRuntimeRollbackSHA("https://runtime.example", "test-operator-token", async () => ({ ok: true, json: async () => payload })));
   }
-  await assert.rejects(captureRuntimeRollbackSHA("https://runtime.example", async () => ({ ok: false, status: 503 })), /503/);
+  await assert.rejects(captureRuntimeRollbackSHA("https://runtime.example", "test-operator-token", async () => ({ ok: false, status: 503 })), /503/);
 });
 
-test("main CI leaves development deployment to Coolify auto-deploy", async () => {
+test("main CI warms caches without deploying", async () => {
   const workflow = await readFile(
     new URL("../.github/workflows/runtime-regression.yml", import.meta.url),
     "utf8",
@@ -97,6 +103,8 @@ test("production promotion waits for approval and records the release only after
   const baseline = workflow.indexOf("Capture the currently serving runtime for rollback");
   const rollback = workflow.indexOf("Roll back to the captured live runtime after a failed promotion");
   assert.ok(baseline >= 0 && baseline < deploy);
+  assert.match(workflow.slice(baseline, deploy), /GONVEX_RUNTIME_OPERATOR_TOKEN:/);
+  assert.match(workflow.slice(baseline, deploy), /node scripts\/release-gates\.mjs baseline/);
   assert.ok(deploy >= 0 && deploy < smoke);
   assert.ok(smoke < finalize);
   assert.ok(finalize < rollback);
@@ -104,4 +112,24 @@ test("production promotion waits for approval and records the release only after
   assert.match(workflow, /GONVEX_DEPLOY_SHA: \$\{\{ steps\.baseline\.outputs\.sha \}\}/);
   assert.doesNotMatch(workflow, /GONVEX_DEPLOY_SHA: \$\{\{ needs\.validate\.outputs\.production_sha \}\}/);
   assert.match(workflow, /failure\(\) && steps\.baseline\.outcome == 'success' && steps\.finalize\.outcome != 'success'/);
+});
+
+
+test("promotion rejects missing, skipped, or failed app compatibility", () => {
+  for (const conclusion of [undefined, "skipped", "failure", "cancelled"]) {
+    const checkRuns = [{ name: "CI", status: "completed", conclusion: "success" }];
+    if (conclusion) checkRuns.push({ name: "Whagons compatibility", status: "completed", conclusion });
+    assert.throws(() => assertPromotionCandidate(candidate({ checkRuns })), /successful Whagons compatibility/);
+  }
+});
+
+
+test("deployment verification authenticates exact-version diagnostics", async () => {
+  await verifyDeployedEndpoints({ runtimeURL: "https://runtime.test", dashboardURL: "https://dashboard.test", sha, runtimeToken: "test-operator-token", fetchImpl: async (url, options) => {
+    if (url.hostname === "runtime.test") {
+      assert.equal(options.headers.Authorization, "Bearer test-operator-token");
+      return new Response(JSON.stringify({ok: true, version: sha}));
+    }
+    return new Response("ok\n");
+  }});
 });

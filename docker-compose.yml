@@ -1,35 +1,4 @@
 services:
-  postgres:
-    image: postgres:17-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: gonvex_dev
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d gonvex_dev"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-
-  valkey:
-    image: valkey/valkey:8-alpine
-    restart: unless-stopped
-    command: valkey-server --maxmemory 1gb --maxmemory-policy allkeys-lfu --appendonly no --save ""
-    ports:
-      - "6380:6379"
-    volumes:
-      - valkey-data:/data
-    healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-
   minio:
     image: quay.io/minio/minio:latest
     restart: unless-stopped
@@ -69,24 +38,19 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.runtime
+      args:
+        GONVEX_DUCKDB: ${GONVEX_DUCKDB:-false}
     working_dir: /var/lib/gonvex
     user: "0:0"
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      valkey:
-        condition: service_healthy
     environment:
+      GONVEX_DB_MAX_OPEN_CONNS: ${GONVEX_DB_MAX_OPEN_CONNS:-2}
+      GONVEX_DB_MAX_IDLE_CONNS: ${GONVEX_DB_MAX_IDLE_CONNS:-2}
+      GONVEX_DB_IDLE_TIMEOUT_MS: ${GONVEX_DB_IDLE_TIMEOUT_MS:-60000}
       GONVEX_ADDR: 0.0.0.0:8080
-      GONVEX_LANDLORD_DATABASE_URL: postgres://postgres:postgres@postgres:5432/gonvex_dev?sslmode=disable
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/gonvex_dev?sslmode=disable
-      VALKEY_URL: redis://valkey:6379/0
-      GONVEX_PLUGIN_CACHE_DIR: /var/lib/gonvex/plugins
-      # Local single-developer stack: every project may load native Go plugins.
-      GONVEX_NATIVE_PLUGIN_PROJECTS: ${GONVEX_NATIVE_PLUGIN_PROJECTS:-*}
+      # Every database (control.db and tenant files) is a SQLite file here.
+      GONVEX_DATA_DIR: /data
       GONVEX_TELEMETRY_LOG: /var/lib/gonvex/telemetry.jsonl
-      GONVEX_ROWS_CACHE_TTL: 10m
       S3_ENDPOINT: http://minio:9000
       S3_REGION: us-east-1
       S3_BUCKET: gonvex-dev
@@ -95,16 +59,27 @@ services:
       S3_FORCE_PATH_STYLE: "true"
       GONVEX_PUBLIC_URL: http://localhost:8080
       GONVEX_AUTH_URL: ${GONVEX_AUTH_URL:-http://localhost:8080}
+      # Local-only defaults. Production must provide stable random values.
+      GONVEX_ADMIN_KEY: ${GONVEX_ADMIN_KEY:-gonvex-local-admin}
+      GONVEX_DASHBOARD_SESSION_SECRET: ${GONVEX_DASHBOARD_SESSION_SECRET:-gonvex-local-dashboard-session-secret}
       GONVEX_GOOGLE_CLIENT_ID: ${GONVEX_GOOGLE_CLIENT_ID:-}
       GONVEX_GOOGLE_CLIENT_SECRET: ${GONVEX_GOOGLE_CLIENT_SECRET:-}
       GONVEX_DASHBOARD_AUTH_PROJECT_ID: ${GONVEX_DASHBOARD_AUTH_PROJECT_ID:-}
       GONVEX_TRUSTED_PROXY_CIDRS: ${GONVEX_TRUSTED_PROXY_CIDRS:-}
+      GONVEX_AGENT_ACTIONS_ENABLED: ${GONVEX_AGENT_ACTIONS_ENABLED:-false}
+      GONVEX_SANDBOX_ENABLED: ${GONVEX_SANDBOX_ENABLED:-false}
     ports:
       - "8080:8080"
     volumes:
       - runtime-data:/var/lib/gonvex
+      - sqlite-data:/data
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - SYS_CHROOT
+      - SETUID
+      - SETGID
     healthcheck:
       test:
         - CMD-SHELL
@@ -144,7 +119,6 @@ services:
       retries: 20
 
 volumes:
-  postgres-data:
-  valkey-data:
   minio-data:
   runtime-data:
+  sqlite-data:

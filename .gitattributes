@@ -1,2 +1,0 @@
-# Preserve upstream unified-diff context, including leading space before tabs.
-scripts/security/duckdb-brotli.patch -whitespace

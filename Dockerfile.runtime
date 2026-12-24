@@ -1,69 +1,60 @@
-# The runtime compiles each project's synced Go functions into a -buildmode=plugin
-# .so at sync time and dlopen()s it, so the *running* image needs a full Go
-# toolchain + cgo (gcc) and the gonvex module source — not just the static binary.
-# Debian (glibc) is used rather than Alpine/musl because Go plugins are unreliable
-# under musl. The runtime binary and the plugins must be built with the same Go
-# version and the same gonvex source (via the go.mod replace) for plugin ABI match.
-FROM golang:1.26@sha256:7caba5286b4c3613a337b709c573047d8ae62ee76106647313b61e72b99f20af AS runtime-base
-# The pinned Go image inherits libbrotli1 through curl. Patch both stages and
-# fail the build if the Debian security revision is unavailable.
-# DuckDB's separate static decoder is patched below before compiling the host.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends --only-upgrade libbrotli1 \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libbrotli1)" ge '1.1.0-2+deb13u1' \
-    && rm -rf /var/lib/apt/lists/*
+# syntax=docker/dockerfile:1
+# The Rust runtime owns HTTP, authentication, tenant routing, the SQLite
+# database files and their transactions, the change feed, visibility, and the
+# replica protocol. The separately bounded V8 process owns TypeScript
+# application execution only.
+FROM rust:1.94-bookworm AS rust-build
+ARG GONVEX_DUCKDB=false
+WORKDIR /src/rust
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/.cargo ./.cargo
+COPY rust/crates ./crates
+COPY rust/vendor ./vendor
+COPY packages/module-sdk/runtime-contract /src/packages/module-sdk/runtime-contract
+# Cache Cargo artifacts independently of Docker layers: Coolify build arguments
+# and network host mappings can invalidate RUN layers even on an unchanged tree.
+# Keep the outputs outside the mounts so a cached RUN still supplies the image.
+RUN --mount=type=cache,id=gonvex-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=gonvex-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=gonvex-runtime-rust-1.94,target=/src/rust/target,sharing=locked \
+    case "$GONVEX_DUCKDB" in \
+      false) analytics_features="" ;; \
+      true) analytics_features="gonvex-runtime/duckdb,gonvex-sandbox-worker/duckdb" ;; \
+      *) echo "GONVEX_DUCKDB must be true or false" >&2; exit 1 ;; \
+    esac \
+    && CARGO_INCREMENTAL=1 cargo build --locked --release --features "$analytics_features" \
+    -p gonvex-admin \
+    -p gonvex-runtime \
+    -p gonvex-module-host \
+    -p gonvex-sandbox-worker \
+    && mkdir -p /out \
+    && cp target/release/gonvex-runtime target/release/gonvex-admin \
+          target/release/gonvex-module-host target/release/gonvex-sandbox-worker /out/
 
-FROM runtime-base AS build
-WORKDIR /src
-# Go plugin package hashes include the absolute module-cache source path. Build
-# the host runtime from the same paths used later by the in-image plugin
-# compiler, otherwise identical dependencies fail plugin.Open after deploy.
-# Compiler-owned state deliberately stays outside /var/lib/gonvex because
-# production mounts its persistent runtime volume over that entire directory.
-ENV GOCACHE=/var/cache/gonvex/go-build \
-    GOMODCACHE=/opt/gonvex/go/pkg/mod \
-    GOPATH=/opt/gonvex/go \
-    GOMAXPROCS=2 \
-    GOFLAGS="-mod=mod -p=2"
-COPY go.mod go.sum ./
-RUN go mod download
-COPY scripts/security/ scripts/security/
-RUN sh scripts/security/patch-duckdb-brotli.sh
-COPY . .
-# cgo-enabled: -buildmode=plugin requires the host binary to be cgo/dynamically linked.
-RUN CGO_ENABLED=1 go build -o /out/gonvex-runtime ./server/cmd/gonvex-runtime
-
-FROM runtime-base
+FROM debian:bookworm-slim
 WORKDIR /app
-RUN mkdir -p /var/cache/gonvex/go-build /var/cache/gonvex/tmp /var/lib/gonvex/data /var/lib/gonvex/plugins
-# Gonvex module source: synced project bundles render
-#   replace github.com/gonvex/gonvex => $GONVEX_MODULE_ROOT
-# so the plugin build resolves the framework against this checkout.
-COPY --from=build /src /src
-# Preserve the exact module-cache path used to compile the host binary so
-# plugin package hashes remain ABI-compatible at runtime.
-COPY --from=build /opt/gonvex/go/pkg/mod /opt/gonvex/go/pkg/mod
-COPY --from=build /out/gonvex-runtime /usr/local/bin/gonvex-runtime
-# Data-file artifacts (DuckDB databases for assistant-uploaded CSV/XLSX/XLS)
-# live here; mount a volume to keep them across deploys. Artifacts re-ingest
-# from object storage on miss, so an ephemeral dir also works (just slower on
-# first access after a redeploy).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates curl sqlite3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data /var/lib/gonvex/tmp
+COPY --from=rust-build /out/gonvex-runtime /usr/local/bin/gonvex-runtime
+COPY --from=rust-build /out/gonvex-admin /usr/local/bin/gonvex-admin
+COPY --from=rust-build /out/gonvex-module-host /usr/local/bin/gonvex-module-host
+COPY --from=rust-build /out/gonvex-sandbox-worker /usr/local/bin/gonvex-sandbox-worker
+# GONVEX_DATA_DIR holds every SQLite database (control.db and tenant files)
+# and data-file artifacts (DuckDB). Mount a persistent volume at /data; one
+# runtime process owns it at a time (/data/.gonvex.lock). The sqlite3 CLI is
+# included for operator inspection and restores.
 ENV GONVEX_ADDR=0.0.0.0:8080 \
-    GONVEX_RELOAD_SUPERVISOR=true \
-    GONVEX_MODULE_ROOT=/src \
-    GONVEX_PLUGIN_CACHE_DIR=/var/lib/gonvex/plugins \
-    GONVEX_DATA_DIR=/var/lib/gonvex/data \
+    GONVEX_MODULE_HOST_ENABLED=true \
+    GONVEX_MODULE_HOST_BINARY=/usr/local/bin/gonvex-module-host \
+    GONVEX_SANDBOX_WORKER_BINARY=/usr/local/bin/gonvex-sandbox-worker \
+    GONVEX_DATA_DIR=/data \
     GONVEX_TELEMETRY_LOG=/var/lib/gonvex/telemetry.jsonl \
-    GOCACHE=/var/cache/gonvex/go-build \
-    GOMODCACHE=/opt/gonvex/go/pkg/mod \
-    GOPATH=/opt/gonvex/go \
-    TMPDIR=/var/cache/gonvex/tmp \
-    CGO_ENABLED=1 \
-    GOMAXPROCS=2 \
-    GOFLAGS="-mod=mod -p=2"
+    TMPDIR=/var/lib/gonvex/tmp
 WORKDIR /var/lib/gonvex
 USER 0:0
 EXPOSE 8080
-HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=30 \
-  CMD bash -ec 'exec 3<>/dev/tcp/127.0.0.1/8080; printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; grep -q "200 OK" <&3'
+HEALTHCHECK --interval=5s --timeout=5s --start-period=5s --retries=30 \
+  CMD curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/healthz >/dev/null
 CMD ["gonvex-runtime"]

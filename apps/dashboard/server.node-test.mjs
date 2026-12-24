@@ -89,3 +89,88 @@ test("proxies runtime project discovery instead of serving the SPA shell", async
   assert.match(response.headers.get("content-type") ?? "", /^application\/json\b/);
   assert.deepEqual(await response.json(), { projects: [{ id: "maker", name: "Maker" }] });
 });
+
+test("proxies the private dashboard WebSocket without forwarding cookies", async (t) => {
+  const { WebSocket, WebSocketServer } = await import("ws");
+  const upstream = createServer();
+  const sockets = new WebSocketServer({ server: upstream });
+  sockets.on("connection", (socket, request) => {
+    assert.equal(request.url, "/dev/dashboard/ws");
+    assert.equal(request.headers.cookie, undefined);
+    socket.on("message", (message) => socket.send(message));
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const previous = { auth: process.env.DASHBOARD_AUTH_ENABLED, runtime: process.env.GONVEX_RUNTIME_URL };
+  process.env.DASHBOARD_AUTH_ENABLED = "false";
+  process.env.GONVEX_RUNTIME_URL = `http://127.0.0.1:${upstream.address().port}`;
+  const { createDashboardServer } = await import(`./server.mjs?websocket=${Date.now()}`);
+  const server = createDashboardServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    for (const socket of sockets.clients) socket.terminate();
+    await new Promise((resolve) => sockets.close(resolve));
+    await Promise.all([new Promise((resolve) => server.close(resolve)), new Promise((resolve) => upstream.close(resolve))]);
+    for (const [key, value] of [["DASHBOARD_AUTH_ENABLED", previous.auth], ["GONVEX_RUNTIME_URL", previous.runtime]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const client = new WebSocket(`ws://127.0.0.1:${server.address().port}/dev/dashboard/ws`, { headers: { cookie: "private-session=secret" }, handshakeTimeout: 1000 });
+  t.after(() => client.terminate());
+  await new Promise((resolve, reject) => { client.once("open", resolve); client.once("error", reject); });
+  const response = new Promise((resolve) => client.once("message", (data) => resolve(String(data))));
+  client.send(JSON.stringify({ type: "auth", token: "dashboard-test" }));
+  assert.equal(await response, JSON.stringify({ type: "auth", token: "dashboard-test" }));
+  client.terminate();
+});
+
+
+test("dashboard retains runtime tokens and revalidates cookies without password fallback", async (t) => {
+  let revoked = false;
+  const runtime = createServer((request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/dev/auth/login' && !revoked) {
+      response.end(JSON.stringify({ session: { email: 'operator@example.test', name: 'Operator', role: 'admin', expiresAt: Date.now() + 60000, accessToken: 'runtime-owned-token' } }));
+    } else if (request.url === '/dev/auth/me' && !revoked) {
+      assert.equal(request.headers.authorization, 'Bearer runtime-owned-token');
+      response.end(JSON.stringify({ account: { email: 'operator@example.test', name: 'Operator', role: 'admin' } }));
+    } else { response.writeHead(401); response.end('{}'); }
+  });
+  await new Promise(resolve => runtime.listen(0, '127.0.0.1', resolve));
+  const values = { DASHBOARD_AUTH_ENABLED: 'true', DASHBOARD_AUTH_ACCOUNT: 'operator@example.test', DASHBOARD_AUTH_PASSWORD: 'configured-password', DASHBOARD_SESSION_SECRET: 'cookie-secret', GONVEX_RUNTIME_URL: `http://127.0.0.1:${runtime.address().port}` };
+  const before = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+  Object.assign(process.env, values);
+  const { createDashboardServer } = await import(`./server.mjs?revocation=${Date.now()}`);
+  for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  const server = createDashboardServer();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await Promise.all([new Promise(resolve => server.close(resolve)), new Promise(resolve => runtime.close(resolve))]); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const login = () => fetch(`${base}/api/dashboard/login`, { method: 'POST', body: JSON.stringify({ email: 'operator@example.test', password: 'configured-password' }) });
+  const response = await login();
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).session.accessToken, 'runtime-owned-token');
+  const cookie = response.headers.get('set-cookie').split(';')[0];
+  const session = () => fetch(`${base}/api/dashboard/session`, { headers: { cookie } });
+  assert.equal((await session()).status, 200);
+  revoked = true;
+  assert.equal((await session()).status, 401);
+  assert.equal((await login()).status, 401);
+});
+
+test("serves frame and MIME protection on health, redirects, errors and SPA responses", async (t) => {
+  const previous = process.env.DASHBOARD_AUTH_ENABLED;
+  process.env.DASHBOARD_AUTH_ENABLED = "false";
+  const { createDashboardServer } = await import(`./server.mjs?headers=${Date.now()}`);
+  if (previous === undefined) delete process.env.DASHBOARD_AUTH_ENABLED;
+  else process.env.DASHBOARD_AUTH_ENABLED = previous;
+  const server = createDashboardServer();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  for (const path of ["/healthz", "/", "/projects", "/assets/missing.js", "/api/dashboard/missing"]) {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { redirect: "manual" });
+    assert.equal(response.headers.get("content-security-policy"), "frame-ancestors 'none'", path);
+    assert.equal(response.headers.get("x-frame-options"), "DENY", path);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff", path);
+    if (path === "/healthz") assert.equal(await response.text(), "ok\n");
+  }
+});

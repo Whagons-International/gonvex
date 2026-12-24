@@ -38,6 +38,10 @@ export function assertPromotionCandidate({
   if (ci?.status !== "completed" || ci?.conclusion !== "success") {
     throw new Error(`${sha} does not have a successful CI check`);
   }
+  const compatibility = checkRuns?.find((run) => run?.name === "Whagons compatibility");
+  if (compatibility?.status !== "completed" || compatibility?.conclusion !== "success") {
+    throw new Error(`${sha} does not have a successful Whagons compatibility check`);
+  }
   assertRuntimeHealth(devRuntimeHealth, sha);
   for (const role of ["runtime", "dashboard"]) {
     const application = devApplications?.[role];
@@ -59,7 +63,7 @@ export function assertDashboardHealth(body) {
 }
 
 async function getJSON(fetchImpl, url, headers, signal) {
-  const response = await fetchImpl(url, { headers, ...(signal ? { signal } : {}) });
+  const response = await fetchImpl(url, { headers, signal });
   if (!response.ok) throw new Error(`GET ${url} failed (${response.status})`);
   return response.json();
 }
@@ -75,6 +79,7 @@ export async function verifyPromotionCandidate({
   runtimeApplicationUUID,
   dashboardApplicationUUID,
   runtimeHealthURL,
+  runtimeToken,
   fetchImpl = fetch,
 }) {
   const githubHeaders = {
@@ -94,7 +99,7 @@ export async function verifyPromotionCandidate({
     getJSON(fetchImpl, `${githubAPI}/repos/${repository}/commits/${sha}/check-runs?filter=latest&per_page=100`, githubHeaders),
     getJSON(fetchImpl, `${coolify}/applications/${encodeURIComponent(runtimeApplicationUUID)}`, coolifyHeaders),
     getJSON(fetchImpl, `${coolify}/applications/${encodeURIComponent(dashboardApplicationUUID)}`, coolifyHeaders),
-    getJSON(fetchImpl, new URL("/healthz", runtimeHealthURL), {}),
+    getJSON(fetchImpl, new URL("/healthz", runtimeHealthURL), { Authorization: `Bearer ${runtimeToken}` }),
   ]);
   assertPromotionCandidate({
     sha,
@@ -107,9 +112,9 @@ export async function verifyPromotionCandidate({
   });
 }
 
-export async function verifyDeployedEndpoints({ runtimeURL, dashboardURL, sha, fetchImpl = fetch }) {
+export async function verifyDeployedEndpoints({ runtimeURL, dashboardURL, sha, runtimeToken, fetchImpl = fetch }) {
   const [runtimeResponse, dashboardResponse] = await Promise.all([
-    fetchImpl(new URL("/healthz", runtimeURL)),
+    fetchImpl(new URL("/healthz", runtimeURL), { headers: { Authorization: `Bearer ${runtimeToken}` } }),
     fetchImpl(new URL("/healthz", dashboardURL)),
   ]);
   if (!runtimeResponse.ok) throw new Error(`runtime health request failed (${runtimeResponse.status})`);
@@ -118,8 +123,11 @@ export async function verifyDeployedEndpoints({ runtimeURL, dashboardURL, sha, f
   assertDashboardHealth(await dashboardResponse.text());
 }
 
-export async function captureRuntimeRollbackSHA(runtimeURL, fetchImpl = fetch) {
-  const payload = await getJSON(fetchImpl, new URL("/healthz", runtimeURL), { "Cache-Control": "no-cache" }, AbortSignal.timeout(15_000));
+export async function captureRuntimeRollbackSHA(runtimeURL, runtimeToken, fetchImpl = fetch) {
+  const payload = await getJSON(fetchImpl, new URL("/healthz", runtimeURL), {
+    Authorization: `Bearer ${runtimeToken}`,
+    "Cache-Control": "no-cache",
+  }, AbortSignal.timeout(15_000));
   if (!fullSHA.test(payload?.version ?? "")) {
     throw new Error("live runtime does not advertise a full rollback commit SHA");
   }
@@ -130,7 +138,10 @@ export async function captureRuntimeRollbackSHA(runtimeURL, fetchImpl = fetch) {
 async function main() {
   const mode = process.argv[2];
   if (mode === "baseline") {
-    console.log(await captureRuntimeRollbackSHA(requiredEnvironment("GONVEX_RUNTIME_HEALTH_URL")));
+    console.log(await captureRuntimeRollbackSHA(
+      requiredEnvironment("GONVEX_RUNTIME_HEALTH_URL"),
+      requiredEnvironment("GONVEX_RUNTIME_OPERATOR_TOKEN"),
+    ));
     return;
   }
   if (mode === "candidate") {
@@ -143,6 +154,7 @@ async function main() {
       coolifyToken: requiredEnvironment("COOLIFY_API_TOKEN"),
       runtimeApplicationUUID: requiredEnvironment("COOLIFY_RUNTIME_APPLICATION_UUID"),
       dashboardApplicationUUID: requiredEnvironment("COOLIFY_DASHBOARD_APPLICATION_UUID"),
+      runtimeToken: requiredEnvironment("GONVEX_RUNTIME_OPERATOR_TOKEN"),
       runtimeHealthURL: requiredEnvironment("GONVEX_RUNTIME_HEALTH_URL"),
     });
     console.log(`Promotion candidate ${process.env.GONVEX_DEPLOY_SHA} passed CI, ancestry, and dev gates`);
@@ -150,6 +162,7 @@ async function main() {
   }
   if (mode === "deployment") {
     await verifyDeployedEndpoints({
+      runtimeToken: requiredEnvironment("GONVEX_RUNTIME_OPERATOR_TOKEN"),
       runtimeURL: requiredEnvironment("GONVEX_RUNTIME_HEALTH_URL"),
       dashboardURL: requiredEnvironment("GONVEX_DASHBOARD_HEALTH_URL"),
       sha: requiredEnvironment("GONVEX_DEPLOY_SHA"),

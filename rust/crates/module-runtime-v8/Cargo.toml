@@ -1,0 +1,22 @@
+[package]
+name = "gonvex-module-runtime-v8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gonvex-module-runtime = { path = "../module-runtime" }
+gonvex-profiler = { path = "../profiler" }
+deno_core.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+ring = "0.17"
+spki = "0.7"
+pkcs1 = "0.7"
+rand.workspace = true
+url.workspace = true
+tokio.workspace = true
+libc.workspace = true

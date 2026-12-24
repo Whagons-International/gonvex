@@ -1,7 +1,7 @@
 name: UI diff policy
 on:
   pull_request_target:
-    branches: [main, staging]
+    branches: [main]
     types: [opened, reopened, synchronize, edited, ready_for_review]
   workflow_dispatch:
     inputs:
@@ -35,7 +35,7 @@ jobs:
               context.payload.pull_request = (await github.rest.pulls.get({ ...context.repo, pull_number: Number(process.env.PR_NUMBER) })).data;
             }
             const candidate = context.payload.pull_request;
-            if (candidate.state !== 'open' || candidate.draft || !['main', 'staging'].includes(candidate.base.ref)) return;
+            if (candidate.state !== 'open' || candidate.draft || candidate.base.ref !== 'main') return;
             await github.rest.repos.createCommitStatus({ ...context.repo, sha: candidate.head.sha, context: `UI merge policy / ${candidate.base.ref}`, state: 'pending', description: 'Rechecking complete changed-file diff and current UI policy' });
             const { reconcileBrowserLabels, reconcileUiMergeStatus } = require('./scripts/pr-ui-policy.cjs');
             await reconcileBrowserLabels({ github, context, validate: () => ({ needsBrowser: true }) });

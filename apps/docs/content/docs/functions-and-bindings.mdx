@@ -1,242 +1,98 @@
 ---
-title: Functions and Bindings
-description: Define backend functions in Go and call them from the frontend through generated TypeScript bindings.
+title: Queries, Reducers, and Actions
+description: Gonvex's three executable TypeScript function kinds and generated bindings.
 ---
 
-# Functions and Bindings
+# Queries, Reducers, and Actions
 
-Gonvex apps define backend functions in Go. The CLI reads those registrations and generates TypeScript references for the frontend.
+Gonvex application code has exactly three executable kinds.
 
-## Register Functions
+## Query
 
-```go
-package backend
-
-import "github.com/gonvex/gonvex/pkg/gonvex"
-
-func Register(app *gonvex.App) {
-  app.Query(
-    "tasks.list",
-    ListTasks,
-    gonvex.Reads("tasks").
-      Columns("id", "title", "status", "updated_at").
-      Filters("status").
-      OrdersBy("updated_at"),
-    gonvex.ShareByPermissions(),
-  )
-  app.Mutation("tasks.create", CreateTask, gonvex.Writes("tasks"))
-  app.Action("tasks.import", ImportTasks)
-  app.HTTP("/webhooks/stripe", StripeWebhook)
-  app.PublicHTTP("/health/public", PublicHealth)
-  app.InternalMutation("tasks.expire", ExpireTasks, gonvex.Writes("tasks"))
-  app.LiveGrid("tasks.grid", TasksGrid)
-  app.Sync(
-    "tasks.recent",
-    RecentTasks,
-    gonvex.SyncTable("tasks").
-      Columns("id", "title", "status", "updated_at").
-      OrderBy("updated_at", "desc").
-      Progressive().
-      Budget(500, 8388608),
-  )
-}
-```
-
-Dependency options are backward compatible. Registrations without them use
-conservative compatibility invalidation. `ShareByPermissions` is intentionally
-opt-in: use it only when the result depends on tenant, arguments, and the
-permission set, but not otherwise on `ctx.User`.
-
-## Function Kinds
-
-```txt
-Query
-  Read data. Can be subscribed to from the frontend.
-
-Mutation
-  Write data inside a transaction. Invalidates relevant live queries.
-
-Action
-  External side effects or long-running work.
-
-HTTP
-  HTTP route using the project's normal authentication boundary.
-
-PublicHTTP
-  Explicit anonymous HTTP route, often a webhook or public callback.
-
-InternalMutation
-  Transactional write callable by trusted runtime work such as the scheduler,
-  but not by browser mutation calls.
-
-LiveGrid
-  Structured realtime table/grid query for large interactive data surfaces.
-
-Sync
-  Authorized single-table snapshot plus durable change delivery to IndexedDB.
-```
-
-## Args and Results
-
-Use JSON-tagged Go structs:
-
-```go
-type CreateTaskArgs struct {
-  Title string `json:"title"`
-}
-
-type Task struct {
-  ID     string `json:"id"`
-  Title  string `json:"title"`
-  Status string `json:"status"`
-}
-
-func CreateTask(ctx *gonvex.MutationCtx, args CreateTaskArgs) (Task, error) {
-  // write to tenant-scoped database
-}
-```
-
-## Generated Bindings
-
-The generated API exposes stable nested function references:
+A Query is read-only. A one-shot Query and a Live Query both use a structured
+plan, so Gonvex can inject the table's centralized visibility rule before SQL
+executes. A Replica Collection is the bounded local delivery mode for the same
+read model.
 
 ```ts
-import { api } from "./gonvex/_generated/api";
+import { query, schema } from "@gonvex/module-sdk";
 
-api.tasks.list
-api.tasks.create
-api.tasks.grid
-api.tasks.recent
+export const list = query({
+  args: schema.object({ workspaceId: schema.id("workspaces") }),
+  result: schema.array(schema.object({ id: schema.id("tasks"), title: schema.string() })),
+  liveQueryPlan: {
+    table: "tasks",
+    key: "id",
+    columns: ["id", "title"],
+    where: { operator: "eq", column: "workspaceId", value: { argument: "workspaceId" } },
+  },
+});
 ```
 
-Path-safe object references are preferred over stringly-typed calls.
+## Reducer
 
-## React Usage
+Reducers are the only normal durable write path. Each invocation is one atomic
+SQLite transaction: all database changes commit together or none commit.
+Every interactive Reducer declares an optimistic transaction or an explicit
+reviewed `nonOptimisticReason`.
+
+```ts
+import { reducer, schema } from "@gonvex/module-sdk";
+
+export const rename = reducer({
+  args: schema.object({ id: schema.id("tasks"), title: schema.string() }),
+  result: schema.object({ id: schema.id("tasks"), title: schema.string() }),
+  offline: { mode: "allowed", conflict: "expectedVersion" },
+  optimistic: {
+    effects: [{ operation: "patch", entity: "tasks", id: ["id"], fields: { title: { $arg: "title" } } }],
+  },
+  run: ({ db }, args) => db.update("tasks", args.id, { title: args.title }),
+});
+```
+
+## Action
+
+Actions perform external work such as HTTP, email, AI, files, or long-running
+computation. They receive no capabilities by default and never receive an
+application database handle. Declare exact network origins, secrets, and named
+Query/Reducer tools. Reducers record external work in the durable outbox so it
+runs after commit.
+
+```ts
+import { action, schema } from "@gonvex/module-sdk";
+
+export const send = action({
+  capabilities: {
+    networkOrigins: ["https://example.test"],
+    tools: { markNotified: { kind: "reducer", function: "tasks.markNotified" } },
+  },
+  args: schema.object({ taskId: schema.id("tasks") }),
+  result: schema.object({ queued: schema.boolean() }),
+  run: async ({ tools, fetch }, args) => {
+    await fetch("https://example.test/notify", { method: "POST", body: JSON.stringify(args) });
+    await tools.markNotified(args);
+    return { queued: true };
+  },
+});
+```
+
+An agent-profile Action may declare `capabilities: { functions: true }` and
+invoke an interactive Query, Reducer, or Action by its signed catalog path. The
+Rust host checks the active artifact hash, schema, tenant Member, and function
+classification before dispatch. The target still runs through its normal
+visibility and authorization path. This capability does not expose SQL or
+database credentials.
+
+## Generated React surface
 
 ```tsx
-import { api } from "./gonvex/_generated/api";
-import { useMutation, useQuery } from "./gonvex/_generated/react";
-
-export function TasksPage() {
-  const tasks = useQuery(api.tasks.list, { status: "open" });
-  const createTask = useMutation(api.tasks.create);
-
-  return (
-    <TaskList
-      tasks={tasks ?? []}
-      onCreate={(title) => createTask({ title })}
-    />
-  );
-}
+useQuery(api.tasks.get, args)
+useLiveQuery(api.tasks.grid, args)
+useReplicaCollection(api.tasks.recent, args)
+useReducer(api.tasks.rename)
+useAction(api.mail.send)
 ```
 
-## Direct Client Usage
-
-For lower-level surfaces like custom grids:
-
-```ts
-const unsubscribe = gonvexClient.subscribeQuery(
-  api.tasks.grid,
-  { offset: 0, limit: 300 },
-  (message) => {
-    if (message.type === "query.result") {
-      updateGrid(message.result);
-    }
-  },
-);
-```
-
-## Context
-
-Functions receive runtime context as fields on `QueryCtx`, `MutationCtx`,
-`ActionCtx`, and `HTTPContext`:
-
-```go
-import "errors"
-
-func ListTasks(ctx *gonvex.QueryCtx, args ListTasksArgs) ([]Task, error) {
-  if ctx.User == nil {
-    return nil, errors.New("authentication required")
-  }
-
-  rows, err := ctx.DB.QueryContext(
-    ctx.Context,
-    `SELECT id, title, status FROM tasks WHERE status = $1`,
-    args.Status,
-  )
-  if err != nil {
-    return nil, err
-  }
-  defer rows.Close()
-
-  var tasks []Task
-  for rows.Next() {
-    var task Task
-    if err := rows.Scan(&task.ID, &task.Title, &task.Status); err != nil {
-      return nil, err
-    }
-    tasks = append(tasks, task)
-  }
-  return tasks, rows.Err()
-}
-```
-
-Available context includes:
-
-```txt
-ProjectID, TenantID, User, Permissions
-DB, LandlordDB, TenantDB, Tx
-Storage, Data, Sandbox, Scheduler, Ephemeral
-Logger, Env, Context
-```
-
-Use `ctx.EnvValue("NAME")` for project-scoped environment variables with process
-environment fallback. Mutations run with `ctx.Tx`; jobs they enqueue through
-`ctx.Scheduler` are published only after the mutation commits. Long-running
-actions can call `ctx.NotifyTableChanged(...)` after committing intermediate
-writes.
-
-### Ephemeral state
-
-`ctx.Ephemeral` stores tenant-local JSON values in Valkey. Project and tenant
-namespaces are applied by the runtime, every write requires a positive TTL, and
-app code cannot select another scope:
-
-```go
-type Lease struct {
-  UserID string `json:"userId"`
-}
-
-func Beat(ctx *gonvex.MutationCtx, _ struct{}) (any, error) {
-  return nil, ctx.Ephemeral.Set("presence/lease/"+ctx.User.ID, Lease{
-    UserID: ctx.User.ID,
-  }, 2*time.Minute)
-}
-```
-
-The API is `Set(key, value, ttl)`, `Get(key, &target)`, `Delete(key)`, and
-`List(prefix)`. `List` uses a per-project/tenant sorted set ordered by expiry,
-then `MGET`s only that tenant's live values; it never scans the global Valkey
-keyspace. Mark queries that read it with `gonvex.ReadsEphemeral()` so their
-results bypass the durable query cache. Mark mutations that write only
-ephemeral state with `gonvex.WritesEphemeral()` so Gonvex opens no Postgres
-transaction, bumps no sync revision, and schedules no reactive invalidation.
-
-## Generated Types
-
-Generated function references preserve function kind and path:
-
-```ts
-api.tasks.list;   // { kind: "query", path: "tasks.list" }
-api.tasks.create; // { kind: "mutation", path: "tasks.create" }
-```
-
-Use an explicit result type at the hook boundary today:
-
-```ts
-const tasks = useQuery<Task[]>(api.tasks.list, { status: "open" });
-```
-
-Full argument/result inference from Go structs is not implemented yet. The CLI
-does generate project API references plus landlord/tenant schema metadata and
-table-name types.
+The Local Replica is the only frontend source of server state. Do not copy
+Gonvex data into React state, call manual refetches after Reducers, write the
+Gonvex store directly, or own WebSocket/subscription lifecycle code.

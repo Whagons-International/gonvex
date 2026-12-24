@@ -1,23 +1,64 @@
-export type FunctionKind =
-  | "query"
-  | "mutation"
-  | "action"
-  | "http"
-  | "internalMutation"
-  | "liveGrid"
-  | "sync";
+export type FunctionKind = "query" | "reducer" | "action";
+export type ExecutionScope = "tenant" | "control";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+/** The recursive, language-neutral value schema used by TypeScript modules. */
+export type ModuleSchema =
+  | StringSchema
+  | NumberSchema
+  | BooleanSchema
+  | NullSchema
+  | AnySchema
+  | IdSchema
+  | LiteralSchema
+  | ArraySchema
+  | ObjectSchema
+  | RecordSchema
+  | OptionalSchema;
+
+export type StringSchema = {
+  kind: "string";
+  format?: "email" | "uri" | "uuid" | "datetime";
+  minLength?: number;
+  maxLength?: number;
+};
+export type NumberSchema = { kind: "number"; integer?: boolean; minimum?: number; maximum?: number };
+export type BooleanSchema = { kind: "boolean" };
+export type NullSchema = { kind: "null" };
+export type AnySchema = { kind: "any" };
+export type IdSchema = { kind: "id"; entity: string };
+export type LiteralSchema = { kind: "literal"; value: JsonValue };
+export type ArraySchema = { kind: "array"; items: ModuleSchema };
+export type ObjectSchema = { kind: "object"; fields: Record<string, ModuleSchema>; allowUnknown?: boolean };
+export type RecordSchema = { kind: "record"; values: ModuleSchema };
+export type OptionalSchema = { kind: "optional"; value: ModuleSchema };
 
 export type FunctionManifestEntry = {
   kind: FunctionKind;
   handler: string;
   file: string;
+  args?: ModuleSchema;
+  result?: ModuleSchema;
+  internal?: boolean;
+  public?: boolean;
+  delivery?: "oneShot" | "live" | "replica";
   dependencies?: FunctionDependencies;
-  sync?: SyncDefinition;
+  replica?: ReplicaCollectionDefinition;
+  /** Reducer delivery policy declared by a TypeScript module. */
+  offline?: JsonValue;
+  /** Ordered atomic optimistic transaction declared by a TypeScript module. */
+  optimistic?: JsonValue;
+  interactive?: boolean;
+  classification?: "interactive" | "system" | "internal";
+  description?: string;
+  agent?: {
+    tags?: string[];
+    confirmation?: "none" | "required" | "destructive";
+  };
 };
 
-export type SyncDefinition = {
+export type ReplicaCollectionDefinition = {
   table: string;
   key: string;
   columns: string[];
@@ -32,54 +73,83 @@ export type SyncDefinition = {
   retentionMs?: number;
 };
 
-export type SyncCursor = {
+export type ReplicaCursor = {
   epoch: string;
   revision: number;
 };
 
+export type PublicInvocationProvenance = {
+  rootCommandId: string;
+  rootChannel?: "ui" | "agent" | "api" | "scheduler" | "system" | (string & {});
+  channel: "ui" | "agent" | "api" | "scheduler" | "system" | (string & {});
+  actorAccountId?: string;
+  actorMemberId?: string;
+  onBehalfOfMemberId?: string;
+  agentExecutionId?: string;
+};
+
+export type ReplicaChange = {
+  entity: string;
+  id: string;
+  operation: "insert" | "update" | "delete";
+  /** Legacy optional image. Omitted when replicaNoOldValues is negotiated. */
+  oldValue?: JsonValue;
+  newValue?: JsonValue;
+  changedColumns?: string[];
+};
+
 export type FunctionDependencies = {
-  reads?: Array<{ table: string; columns?: string[]; filters?: string[]; ordersBy?: string[]; windowed?: boolean; predicate?: string }>;
-  writes?: Array<{ table: string; columns?: string[] }>;
-  readsEphemeral?: boolean;
-  writesEphemeral?: boolean;
-  shareByPermissions?: boolean;
-	shareByVisibility?: string;
+	shareByPermissions?: boolean;
+	liveQueryPlan?: LiveQueryPlan;
+	nonOptimisticReason?: string;
 	shareResultFrom?: string;
 	shareResultField?: string;
 };
+
+export type LiveQueryPlan = {
+  table: string;
+  key: string;
+  columns?: string[];
+  resultPath?: string[];
+  where?: LiveExpression;
+  search?: { argument: string; columns: string[] };
+  filters?: { argument: string; allowedColumns: string[]; allowedOperators: FilterOperator[]; columnTypes?: Record<string, "text" | "number"> };
+  sort?: { columnArgument: string; directionArgument: string; defaultColumn: string; defaultDirection: "asc" | "desc"; allowedColumns: string[] };
+  window?: { offsetArgument: string; limitArgument: string; defaultLimit: number; maxLimit: number; count?: "exact" };
+  serverOnly?: boolean;
+};
+
+export type FilterOperator = "contains" | "notContains" | "equals" | "notEquals" | "startsWith" | "endsWith" | "empty" | "notEmpty" | "oneOf" | "lessThan" | "lessThanOrEqual" | "greaterThan" | "greaterThanOrEqual" | "inRange";
+
+export type LiveExpression = {
+  operator: "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "in" | "contains" | "containsInsensitive" | "range" | "and" | "or" | "not" | "server" | "inRelation" | "arrayContains";
+  column?: string;
+  value?: LiveValue;
+  valueTo?: LiveValue;
+  children?: LiveExpression[];
+  relation?: { table: string; column: string; where?: LiveExpression };
+};
+
+export type LiveValue = { context?: "account.id" | "member.id" | "tenant.id"; argument?: string; literal?: JsonValue };
 
 export type SubscriptionRevision = { epoch: string; sequence: number };
 
 export type MessageTrace = {
   clientSentAtMs?: number;
   serverReceivedAtMs?: number;
-  serverMutationStartedAtMs?: number;
-  serverMutationCommittedAtMs?: number;
+  serverReducerStartedAtMs?: number;
+  serverReducerCommittedAtMs?: number;
   serverCompletedAtMs?: number;
   serverBroadcastScheduledAtMs?: number;
   serverChangeCommittedAtMs?: number;
   serverSubscriptionStartedAtMs?: number;
   serverSubscriptionSentAtMs?: number;
   serverDurationMs?: number;
-  /** Actual socket-write start, after result batching and lock acquisition. */
-  serverSocketWriteStartedAtMs?: number;
   /** Non-semantic top-level query performance metadata from result.perf. */
   queryPerf?: JsonValue;
 };
 
 export type BrowserTelemetryInfo = {
-  deliveryDiagnostics?: {
-    messageHandlerDelayMs?: number;
-    messageDecodeMs: number;
-    messageProcessingMs: number;
-    longTaskSupported: boolean;
-    longTaskCount: number;
-    longTaskMaxMs: number;
-    longTaskTotalMs: number;
-    visibilityState?: string;
-    online?: boolean;
-    bufferedAmount: number;
-  };
   userAgent?: string;
   browserName?: string;
   browserVersion?: string;
@@ -96,79 +166,114 @@ export type BrowserTelemetryInfo = {
   effectiveConnectionType?: string;
 };
 
-export type QueryCacheDirective = {
+export type ReplicaDirective = {
   protocolVersion: 1;
   scope: string;
-  /**
-   * Visibility-only scope (project/tenant/user/permissions, no code epoch)
-   * under which sync collections are persisted and resumed. Unlike `scope`,
-   * it survives deploys; resume safety comes from the server's authoritative
-   * reconcile. Absent on runtimes that predate deploy-stable sync scopes.
-   */
-  syncScope?: string;
+  /** Visibility-only scope for persistent, authoritatively reconciled rows. */
+  visibilityScope: string;
   epoch: string;
-  maxAgeMs: number;
 };
 
 export type ServerCapabilities = {
+  /** Can omit old transaction row images when the client advertises version 1. */
+  replicaNoOldValues?: 1;
+  /** Connection-local field patches, decoded before applying logical messages. */
+  replicaFieldPatches?: 1;
+  replicaSnapshotPages?: 1;
+  /** Accepts cursor + xor1 row-hash digest, with needHashes repair. */
+  replicaResume?: 1;
+  /** Accepts held windowRevision and confirms unchanged results with progress. */
+  queryResume?: 1;
+  preserveSubscriptions?: 1;
+  /** Server accepts up to 50 performance events per frame, using auth.device by default. */
+  telemetryBatch?: 1;
   /** WebSocket protocol generation implemented by this runtime. */
   protocolVersion?: number;
   /** Exact runtime build identifier, normally the deployed Git commit SHA. */
   runtimeVersion?: string;
-  syncBatch?: 1;
-  /** sync.ready frames always carry a collection integrity digest. */
-  syncIntegrity?: 1;
+  replicaBatch?: 1;
+  /** replica.ready frames always carry a collection integrity digest. */
+  replicaIntegrity?: 1;
   /** Server accepts `query.subscribeMany` batched subscription frames. */
   queryBatch?: 1;
 	/** Server emits several independent query updates in one WebSocket frame. */
 	queryResultBatch?: 1;
-  /** Server accepts `mutation.callMany` batched offline-queue flushes. */
-  mutationBatch?: 1;
-  /** Server emits connection-level sync revision watermarks. */
-  syncWatermark?: 1;
+  /** Server accepts `reducer.callMany` batched command-outbox flushes. */
+  reducerBatch?: 1;
+  /** Server emits connection-level replica revision watermarks. */
+  replicaWatermark?: 1;
+  /** Read-only receipt lookup; never claims a key or invokes its reducer. */
+  reducerReceiptLookup?: 1;
+  /** Server closes each successful Control write after refreshing this connection's Control subscriptions. */
+  controlWatermark?: 1;
+  /** Server sends replica feed frames in `replica.batch` messages (delivery v2) when the client also advertises version 1. */
+  replicaBatchFrames?: 1;
+  /** Presence v2: in-memory, transition-only presence (`presence.*` frames). The runtime also answers support/error heartbeats from memory, so clients stop periodic heartbeats. */
+  presence?: 1;
 };
+
+/** Reserved tenant Query for reconciling an already accepted durable intent. */
+export const REDUCER_RECEIPT_QUERY = "__gonvex.reducerReceipt";
 
 export type QuerySubscribeRequest = {
   id: string;
   path: string;
   args: JsonValue;
-  cacheRevision?: string;
+  scope?: ExecutionScope;
+  windowRevision?: string;
 };
 
-export type MutationCallRequest = {
+export type ReducerCallRequest = {
   id: string;
   path: string;
   args: JsonValue;
+  scope?: ExecutionScope;
   trace?: MessageTrace;
-  /** Stable key for a replayable write; see the `mutation.call` message. */
+  /** Stable key for a replayable command; see the `reducer.call` message. */
   idempotencyKey?: string;
+  artifactHash?: string;
+  clientContract?: number;
+  receiptPath?: string;
+  intentEntropy?: string;
 };
 
-export type SyncOpenRequest = {
+export type ReplicaOpenRequest = {
   id: string;
   path: string;
   args: JsonValue;
-  cursor?: SyncCursor;
+  cursor?: ReplicaCursor;
   keys?: string[];
   hashes?: Record<string, string>;
+  /** Optional xor1: digest selects aggregate verification on replicaResume runtimes. */
   digest?: string;
   fullIntegrity?: boolean;
 };
 
-export type SyncReady = {
+export type ReplicaReady = {
   id: string;
   path?: string;
-  cursor: SyncCursor;
+  cursor: ReplicaCursor;
   mode?: "eager" | "progressive";
-  digest?: string;
+  digest: string;
   truncated?: boolean;
 };
 
 export type ClientCapabilities = {
-  /** Client accepts coalesced `sync.readyMany` server frames. */
-  syncReadyMany?: 1;
-  /** Client accepts connection-level `sync.watermark` server frames. */
-  syncWatermark?: 1;
+  /** Applies transactions from its local base; does not require oldValue. */
+  replicaNoOldValues?: 1;
+  /** Connection-local field patches, decoded before applying logical messages. */
+  replicaFieldPatches?: 1;
+  /** Accepts atomically activated replica.snapshotPage frames. */
+  replicaSnapshotPages?: 1;
+  /** Honors auth.result subscriptionsPreserved on an in-place refresh. */
+  preserveSubscriptions?: 1;
+  /** Preserve selected tenant authentication on control-only sockets. */
+  tenantControl?: 1;
+  telemetryBatch?: 1;
+  /** Client accepts coalesced `replica.readyMany` server frames. */
+  replicaReadyMany?: 1;
+  /** Client accepts connection-level `replica.watermark` server frames. */
+  replicaWatermark?: 1;
 	/** Client accepts keyed patches for object results with a `page` row array. */
 	queryPagePatch?: 1;
 	/** Client atomically applies keyed patches to named arrays in object results. */
@@ -179,6 +284,10 @@ export type ClientCapabilities = {
 	queryFanout?: 1;
 	/** Client accepts several independent query updates in one WebSocket frame. */
 	queryResultBatch?: 1;
+  /** Client accepts `replica.batch` messages: stream-addressed shared items, one message per tick. */
+  replicaBatchFrames?: 1;
+  /** Presence v2: reports state with `presence.set` transitions; liveness is the socket. */
+  presence?: 1;
 };
 
 export type KeyedCollectionPatch = {
@@ -197,45 +306,70 @@ export type GonvexManifest = {
   schema: Record<string, JsonValue>;
 };
 
+/** Aggregated Member presence state; `offline` only appears in `presence.patch`. */
+export type PresenceState = "active" | "idle" | "offline";
+/** A connection's own reported state. `offline` leaves immediately (page hide). */
+export type PresenceReportedState = "active" | "idle" | "offline";
+export type PresenceMember = {
+  memberId: string;
+  state: PresenceState;
+  /** Server time (Unix ms) at which the Member entered `state`. */
+  since: number;
+};
+
 export type ClientMessage =
-  | { type: "auth"; id: string; token?: string; project?: string; tenant?: string; device?: BrowserTelemetryInfo; capabilities?: ClientCapabilities }
-  | { type: "query.subscribe"; id: string; path: string; args: JsonValue; cacheRevision?: string }
+  | { type: "auth"; clientContract?: number; id: string; token?: string; project?: string; tenant?: string; controlOnly?: boolean; public?: boolean; device?: BrowserTelemetryInfo; capabilities?: ClientCapabilities }
+  | { type: "query.call"; id: string; path: string; args: JsonValue; scope?: ExecutionScope }
+  | { type: "query.subscribe"; id: string; path: string; args: JsonValue; scope?: ExecutionScope; windowRevision?: string }
   | { type: "query.unsubscribe"; id: string }
   | {
-    type: "sync.open";
+    type: "replica.open";
     id: string;
     path: string;
     args: JsonValue;
-    cursor?: SyncCursor;
+    cursor?: ReplicaCursor;
     keys?: string[];
     hashes?: Record<string, string>;
     digest?: string;
     fullIntegrity?: boolean;
   }
-  | { type: "sync.openMany"; opens: SyncOpenRequest[] }
+  | { type: "replica.openMany"; opens: ReplicaOpenRequest[] }
   | { type: "query.subscribeMany"; subscribes: QuerySubscribeRequest[] }
-  | { type: "sync.close"; id: string }
+  | { type: "replica.close"; id: string }
   | {
-    type: "mutation.call";
+    type: "reducer.call";
     id: string;
     path: string;
     args: JsonValue;
+    scope?: ExecutionScope;
     trace?: MessageTrace;
     /**
-     * Stable key for a replayable write from the client outbox. The runtime
-     * executes the mutation once per key and serves the stored result to
+     * Stable key for a replayable command from the client outbox. The runtime
+     * executes the reducer once per key and serves the stored result to
      * every duplicate delivery.
      */
     idempotencyKey?: string;
+    artifactHash?: string;
+  clientContract?: number;
+  receiptPath?: string;
+    intentEntropy?: string;
   }
-  | { type: "mutation.callMany"; calls: MutationCallRequest[] }
-  | { type: "action.call"; id: string; path: string; args: JsonValue; trace?: MessageTrace }
+  | { type: "reducer.callMany"; calls: ReducerCallRequest[] }
+  | { type: "action.call"; id: string; path: string; args: JsonValue; scope?: ExecutionScope; idempotencyKey?: string; trace?: MessageTrace }
+  | { type: "error.register"; id: string; release?: string; environment?: string }
+  | { type: "error.envelope"; id: string; events: JsonValue[] }
+  | { type: "error.heartbeat"; id: string }
+  /** Presence v2: this connection's own state, sent on transitions and after every auth.result. */
+  | { type: "presence.set"; state: PresenceReportedState }
+  | { type: "presence.subscribe"; id: string }
+  | { type: "presence.unsubscribe" }
+  | { type: "telemetry.batch"; events: Array<Omit<Extract<ClientMessage, { type: "telemetry.event" }>, "type">> }
   | {
     type: "telemetry.event";
     id: string;
-    kind: "query" | "mutation" | "action";
+    kind: "query" | "reducer" | "action";
     path: string;
-    reason?: "initial" | "invalidate" | "recover" | "timeout";
+    reason?: "initial" | "change" | "recover";
     outcome: "ok" | "error";
     error?: string;
     clientSentAtMs?: number;
@@ -244,6 +378,19 @@ export type ClientMessage =
     trace?: MessageTrace;
     device?: BrowserTelemetryInfo;
   };
+
+/**
+ * Machine-readable disposition of a failed Reducer call.
+ *
+ * - `rejected`: the Reducer refused the intent (application throw, validation,
+ *   permission, conflict). Retrying the same call cannot succeed.
+ * - `transient`: infrastructure failed and the transaction rolled back. The
+ *   same idempotency key may be retried.
+ * - `update_required`: the client's Reducer artifact or contract is stale.
+ * - `unauthenticated`: the connection has no usable tenant session. Keep the
+ *   intent, re-authenticate, and retry.
+ */
+export type ReducerErrorClass = "rejected" | "transient" | "update_required" | "unauthenticated";
 
 export type ServerMessage =
 	| {
@@ -256,10 +403,10 @@ export type ServerMessage =
 		ids: string[];
 		path?: string;
 		result?: JsonValue;
-		reason?: "initial" | "invalidate" | "recover";
+		reason?: "initial" | "change" | "recover";
 		trace?: MessageTrace;
-		cacheScope?: string;
-		cacheRevision?: string;
+		replicaScope?: string;
+		windowRevision?: string;
 		subscriptionRevision?: SubscriptionRevision;
 		baseRevision?: SubscriptionRevision;
 		throughRevision?: SubscriptionRevision;
@@ -270,44 +417,57 @@ export type ServerMessage =
 		prepend?: string[];
 		append?: string[];
 		collections?: Record<string, KeyedCollectionPatch>;
-		mutationIds?: string[];
+		originCommandIds?: string[];
 	}
+  | {
+    type: "replica.transaction";
+    cursor: ReplicaCursor;
+    originCommandId?: string;
+    provenance?: PublicInvocationProvenance;
+    changes: ReplicaChange[];
+  }
   | {
     type: "session.ready";
     project?: string;
     tenant?: string;
-    queryCache?: QueryCacheDirective;
+    replica?: ReplicaDirective;
     capabilities?: ServerCapabilities;
   }
-  | { type: "session.scope"; queryCache?: QueryCacheDirective }
   | { type: "auth.result"; id: string; result: JsonValue }
-  | { type: "auth.error"; id: string; error: string }
+  | { type: "auth.error"; id: string; error: string; code?: string }
+  | { type: "error.ack"; id: string; accepted?: number; fingerprints?: string[]; error?: string }
+  | { type: "support.command"; id: string; result: JsonValue }
+  /** Presence v2: every online Member of the tenant (replaces the client's map). */
+  | { type: "presence.snapshot"; id: string; serverTime: number; members: PresenceMember[] }
+  /** Presence v2: coalesced Member transitions since the previous frame. */
+  | { type: "presence.patch"; serverTime: number; changes: PresenceMember[] }
+  | { type: "presence.error"; id: string; error: string }
   | {
     type: "query.result";
     id: string;
     path?: string;
     result: JsonValue;
-    reason?: "initial" | "invalidate" | "recover";
+    reason?: "initial" | "change" | "recover";
     trace?: MessageTrace;
-    cacheScope?: string;
-    cacheRevision?: string;
+    replicaScope?: string;
+    windowRevision?: string;
     subscriptionRevision?: SubscriptionRevision;
-    mutationIds?: string[];
+    originCommandIds?: string[];
   }
   | {
     type: "query.progress";
     id: string;
     path?: string;
-    reason?: "initial" | "invalidate" | "recover";
+    reason?: "initial" | "change" | "recover";
     throughRevision: SubscriptionRevision;
     trace?: MessageTrace;
-    mutationIds?: string[];
+    originCommandIds?: string[];
   }
   | {
     type: "query.patch";
     id: string;
     path?: string;
-    reason?: "initial" | "invalidate" | "recover";
+    reason?: "initial" | "change" | "recover";
     baseRevision: SubscriptionRevision;
     subscriptionRevision: SubscriptionRevision;
     inserted?: JsonValue[];
@@ -316,16 +476,16 @@ export type ServerMessage =
     order?: string[];
 		prepend?: string[];
 		append?: string[];
-    cacheScope?: string;
-    cacheRevision?: string;
+    replicaScope?: string;
+    windowRevision?: string;
     trace?: MessageTrace;
-    mutationIds?: string[];
+    originCommandIds?: string[];
   }
 	| {
 		type: "query.pagePatch";
 		id: string;
 		path?: string;
-		reason?: "initial" | "invalidate" | "recover";
+		reason?: "initial" | "change" | "recover";
 		baseRevision: SubscriptionRevision;
 		subscriptionRevision: SubscriptionRevision;
 		result?: JsonValue;
@@ -335,30 +495,30 @@ export type ServerMessage =
 		order?: string[];
 		prepend?: string[];
 		append?: string[];
-		cacheScope?: string;
-		cacheRevision?: string;
+		replicaScope?: string;
+		windowRevision?: string;
 		trace?: MessageTrace;
-		mutationIds?: string[];
+		originCommandIds?: string[];
 	}
 	| {
 		type: "query.objectPatch";
 		id: string;
 		path?: string;
-		reason?: "initial" | "invalidate" | "recover";
+		reason?: "initial" | "change" | "recover";
 		baseRevision: SubscriptionRevision;
 		subscriptionRevision: SubscriptionRevision;
 		collections: Record<string, KeyedCollectionPatch>;
-		cacheScope?: string;
-		cacheRevision?: string;
+		replicaScope?: string;
+		windowRevision?: string;
 		trace?: MessageTrace;
-		mutationIds?: string[];
+		originCommandIds?: string[];
 	}
   | {
-    type: "sync.snapshot";
+    type: "replica.snapshot";
     id: string;
     path?: string;
     result: JsonValue[];
-    cursor: SyncCursor;
+    cursor: ReplicaCursor;
     key: string;
     orderBy?: string;
     orderDirection?: "asc" | "desc";
@@ -366,40 +526,148 @@ export type ServerMessage =
     maxRows?: number;
     maxBytes?: number;
     hashes?: Record<string, string>;
+    digest?: string;
+    truncated?: boolean;
   }
   | {
-    type: "sync.delta";
+    type: "replica.snapshotPage";
+    snapshotId: string;
+    scope: string;
+    visibilityScope: string;
+    sequence: number;
+    last: boolean;
     id: string;
     path?: string;
-    cursor: SyncCursor;
+    result: JsonValue[];
+    cursor: ReplicaCursor;
+    key: string;
+    orderBy?: string;
+    orderDirection?: "asc" | "desc";
+    mode?: "eager" | "progressive";
+    maxRows?: number;
+    maxBytes?: number;
+    digest?: string;
+    truncated?: boolean;
+  }
+  | {
+    type: "replica.delta";
+    id: string;
+    path?: string;
+    cursor: ReplicaCursor;
     upserts?: JsonValue[];
     deleted?: string[];
-    mutationIds?: string[];
+    originCommandIds?: string[];
     hashes?: Record<string, string>;
     digest?: string;
   }
-  | ({ type: "sync.ready"; digest?: string } & SyncReady)
-  | { type: "sync.readyMany"; ready: SyncReady[] }
-  | { type: "sync.watermark"; revision: number }
-  | { type: "sync.needHashes"; id: string; path?: string }
+  | ({ type: "replica.ready" } & ReplicaReady)
+  | { type: "replica.readyMany"; ready: ReplicaReady[] }
+  | { type: "replica.watermark"; revision: number }
+  /**
+   * Delivery v2 (`replicaBatchFrames`). `items` run in order: `replica.stream`
+   * binds a subscription id to a stream token on this socket; `replica.delta`
+   * and `replica.ready` items carry a stream token in `id` and apply to every
+   * subscription bound to it; `replica.transaction` items are unchanged. The
+   * optional `watermark` applies after every item. `tenant`/`class`/`from`
+   * describe the sender's stream (informational for clients).
+   */
+  | {
+    type: "replica.batch";
+    tenant: string;
+    class: string;
+    from: number;
+    items: ReplicaBatchItem[];
+    watermark?: number;
+  }
+  | { type: "replica.needHashes"; id: string; path?: string }
   // Client-local status frame emitted when a formerly authoritative materialized
   // collection must be reconciled before it can be trusted again.
   | {
-    type: "sync.syncing";
+    type: "replica.syncing";
     id: string;
     path?: string;
     reason: "disconnected" | "reconciling" | "listener-reconnecting" | "integrity-reconciling";
   }
   | {
-    type: "sync.reset";
+    type: "replica.reset";
     id: string;
     path?: string;
     reason: "cursor-expired" | "definition-changed" | "visibility-changed" | "integrity-mismatch" | "integrity-missing" | "recover";
   }
-  | { type: "sync.error"; id: string; path?: string; error: string }
+  | { type: "replica.error"; id: string; path?: string; error: string }
   | { type: "query.error"; id: string; path?: string; error: string }
-  | { type: "mutation.result"; id: string; path?: string; result: JsonValue; trace?: MessageTrace }
-  | { type: "mutation.error"; id: string; path?: string; error: string; trace?: MessageTrace }
-  | { type: "action.result"; id: string; path?: string; result: JsonValue; trace?: MessageTrace }
-  | { type: "action.error"; id: string; path?: string; error: string; trace?: MessageTrace }
-  | { type: "system.reload"; reason: string };
+  | { type: "control.watermark"; id: string }
+  | { type: "reducer.result"; id: string; path?: string; result: JsonValue; originCommandId: string; committedRevision?: number; trace?: MessageTrace }
+  | {
+    type: "reducer.error"; id: string; path?: string; error: string; trace?: MessageTrace;
+    /** Absent from runtimes before 0.5.2-staging.15; treat absence as a legacy rejection. */
+    class?: ReducerErrorClass;
+    /** True when the same call (same idempotency key) may succeed later. */
+    retryable?: boolean;
+  }
+  | { type: "action.result"; id: string; path?: string; result: JsonValue; committedRevision?: number; trace?: MessageTrace }
+  | { type: "action.error"; code?: string; id: string; path?: string; error: string; trace?: MessageTrace }
+  | { type: "client.updateRequired"; reason: string; contract: number }
+  | { type: "system.reload"; reason: string; artifactHash?: string };
+
+/** A transport envelope, never a durable replica mutation. Versions and sequence
+ * are scoped to one successful auth on one WebSocket. Rows replace only object
+ * newValue slots in transactions, or the complete upserts array in a delta. */
+export type ReplicaRowPatchFrame = {
+  type: "replica.rowPatch";
+  sequence: number;
+  message: Extract<ServerMessage, { type: "replica.transaction" | "replica.delta" }>;
+  rows: Array<{
+    index: number;
+    version?: number;
+    value?: Record<string, JsonValue>;
+    base?: number;
+    set?: Record<string, JsonValue>;
+    unset?: string[];
+  }>;
+  evicted: number[];
+};
+
+/** A delivery v2 binding: `id` is the client's subscription, `stream` the token later items use. */
+export type ReplicaStreamBinding = { type: "replica.stream"; id: string; stream: string };
+
+/** Items of a `replica.batch` message. */
+export type ReplicaBatchItem =
+  | ReplicaStreamBinding
+  | Extract<ServerMessage, { type: "replica.delta" | "replica.ready" | "replica.transaction" }>
+  /** Delivery v3: the connection's pending presence changes (or a resync snapshot) ride in the tick's batch. */
+  | Extract<ServerMessage, { type: "presence.patch" | "presence.snapshot" }>;
+
+/**
+ * Expands a `replica.batch` message into the per-subscription frames the
+ * pre-batch protocol sent, in order. `bindings` maps stream token to the
+ * subscription ids of this socket and is updated by `replica.stream` items.
+ */
+export function expandReplicaBatch(
+  batch: Extract<ServerMessage, { type: "replica.batch" }>,
+  bindings: Map<string, string[]>,
+): ServerMessage[] {
+  const messages: ServerMessage[] = [];
+  for (const item of batch.items) {
+    if (item.type === "replica.stream") {
+      for (const [stream, ids] of bindings) {
+        const index = ids.indexOf(item.id);
+        if (index >= 0 && stream !== item.stream) {
+          ids.splice(index, 1);
+          if (ids.length === 0) bindings.delete(stream);
+        }
+      }
+      const ids = bindings.get(item.stream);
+      if (!ids) bindings.set(item.stream, [item.id]);
+      else if (!ids.includes(item.id)) ids.push(item.id);
+      continue;
+    }
+    if (item.type === "replica.delta" || item.type === "replica.ready") {
+      for (const id of bindings.get(item.id) ?? []) messages.push({ ...item, id } as ServerMessage);
+      continue;
+    }
+    messages.push(item as ServerMessage);
+  }
+  if (typeof batch.watermark === "number") messages.push({ type: "replica.watermark", revision: batch.watermark });
+  return messages;
+}

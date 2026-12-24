@@ -30,7 +30,7 @@ The package includes:
 - function manifest types
 - WebSocket client and server message unions
 - live-query result, progress, patch, and revision frames
-- durable sync open/batch-open, snapshot, delta, reset, ready, and cursor types
+- Replica Collection open/batch-open, snapshot, delta, reset, ready, and cursor types
 - browser telemetry and message trace types
 
 ## Related Packages
@@ -41,4 +41,6 @@ The package includes:
 
 ## Documentation
 
-Full docs live at https://desarso.github.io/gonvex/
+Full docs live at https://whagons-international.github.io/gonvex/
+
+[Public tenant authentication adds `public: true` to an `auth` frame](../../docs/public-functions.md).

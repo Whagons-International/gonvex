@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { classifyGonvexDiff, reconcileBrowserLabels, reconcileUiMergeStatus } = require('./pr-ui-policy.cjs');
 function fixture(files, changes = {}) {
-  const pr = { number: 7, state: 'open', draft: false, base: { ref: 'staging', sha: 'base' }, head: { sha: 'head' }, body: 'Browser-tested: no', user: { login: 'agent' }, changed_files: files.length, labels: ['needs-review', 'needs-browser-test'].map(name => ({name})), ...changes };
+  const pr = { number: 7, state: 'open', draft: false, base: { ref: 'main', sha: 'base' }, head: { sha: 'head' }, body: 'Browser-tested: no', user: { login: 'agent' }, changed_files: files.length, labels: ['needs-review', 'needs-browser-test'].map(name => ({name})), ...changes };
   const removed = [], added = [], comments = [], statuses = [];
   const github = { paginate: async endpoint => endpoint === 'files' ? files : endpoint === 'pulls' ? [pr] : [], rest: {
     pulls: { listFiles: 'files', listReviews: 'reviews', list: 'pulls', get: async () => ({data: pr}) },
@@ -16,7 +16,15 @@ test('backend diff removes false UI labels with provenance and passes UI policy'
   await reconcileBrowserLabels(f); await reconcileUiMergeStatus(f);
   assert.deepEqual(f.removed,['needs-review','needs-browser-test']); assert.equal(f.added.length,0);
   assert.match(f.comments[0], /Diff-only UI policy.*head head/);
-  assert.equal(f.statuses[0].state,'success'); assert.equal(f.statuses[0].context,'UI merge policy / staging');
+  assert.equal(f.statuses[0].state,'success'); assert.equal(f.statuses[0].context,'UI merge policy / main');
+});
+test('retired branch events leave labels and status untouched', async () => {
+  const f = fixture([{filename:'backend/api.ts'}], {base:{ref:'staging',sha:'base'}});
+  await reconcileBrowserLabels(f);
+  await reconcileUiMergeStatus(f);
+  assert.deepEqual(f.removed, []);
+  assert.deepEqual(f.added, []);
+  assert.deepEqual(f.statuses, []);
 });
 test('UI is pending even when review labels are absent and declarations say tested', async () => {
   const f = fixture([{filename:'apps/dashboard/src/pages/Task.tsx'}], {labels:[]});
@@ -41,7 +49,7 @@ test('holds, drafts and protected PRs keep labels untouched', async () => {
 test('existing structured product flags and review-app blockers survive non-UI classification', async () => {
   for (const signal of ['flag', 'review', 'app']) {
     const f = fixture([{filename:'backend/api.ts'}]);
-    f.github.paginate = async endpoint => endpoint === 'files' ? [{filename:'backend/api.ts'}] : endpoint === 'pulls' ? [f.pr] : endpoint === 'comments' && signal === 'flag' ? [{user:{login:'whagons-ai-review-codex[bot]'},body:'<!-- whagons-product-fit-flag v1 id=purpose state=open -->'}] : endpoint === 'reviews' && signal === 'review' ? [{user:{login:'desarso'},state:'CHANGES_REQUESTED'}] : endpoint === 'statuses' && signal === 'app' ? [{context:'UI merge policy / staging',state:'pending',target_url:'https://review.whagons.com/?pr=7',description:'Open product-fit flag'}] : [];
+    f.github.paginate = async endpoint => endpoint === 'files' ? [{filename:'backend/api.ts'}] : endpoint === 'pulls' ? [f.pr] : endpoint === 'comments' && signal === 'flag' ? [{user:{login:'whagons-ai-review-codex[bot]'},body:'<!-- whagons-product-fit-flag v1 id=purpose state=open -->'}] : endpoint === 'reviews' && signal === 'review' ? [{user:{login:'desarso'},state:'CHANGES_REQUESTED'}] : endpoint === 'statuses' && signal === 'app' ? [{context:'UI merge policy / main',state:'pending',target_url:'https://review.whagons.com/?pr=7',description:'Open product-fit flag'}] : [];
     await reconcileUiMergeStatus(f); assert.equal(f.statuses[0].state,'pending',signal);
   }
 });

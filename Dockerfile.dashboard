@@ -26,7 +26,7 @@ COPY apps/dashboard ./apps/dashboard
 RUN pnpm install --frozen-lockfile || true
 RUN pnpm approve-builds --all
 RUN pnpm install --frozen-lockfile
-RUN pnpm --filter @gonvex/protocol build && pnpm --filter @gonvex/client build && pnpm --filter @gonvex/react build
+RUN pnpm --filter '@gonvex/react...' -r build
 RUN pnpm --filter @gonvex/dashboard build
 
 # The server uses Node built-ins only. Keep npm, pnpm and build tools out of the runtime.

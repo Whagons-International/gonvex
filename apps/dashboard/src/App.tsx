@@ -42,11 +42,12 @@ import {
   faWrench,
 } from "@fortawesome/free-solid-svg-icons";
 import { GonvexClient } from "@gonvex/client";
+import { closeDashboardConnections as closeSystemConnections, DashboardLiveStore, watchDashboard } from "./dashboard-live";
 import type { GonvexAuthValue } from "@gonvex/react";
 import { Avatar, Button, Calendar, Card, Checkbox, Chip, DateField, DatePicker, ListBox, NumberField, SearchField, Select, Separator } from "@heroui/react";
 import { parseDate, type DateValue } from "@internationalized/date";
 import { Background, Controls, MarkerType, MiniMap, ReactFlow, applyNodeChanges, type Edge, type Node, type NodeChange } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type Dispatch, type FormEvent, type MutableRefObject, type ReactNode, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type Dispatch, type FormEvent, type MutableRefObject, type ReactNode, type SetStateAction } from "react";
 import type { JsonValue } from "@gonvex/protocol";
 import { api } from "../gonvex/_generated/api";
 import {
@@ -79,11 +80,19 @@ type DataTableInfo = {
   name: string;
   columns: string[];
   rowCount: number;
+  rowCountEstimated?: boolean;
 };
 
 type DataRowsResponse = {
   table: string;
   columns: string[];
+  rows: Record<string, unknown>[];
+  total?: number;
+  offset?: number;
+  limit?: number;
+};
+
+type TestGridResponse = {
   rows: Record<string, unknown>[];
   total?: number;
   offset?: number;
@@ -106,8 +115,15 @@ type FunctionInfo = {
   name: string;
   kind: string;
   realtime: string;
+  visibility: string;
   source: string;
   status: string;
+  actionProfile?: "standard" | "agent";
+  capabilities?: string;
+  classification?: "interactive" | "system" | "internal";
+  description?: string;
+  tags?: string[];
+  confirmation?: "none" | "required" | "destructive";
 };
 
 type ManifestResponse = {
@@ -115,8 +131,26 @@ type ManifestResponse = {
     kind: string;
     handler: string;
     file: string;
+    delivery?: "oneShot" | "live" | "replica";
+    replica?: { table?: string };
+    dependencies?: { liveQueryPlan?: { table?: string } };
+    actionProfile?: "standard" | "agent";
+    interactive?: boolean;
+    classification?: "interactive" | "system" | "internal";
+    description?: string;
+    agent?: { tags?: string[]; confirmation?: "none" | "required" | "destructive" };
+    actionCapabilities?: {
+      networkOrigins?: string[];
+      secrets?: string[];
+      tools?: Record<string, { kind: "query" | "reducer"; function: string }>;
+      scheduler?: boolean;
+      storage?: boolean;
+      sandbox?: { duckdb?: boolean };
+      functions?: boolean;
+    };
   }>;
   schema?: ManifestSchema;
+  visibility?: Record<string, unknown>;
 };
 
 type ManifestTable = {
@@ -124,7 +158,7 @@ type ManifestTable = {
 };
 
 type ManifestSchema = {
-  landlordTables?: Record<string, ManifestTable>;
+  controlPlaneTables?: Record<string, ManifestTable>;
   tenantTables?: Record<string, ManifestTable>;
   tables?: Record<string, ManifestTable>;
 };
@@ -138,12 +172,20 @@ type RuntimeFunctionMetricPoint = {
 
 type RuntimeFunctionMetrics = {
   kind: string;
+  /** Server-side counts since the runtime process started when `source` is
+   * "server" (profiler v2); browser-reported numbers otherwise. */
   calls: number;
   errors: number;
   averageDurationMs: number;
   lastDurationMs: number;
   lastCalledAt?: string;
   series: RuntimeFunctionMetricPoint[];
+  source?: "server";
+  cancelled?: number;
+  maxDurationMs?: number;
+  totalDurationMs?: number;
+  /** Browser telemetry (`client_duration_ms`, last 24 h). */
+  client?: { calls: number; errors: number; averageDurationMs: number; lastDurationMs: number; lastCalledAt?: string };
 };
 
 type RuntimeCacheMetricPoint = {
@@ -171,8 +213,8 @@ export type RuntimeLogEntry = {
   completedAt?: string;
   project?: string;
   tenant?: string;
-  userId?: string;
-  userEmail?: string;
+  accountId?: string;
+  accountEmail?: string;
   connectionId?: string;
   browser?: string;
   deviceType?: string;
@@ -185,6 +227,7 @@ export type RuntimeLogEntry = {
   cache?: string;
   source?: string;
   reason?: string;
+  delivery?: "oneShot" | "live" | "replica";
   request?: unknown;
   requestSizeBytes?: number;
   resultCount?: number;
@@ -193,13 +236,13 @@ export type RuntimeLogEntry = {
 type RuntimeRunningMetrics = {
   current: Record<string, number>;
   total: number;
-  series: { time: string; query: number; mutation: number; action: number }[];
+  series: { time: string; query: number; reducer: number; action: number }[];
 };
 
 type RuntimeWebSocketMetrics = {
   connections: number;
   subscriptions: number;
-  users?: number;
+  accounts?: number;
   details?: RuntimeWebSocketConnection[];
 };
 
@@ -207,8 +250,8 @@ type RuntimeWebSocketConnection = {
   id: string;
   project: string;
   tenant: string;
-  userId?: string;
-  userEmail?: string;
+  accountId?: string;
+  accountEmail?: string;
   authenticated: boolean;
   connectedAt: string;
   lastActiveAt: string;
@@ -325,7 +368,7 @@ type RuntimeMetricsResponse = {
     series: Array<{
       time: string;
       connections: number;
-      users: number;
+      accounts: number;
       subscriptions: number;
       cpuPercent: number;
       memoryBytes: number;
@@ -366,7 +409,7 @@ type DashboardSession = {
   name: string;
   avatarUrl?: string;
   provider?: "dev" | "gonvex" | "google";
-  role?: "admin" | "user";
+  role?: "admin" | "standard";
   accessToken?: string;
   expiresAt?: number;
 };
@@ -390,10 +433,10 @@ type ProjectTarget = {
   role?: "owner" | "admin" | "dev" | "viewer";
 };
 
-type DashboardUser = {
+type DashboardAccount = {
   email: string;
   name: string;
-  role: "admin" | "user";
+  role: "admin" | "standard";
 };
 
 type AccountAccessToken = {
@@ -494,14 +537,10 @@ type TestSortState = {
 type TestTaskGridArgs = {
   offset: number;
   limit: number;
-  columns: string[];
-  count: "false" | "estimate";
   search?: string;
   sort?: string;
   direction?: SortDirection;
   filters?: DataFilter[];
-  cursorCreatedAt?: string;
-  cursorId?: string;
 };
 
 type FileSortKey = "id" | "size" | "contentType" | "uploadedAt";
@@ -580,21 +619,21 @@ const pages: Page[] = [
     label: "Overview",
     eyebrow: "Runtime pulse",
     title: "Realtime control room",
-    description: "Watch the local project runtime, generated bindings, schema sync, and grid surface from one place.",
+    description: "Watch reducers, the committed change feed, generated bindings, and Live Query delivery from one place.",
   },
   {
     id: "functions",
     label: "Functions",
     eyebrow: "Function manifest",
     title: "Live backend surface",
-    description: "Queries, mutations, storage helpers, and LiveGrid registrations extracted from app-local Go files.",
+    description: "Queries, Reducers, and Actions declared by the TypeScript module, including Replica Collection and Live Query delivery.",
   },
   {
     id: "data",
     label: "Data",
-    eyebrow: "Schema sync",
-    title: "Postgres project schema",
-    description: "Tables, columns, and indexes defined in gonvex/schema.go and applied safely by the Gonvex Runtime.",
+    eyebrow: "Tenant Postgres",
+    title: "Committed application schema",
+    description: "Tables, columns, indexes, and authoritative change-feed coverage installed from TypeScript module migrations.",
   },
   {
     id: "test",
@@ -614,8 +653,8 @@ const pages: Page[] = [
     id: "errors",
     label: "Errors",
     eyebrow: "Issue intelligence",
-    title: "User error inbox",
-    description: "Grouped frontend failures enriched with tenant, release, user, and device impact.",
+    title: "Account error inbox",
+    description: "Grouped frontend failures enriched with tenant, release, Account, and device impact.",
   },
   {
     id: "files",
@@ -651,43 +690,41 @@ const functionColumns: GridColumn[] = [
   { title: "Function", id: "function", width: 180 },
   { title: "Kind", id: "kind", width: 120 },
   { title: "Realtime", id: "realtime", width: 120 },
+  { title: "Visibility", id: "visibility", width: 150 },
   { title: "Source", id: "source", width: 220 },
   { title: "Status", id: "status", width: 160 },
 ];
 
 const functionRows: GridRow[] = [
-  ["tasks.list", "query", "live", "gonvex/tasks.go", "ready"],
-  ["tasks.create", "mutation", "invalidates", "gonvex/tasks.go", "ready"],
-  ["tasks.randomizeStatusPriority", "mutation", "coalesced", "gonvex/tasks.go", "ready"],
-  ["files.createUploadUrl", "mutation", "storage", "gonvex/files.go", "ready"],
-  ["files.getUrl", "query", "storage", "gonvex/files.go", "ready"],
-  ["files.getMetadata", "query", "storage", "gonvex/files.go", "ready"],
-  ["files.delete", "mutation", "storage", "gonvex/files.go", "ready"],
-  ["tasks.grid", "liveGrid", "patch stream", "gonvex/tasks.go", "ready"],
+  ["tasks.list", "query", "Replica Collection", "tasks", "gonvex/tasks.ts", "ready"],
+  ["tasks.create", "reducer", "atomic transaction", "—", "gonvex/tasks.ts", "ready"],
+  ["tasks.randomizeStatusPriority", "reducer", "change feed", "—", "gonvex/tasks.ts", "ready"],
+  ["files.createUploadUrl", "action", "external work", "—", "gonvex/files.ts", "ready"],
+  ["files.getUrl", "action", "external work", "—", "gonvex/files.ts", "ready"],
+  ["files.getMetadata", "action", "external work", "—", "gonvex/files.ts", "ready"],
+  ["files.delete", "action", "external work", "—", "gonvex/files.ts", "ready"],
+  ["tasks.grid", "query", "Live Query", "tasks", "gonvex/tasks.ts", "ready"],
 ];
 
-const functions: FunctionInfo[] = functionRows.map(([name, kind, realtime, source, status]) => ({
+const functions: FunctionInfo[] = functionRows.map(([name, kind, realtime, visibility, source, status]) => ({
   name,
   kind,
   realtime,
+  visibility,
   source,
   status,
 }));
 
-function realtimeLabel(kind: string): string {
+function realtimeLabel(kind: string, delivery?: "oneShot" | "live" | "replica", actionProfile?: "standard" | "agent"): string {
+  if (kind === "query" && delivery === "live") return "Live Query";
+  if (kind === "query" && delivery === "replica") return "Replica Collection";
   switch (kind) {
     case "query":
-      return "live";
-    case "mutation":
-      return "invalidates";
-    case "liveGrid":
-      return "patch stream";
+      return "one-shot";
+    case "reducer":
+      return "atomic transaction";
     case "action":
-      return "async";
-    case "http":
-      return "route";
-    case "internalMutation":
-      return "internal";
+      return actionProfile === "agent" ? "Agent Action" : "external work";
     default:
       return "registered";
   }
@@ -699,14 +736,38 @@ function manifestFunctionsToRows(payload: ManifestResponse): FunctionInfo[] {
     .map(([name, entry]) => ({
       name,
       kind: entry.kind,
-      realtime: realtimeLabel(entry.kind),
+      realtime: realtimeLabel(entry.kind, entry.delivery, entry.actionProfile),
+      visibility: (() => {
+        const table = entry.replica?.table ?? entry.dependencies?.liveQueryPlan?.table;
+        if (!table) return "—";
+        return payload.visibility?.[table] ? table : "missing plan";
+      })(),
       source: entry.file || entry.handler,
       status: "ready",
+      actionProfile: entry.actionProfile,
+      classification: entry.classification,
+      description: entry.description,
+      tags: entry.agent?.tags ?? [],
+      confirmation: entry.agent?.confirmation ?? "none",
+      capabilities: (() => {
+        const declared = entry.actionCapabilities;
+        if (!declared) return "none";
+        const values = [
+          ...(Object.keys(declared.tools ?? {}).length ? [`${Object.keys(declared.tools ?? {}).length} tools`] : []),
+          ...(declared.networkOrigins?.length ? [`${declared.networkOrigins.length} origins`] : []),
+          ...(declared.secrets?.length ? [`${declared.secrets.length} secrets`] : []),
+          ...(declared.scheduler ? ["scheduler"] : []),
+          ...(declared.storage ? ["storage"] : []),
+          ...(declared.sandbox ? [declared.sandbox.duckdb ? "sandbox + DuckDB" : "sandbox"] : []),
+          ...(declared.functions ? ["interactive catalog"] : []),
+        ];
+        return values.join(", ") || "none";
+      })(),
     }));
 }
 
 function functionInfosToRows(items: FunctionInfo[]): GridRow[] {
-  return items.map((item) => [item.name, item.kind, item.realtime, item.source, item.status]);
+  return items.map((item) => [item.name, item.kind, item.realtime, item.visibility, item.source, item.status]);
 }
 
 function formatDuration(ms: number): string {
@@ -726,7 +787,7 @@ function buildFunctionStats(metrics: RuntimeFunctionMetrics | undefined, cache: 
   const hasCacheRequests = (cache?.requests ?? 0) > 0;
   return [
     {
-      label: "Function Calls",
+      label: metrics?.source === "server" ? "Function Calls (server, since start)" : "Function Calls",
       value: String(metrics?.calls ?? 0),
       tone: "blue",
       series: functionSeries.map((point) => point.calls),
@@ -777,8 +838,8 @@ function logEntryText(entry: RuntimeLogEntry): string {
     entry.executionId ?? "",
     entry.operationId ?? "",
     entry.tenant ?? "",
-    entry.userId ?? "",
-    entry.userEmail ?? "",
+    entry.accountId ?? "",
+    entry.accountEmail ?? "",
     entry.connectionId ?? "",
     entry.browser ?? "",
     entry.path,
@@ -815,7 +876,7 @@ export function runtimeLogSourceSummary(entry: RuntimeLogEntry): RuntimeLogSourc
     return { key: "database", group: "database", label: "Database", tableLabel: "DB", detail: "Database executed" };
   }
   if (source === "websocket") {
-    return { key: "websocket", group: "websocket", label: "WebSocket", tableLabel: "WebSocket", detail: "Durable sync protocol" };
+    return { key: "websocket", group: "websocket", label: "WebSocket", tableLabel: "WebSocket", detail: "Replica transaction stream" };
   }
   return {
     key: "unknown",
@@ -926,7 +987,8 @@ const dashboardDatabaseModesKey = "gonvex-dashboard-database-modes";
 const dashboardDetectedTenantsKey = "gonvex-dashboard-detected-tenants";
 const dashboardHideTestTenantsKey = "gonvex-dashboard-hide-test-tenants";
 const logsColumnWidthsKey = "gonvex-logs-column-widths";
-const landlordDataSourceID = "__gonvex_landlord__";
+const controlPlaneDataSourceID = "__gonvex_control_plane__";
+const controlPlaneDataSourceURLValue = "control-plane";
 const dataDatabaseQueryParam = "db";
 const dataTableQueryParam = "table";
 const dataSearchQueryParam = "q";
@@ -1209,12 +1271,12 @@ export function shouldRestoreDashboardCookieSession(session: DashboardSession | 
   return session?.provider !== "google";
 }
 
-async function validateNativeDashboardSession(accessToken: string, user: NonNullable<GonvexAuthValue["user"]>): Promise<DashboardSession> {
+async function validateNativeDashboardSession(accessToken: string, account: NonNullable<GonvexAuthValue["account"]>): Promise<DashboardSession> {
   const response = await fetch(`${runtimeBaseURL}/dev/auth/me`, {
     headers: { authorization: `Bearer ${accessToken}` },
   });
   const payload = await response.json().catch(() => ({})) as {
-    account?: { email?: string; name?: string; role?: "admin" | "user" };
+    account?: { email?: string; name?: string; role?: "admin" | "standard" };
     error?: string;
   };
   if (!response.ok || !payload.account?.email) {
@@ -1222,9 +1284,9 @@ async function validateNativeDashboardSession(accessToken: string, user: NonNull
   }
   return {
     accessToken,
-    avatarUrl: user.picture,
+    avatarUrl: account.picture,
     email: payload.account.email,
-    name: payload.account.name || user.name || payload.account.email,
+    name: payload.account.name || account.name || payload.account.email,
     provider: "google",
     role: payload.account.role,
   };
@@ -1245,10 +1307,10 @@ function loadProjectTargets(): ProjectTarget[] {
     }
   }
 
-  // In a hosted, multi-user deployment (dashboard auth enabled) the project
-  // list comes from the runtime API, already scoped per signed-in user by
+  // In a hosted, multi-account deployment (dashboard auth enabled) the project
+  // list comes from the runtime API, already scoped per signed-in Account by
   // canAccessProject. Seeding a bundled placeholder here would surface an
-  // ownerless phantom project to every user — e.g. a stale VITE_GONVEX_PROJECT_ID
+  // ownerless phantom project to every Account — e.g. a stale VITE_GONVEX_PROJECT_ID
   // baked into the build showing up as "<id> project" for invited members who
   // aren't actually on it. Only seed the template project in the local-dev/test
   // flow where there is no runtime-backed project list.
@@ -1367,75 +1429,79 @@ export function dashboardMetricsWebSocketProtocols(token: string): string[] {
   return normalized ? [`gonvex-dashboard-auth.${normalized}`] : [];
 }
 
+const metricsStore = new DashboardLiveStore((key, next, fail) => {
+  const { url, baseURL, project, token } = JSON.parse(key) as { url: string; baseURL: string; project: string; token: string };
+  let closed = false;
+  let socket: WebSocket | undefined;
+  let reconnect: ReturnType<typeof setTimeout> | undefined;
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  let attempts = 0;
+  const controller = new AbortController();
+  let fallbackStarted = false;
+  const fallback = () => {
+    if (closed || fallbackStarted) return;
+    fallbackStarted = true;
+    const headers = new Headers({ "x-gonvex-project-id": project });
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    void fetch(`${baseURL}/dev/metrics`, { headers, signal: controller.signal })
+      .then((response) => response.ok ? response.json() : Promise.reject(new Error(response.statusText)))
+      .then((value) => { if (!closed) next(value); })
+      .catch((error: Error) => { if (!closed) fail(error); });
+  };
+  const connect = () => {
+    if (closed) return;
+    const protocols = dashboardMetricsWebSocketProtocols(token);
+    socket = protocols.length ? new WebSocket(url, protocols) : new WebSocket(url);
+    socket.addEventListener("message", (event) => {
+      try {
+        const message = JSON.parse(String(event.data)) as { type?: string; metrics?: RuntimeMetricsResponse };
+        if (!closed && message.type === "metrics" && message.metrics) {
+          attempts = 0;
+          clearTimeout(fallbackTimer);
+          controller.abort();
+          next(message.metrics);
+        }
+      } catch { /* Ignore malformed stream frames. */ }
+    });
+    socket.addEventListener("error", fallback);
+    socket.addEventListener("close", () => {
+      if (closed) return;
+      fallback();
+      reconnect = setTimeout(connect, Math.min(250 * 2 ** attempts++, 5000));
+    });
+  };
+  connect();
+  fallbackTimer = setTimeout(fallback, 2000);
+  return () => {
+    closed = true;
+    clearTimeout(reconnect);
+    clearTimeout(fallbackTimer);
+    controller.abort();
+    socket?.close();
+  };
+});
+
+function closeDashboardConnections() {
+  metricsStore.close();
+  closeSystemConnections();
+}
+
 function useRuntimeMetrics(project: ProjectTarget, enabled = true) {
   const [metrics, setMetrics] = useState<RuntimeMetricsResponse | null>(null);
   const [reachable, setReachable] = useState(true);
-
   useEffect(() => {
-    if (!enabled) {
+    const url = runtimeWebSocketURL(project, "/dev/metrics/stream");
+    if (!enabled || !url || typeof WebSocket === "undefined") {
       setMetrics(null);
       setReachable(false);
       return;
     }
-    const wsURL = runtimeWebSocketURL(project, "/dev/metrics/stream");
-    const baseURL = runtimeURLForProject(project);
-    if (!wsURL || !baseURL || typeof WebSocket === "undefined") {
-      setMetrics(null);
-      setReachable(false);
-      return;
-    }
-
-    let cancelled = false;
-    let fallbackStarted = false;
-    let receivedMetrics = false;
-    const loadFallbackOnce = () => {
-      if (fallbackStarted || cancelled || receivedMetrics) return;
-      fallbackStarted = true;
-      fetch(`${baseURL}/dev/metrics`, { headers: runtimeHeaders(project) })
-        .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.statusText))))
-        .then((payload: RuntimeMetricsResponse) => {
-          if (cancelled) return;
-          setMetrics(payload);
-          setReachable(true);
-        })
-        .catch(() => {
-          if (!cancelled) setReachable(false);
-        });
-    };
-
-    const url = new URL(wsURL);
-    url.searchParams.set("project", project.id);
-    const token = dashboardAccessToken();
-    const protocols = dashboardMetricsWebSocketProtocols(token);
-    const socket = protocols.length > 0
-      ? new WebSocket(url.toString(), protocols)
-      : new WebSocket(url.toString());
-    const fallbackTimer = window.setTimeout(loadFallbackOnce, 2000);
-    socket.addEventListener("open", () => {
-      window.clearTimeout(fallbackTimer);
-      if (!cancelled) setReachable(true);
-    });
-    socket.addEventListener("message", (event) => {
-      try {
-        const payload = JSON.parse(String(event.data)) as { type?: string; metrics?: RuntimeMetricsResponse };
-        if (!cancelled && payload.type === "metrics" && payload.metrics) {
-          receivedMetrics = true;
-          setMetrics(payload.metrics);
-          setReachable(true);
-        }
-      } catch {
-        // Ignore malformed stream frames.
-      }
-    });
-    socket.addEventListener("error", loadFallbackOnce);
-    socket.addEventListener("close", loadFallbackOnce);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(fallbackTimer);
-      socket.close();
-    };
+    const target = new URL(url);
+    target.searchParams.set("project", project.id);
+    return metricsStore.watch(JSON.stringify({ url: target.toString(), baseURL: runtimeURLForProject(project), project: project.id, token: dashboardAccessToken() }),
+      (value) => { setMetrics(value as RuntimeMetricsResponse); setReachable(true); },
+      () => { setMetrics(null); setReachable(false); });
   }, [enabled, project]);
-
   return { metrics, reachable, setMetrics };
 }
 
@@ -1543,23 +1609,17 @@ async function deleteRuntimeProject(projectID: string): Promise<void> {
   }
 }
 
-async function createDashboardUser(email: string, name: string, password: string, role: DashboardUser["role"]): Promise<DashboardUser> {
-  const response = await fetch(`${runtimeBaseURL}/dev/auth/users`, {
+async function createDashboardAccount(email: string, name: string, password: string, role: DashboardAccount["role"]): Promise<DashboardAccount> {
+  const response = await fetch(`${runtimeBaseURL}/dev/auth/accounts`, {
     body: JSON.stringify({ email, name, password, role }),
     headers: dashboardAuthHeaders({ "content-type": "application/json" }),
     method: "POST",
   });
-  const payload = await response.json().catch(() => ({} as { error?: string; user?: DashboardUser }));
-  if (!response.ok || !payload.user) throw new Error(payload.error ?? response.statusText);
-  return payload.user;
+  const payload = await response.json().catch(() => ({} as { error?: string; account?: DashboardAccount }));
+  if (!response.ok || !payload.account) throw new Error(payload.error ?? response.statusText);
+  return payload.account;
 }
 
-async function fetchAccountAccessTokens(): Promise<AccountAccessToken[]> {
-  const response = await fetch(`${runtimeBaseURL}/dev/auth/tokens`, { headers: dashboardAuthHeaders() });
-  const payload = await response.json().catch(() => ({} as { error?: string; tokens?: AccountAccessToken[] }));
-  if (!response.ok) throw new Error(payload.error ?? response.statusText);
-  return payload.tokens ?? [];
-}
 
 async function createGlobalAdminAccessToken(name: string, expiresAt?: string): Promise<CreatedAccountAccessToken> {
   const response = await fetch(`${runtimeBaseURL}/dev/auth/tokens`, {
@@ -1639,9 +1699,11 @@ function NotificationBell() {
   }, []);
 
   useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 30000);
-    return () => window.clearInterval(timer);
+    return watchDashboard(`${runtimeBaseURL}/dev/auth/notifications`, { headers: dashboardAuthHeaders() },
+      (payload: { notifications?: DashboardNotification[]; unread?: number }) => {
+        setNotifications(payload.notifications ?? []);
+        setUnread(payload.unread ?? 0);
+      }, () => { setNotifications([]); setUnread(0); });
   }, [refresh]);
 
   useEffect(() => {
@@ -2793,9 +2855,9 @@ function pathForProjectPage(projectID: string, id: PageID): string {
 }
 
 function dataSourceFromURL(): string {
-  if (typeof window === "undefined") return landlordDataSourceID;
+  if (typeof window === "undefined") return controlPlaneDataSourceID;
   const raw = new URLSearchParams(window.location.search).get(dataDatabaseQueryParam)?.trim() ?? "";
-  return raw && raw !== "landlord" ? raw : landlordDataSourceID;
+  return raw && raw !== controlPlaneDataSourceURLValue ? raw : controlPlaneDataSourceID;
 }
 
 function dataStateFromURL(): {
@@ -2808,7 +2870,7 @@ function dataStateFromURL(): {
   view: DataViewMode;
 } {
   if (typeof window === "undefined") {
-    return { filters: [], rowSearch: "", sort: null, sourceID: landlordDataSourceID, table: "", tableSearch: "", view: "rows" };
+    return { filters: [], rowSearch: "", sort: null, sourceID: controlPlaneDataSourceID, table: "", tableSearch: "", view: "rows" };
   }
   const params = new URLSearchParams(window.location.search);
   const sortKey = params.get(dataSortQueryParam)?.trim() ?? "";
@@ -2896,7 +2958,10 @@ function setDataStateInURL(update: {
   if (typeof window === "undefined") return;
   const url = new URL(window.location.href);
   if (update.sourceID !== undefined) {
-    url.searchParams.set(dataDatabaseQueryParam, update.sourceID && update.sourceID !== landlordDataSourceID ? update.sourceID : "landlord");
+    url.searchParams.set(
+      dataDatabaseQueryParam,
+      update.sourceID && update.sourceID !== controlPlaneDataSourceID ? update.sourceID : controlPlaneDataSourceURLValue,
+    );
   }
   if (update.table !== undefined) {
     if (update.table) url.searchParams.set(dataTableQueryParam, update.table);
@@ -2991,11 +3056,6 @@ function tenantLooksInternalOrTest(tenant: TenantTarget): boolean {
   });
 }
 
-function tablesLookMultiTenant(tables: DataTableInfo[]): boolean {
-  const names = new Set(tables.map((table) => table.name));
-  return names.has("tenants") && (names.has("userTenantMap") || names.has("users"));
-}
-
 function useViewportHeight() {
   const [height, setHeight] = useState(() => window.innerHeight);
 
@@ -3049,7 +3109,7 @@ function projectByID(projects: ProjectTarget[], id: string | null): ProjectTarge
 function visibleProjectsForSession(projects: ProjectTarget[], session: DashboardSession): ProjectTarget[] {
   const email = session.email.toLowerCase();
   return projects.filter((project) => {
-    // Runtime projects are already access-scoped per user by the server
+    // Runtime projects are already access-scoped per Account by the server
     // (canAccessProject covers ownership AND gonvex_project_members). The
     // /dev/projects response doesn't echo membership back as `sharedWith`, so
     // re-filtering on ownerEmail here would wrongly hide a project a member was
@@ -3350,6 +3410,7 @@ function ManifestGrid(props: {
 }
 
 export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
+  useEffect(() => () => closeDashboardConnections(), []);
   const [activePage, setActivePage] = useState<PageID>(() => pageFromPath(window.location.pathname));
   const [theme, setTheme] = useState<ThemeMode>(() => storedTheme());
   const [signedOut, setSignedOut] = useState(() => window.location.pathname === "/login");
@@ -3379,7 +3440,6 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
   const activeProject = projectByID(visibleProjects, activeProjectID);
   const activeProjectRef = useRef<ProjectTarget | null>(null);
   activeProjectRef.current = activeProject;
-  const didAutoDiscoverProjects = useRef(false);
   const activePages = activeProject ? pagesForProject(activeProject) : pages;
   const page = activePages.find((item) => item.id === activePage) ?? activePages[0] ?? getPage("overview");
   const activeDatabaseMode = activeProject ? activeProject.databaseMode ?? databaseModeForProject(databaseModes, activeProject.id) : "single";
@@ -3394,6 +3454,7 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
     || (Boolean(session.accessToken) && session.accessToken === validatedNativeAccessToken);
 
   const login = (nextSession: DashboardSession) => {
+    closeDashboardConnections();
     setSignedOut(false);
     setSession(nextSession);
     window.localStorage.setItem(dashboardSessionKey, JSON.stringify(nextSession));
@@ -3418,6 +3479,9 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
   };
 
   const logout = () => {
+    closeDashboardConnections();
+    for (const client of gonvexClients.values()) client.close();
+    gonvexClients.clear();
     void destroyDashboardPasswordSession();
     if (nativeAuth?.isAuthenticated) void nativeAuth.signOut();
     setSignedOut(true);
@@ -3468,10 +3532,10 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
     return { project: ownedProject, databaseMode, projectKey: createdProject.projectKey };
   };
 
-  const createUser = async (email: string, name: string, password: string, role: DashboardUser["role"]): Promise<DashboardUser> => {
-    const user = await createDashboardUser(email, name, password, role);
-    reportAction(`Created ${user.email}`);
-    return user;
+  const createAccount = async (email: string, name: string, password: string, role: DashboardAccount["role"]): Promise<DashboardAccount> => {
+    const account = await createDashboardAccount(email, name, password, role);
+    reportAction(`Created ${account.email}`);
+    return account;
   };
 
   const deleteProject = async (projectID: string) => {
@@ -3509,7 +3573,7 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
       window.localStorage.setItem(dashboardDatabaseModesKey, JSON.stringify(next));
       return next;
     });
-    reportAction(mode === "multiTenant" ? "Using landlord and tenant databases" : "Using a single project database");
+    reportAction(mode === "multiTenant" ? "Using Control Plane and tenant databases" : "Using a single project database");
     void updateRuntimeProject(previousProject, { databaseMode: mode })
       .then((savedProject) => {
         setProjects((current) => current.map((project) => (
@@ -3635,14 +3699,14 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
   }, []);
 
   useEffect(() => {
-    if (!nativeAuth || nativeAuth.isLoading || !nativeAuth.isAuthenticated || !nativeAuth.user) return;
+    if (!nativeAuth || nativeAuth.isLoading || !nativeAuth.isAuthenticated || !nativeAuth.account) return;
     let cancelled = false;
-    const user = nativeAuth.user;
+    const account = nativeAuth.account;
     setValidatedNativeAccessToken("");
     void nativeAuth.fetchAccessToken?.({ forceRefreshToken: false })
       .then(async (accessToken) => {
         if (!accessToken) throw new Error("The Gonvex Google session did not provide an access token.");
-        const nextSession = await validateNativeDashboardSession(accessToken, user);
+        const nextSession = await validateNativeDashboardSession(accessToken, account);
         if (cancelled) return;
         setNativeLoginError("");
         restoreSession(nextSession);
@@ -3651,6 +3715,7 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
       .catch((error) => {
         if (cancelled) return;
         setNativeLoginError(error instanceof Error ? error.message : "Google sign-in failed.");
+        closeDashboardConnections();
         setSignedOut(true);
         setSession(null);
         setActiveProjectID(null);
@@ -3666,6 +3731,7 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
     // The dashboard's display session mirrors the native rotating session. Do
     // not leave a stale Google dashboard session usable in the UI after the
     // native refresh token expires or is revoked.
+    closeDashboardConnections();
     setSignedOut(true);
     setSession(null);
     setActiveProjectID(null);
@@ -3711,16 +3777,26 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
   }, [theme]);
 
   useEffect(() => {
-    if (didAutoDiscoverProjects.current) return;
-    if (loginRequired && !session) return;
-    // A cached Google display session can contain an expired access token while
-    // GonvexAuthProvider restores and refreshes the real native session. Wait
-    // for /dev/auth/me to validate that fresh token before requesting projects,
-    // otherwise the first navigation gets a one-shot 401 and only reload works.
-    if (!nativeGoogleSessionReady) return;
-    didAutoDiscoverProjects.current = true;
-    void refreshRuntimeProjects();
-  }, [loginRequired, nativeGoogleSessionReady, refreshRuntimeProjects, session]);
+    if ((loginRequired && !session) || !nativeGoogleSessionReady) return;
+    setProjectDiscoveryLoading(true);
+    return watchDashboard(`${runtimeBaseURL}/dev/projects`, { headers: dashboardAuthHeaders() },
+      (payload: { projects?: Array<Partial<ProjectTarget> & { id: string; name: string }> }) => {
+        const nextProjects = (payload.projects ?? []).map(projectFromRuntime);
+        setProjects((current) => mergeRuntimeProjects(current, nextProjects));
+        setProjectDiscoveryError("");
+        setProjectDiscoveryLoading(false);
+        const requested = projectIDFromPath(window.location.pathname);
+        const preferred = nextProjects.find((project) => project.id === requested)
+          ?? preferredRuntimeProject(activeProjectRef.current, nextProjects);
+        if (!isProjectChooserPath(window.location.pathname) && preferred && !activeProjectRef.current) {
+          setActiveProjectID(preferred.id);
+          window.localStorage.setItem(dashboardProjectKey, preferred.id);
+        }
+      }, (error) => {
+        setProjectDiscoveryError(error.message);
+        setProjectDiscoveryLoading(false);
+      });
+  }, [loginRequired, nativeGoogleSessionReady, session?.accessToken]);
 
   useEffect(() => {
     if (!actionMessage) return;
@@ -3751,7 +3827,7 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
     return (
       <ProjectsPage
         onCreateProject={createProject}
-        onCreateUser={createUser}
+        onCreateAccount={createAccount}
         onDeleteProject={deleteProject}
         onLogout={logout}
         onOpenProject={openProject}
@@ -3769,7 +3845,7 @@ export function App({ nativeAuth }: { nativeAuth?: GonvexAuthValue } = {}) {
   }
 
   return (
-    <main className="app-shell" data-theme={theme}>
+    <main className="app-shell" data-theme={theme} key={`${activeProject.id}:${session?.accessToken ?? session?.email ?? "local"}`}>
       <aside className="sidebar" aria-label="Dashboard navigation">
         <div className="brand-lockup" aria-label="Gonvex dashboard">
           <span className="brand-mark">G</span>
@@ -4067,7 +4143,7 @@ function LoginPage(props: {
 
 function ProjectsPage(props: {
   onCreateProject: (name: string, databaseMode: DatabaseMode) => Promise<CreatedProject>;
-  onCreateUser: (email: string, name: string, password: string, role: DashboardUser["role"]) => Promise<DashboardUser>;
+  onCreateAccount: (email: string, name: string, password: string, role: DashboardAccount["role"]) => Promise<DashboardAccount>;
   onDeleteProject: (projectID: string) => Promise<void>;
   onLogout: () => void;
   onOpenProject: (projectID: string) => void;
@@ -4089,13 +4165,13 @@ function ProjectsPage(props: {
   const [createdProject, setCreatedProject] = useState<CreatedProject | null>(null);
   const [deletingProjectID, setDeletingProjectID] = useState<string | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [userOpen, setUserOpen] = useState(false);
-  const [userEmail, setUserEmail] = useState("");
-  const [userName, setUserName] = useState("");
-  const [userPassword, setUserPassword] = useState("");
-  const [userRole, setUserRole] = useState<DashboardUser["role"]>("user");
-  const [userStatus, setUserStatus] = useState("");
-  const [userSaving, setUserSaving] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [accountEmail, setAccountEmail] = useState("");
+  const [accountName, setAccountName] = useState("");
+  const [accountPassword, setAccountPassword] = useState("");
+  const [accountRole, setAccountRole] = useState<DashboardAccount["role"]>("standard");
+  const [accountStatus, setAccountStatus] = useState("");
+  const [accountSaving, setAccountSaving] = useState(false);
 
   const closeCreateModal = () => {
     setCreateOpen(false);
@@ -4104,13 +4180,13 @@ function ProjectsPage(props: {
     setDatabaseMode("single");
   };
 
-  const closeUserModal = () => {
-    setUserOpen(false);
-    setUserEmail("");
-    setUserName("");
-    setUserPassword("");
-    setUserRole("user");
-    setUserStatus("");
+  const closeAccountModal = () => {
+    setAccountOpen(false);
+    setAccountEmail("");
+    setAccountName("");
+    setAccountPassword("");
+    setAccountRole("standard");
+    setAccountStatus("");
   };
 
   const createProject = async (event: FormEvent<HTMLFormElement>) => {
@@ -4140,18 +4216,18 @@ function ProjectsPage(props: {
     }
   };
 
-  const createUser = async (event: FormEvent<HTMLFormElement>) => {
+  const createAccount = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!userEmail.trim() || !userPassword) return;
-    setUserSaving(true);
-    setUserStatus("");
+    if (!accountEmail.trim() || !accountPassword) return;
+    setAccountSaving(true);
+    setAccountStatus("");
     try {
-      await props.onCreateUser(userEmail, userName, userPassword, userRole);
-      closeUserModal();
+      await props.onCreateAccount(accountEmail, accountName, accountPassword, accountRole);
+      closeAccountModal();
     } catch (error) {
-      setUserStatus(error instanceof Error ? error.message : "Could not create user");
+      setAccountStatus(error instanceof Error ? error.message : "Could not create account");
     } finally {
-      setUserSaving(false);
+      setAccountSaving(false);
     }
   };
 
@@ -4179,7 +4255,7 @@ function ProjectsPage(props: {
               <small>{props.session.role === "admin" ? "Administrator" : "Account"}</small>
             </span>
           </Button>
-          {props.session.role === "admin" ? <Button size="sm" variant="secondary" onPress={() => setUserOpen(true)}>New user</Button> : null}
+          {props.session.role === "admin" ? <Button size="sm" variant="secondary" onPress={() => setAccountOpen(true)}>New account</Button> : null}
           <ThemeToggle themeLabel={props.themeLabel} onToggle={props.onToggleTheme} />
           {props.authEnabled ? <Button size="sm" variant="ghost" onPress={props.onLogout}>Sign out</Button> : null}
         </div>
@@ -4237,49 +4313,49 @@ function ProjectsPage(props: {
 
       {profileOpen ? <AccountProfileDialog onClose={() => setProfileOpen(false)} session={props.session} /> : null}
 
-      {userOpen ? (
-        <div className="modal-backdrop" role="presentation" onMouseDown={closeUserModal}>
+      {accountOpen ? (
+        <div className="modal-backdrop" role="presentation" onMouseDown={closeAccountModal}>
           <section
-            aria-labelledby="create-user-title"
+            aria-labelledby="create-account-title"
             className="document-modal project-create-modal"
             onMouseDown={(event) => event.stopPropagation()}
             role="dialog"
           >
             <header>
               <div>
-                <h2 id="create-user-title">Create user</h2>
-                <p>New users can sign in and create their own projects. They only see existing projects after an invite.</p>
+                <h2 id="create-account-title">Create account</h2>
+                <p>New accounts can sign in and create projects. They only see existing projects after an invite.</p>
               </div>
-              <Button size="sm" variant="ghost" onPress={closeUserModal}>Close</Button>
+              <Button size="sm" variant="ghost" onPress={closeAccountModal}>Close</Button>
             </header>
-            <form className="project-modal-form" onSubmit={createUser}>
+            <form className="project-modal-form" onSubmit={createAccount}>
               <label className="setting-field">
                 <span>Email</span>
-                <input className="table-search" onChange={(event) => setUserEmail(event.target.value)} type="email" value={userEmail} />
+                <input className="table-search" onChange={(event) => setAccountEmail(event.target.value)} type="email" value={accountEmail} />
               </label>
               <label className="setting-field">
                 <span>Name</span>
-                <input className="table-search" onChange={(event) => setUserName(event.target.value)} value={userName} />
+                <input className="table-search" onChange={(event) => setAccountName(event.target.value)} value={accountName} />
               </label>
               <label className="setting-field">
                 <span>Password</span>
-                <input className="table-search" onChange={(event) => setUserPassword(event.target.value)} type="password" value={userPassword} />
+                <input className="table-search" onChange={(event) => setAccountPassword(event.target.value)} type="password" value={accountPassword} />
               </label>
               <AppSelect
                 ariaLabel="Dashboard role"
                 className="setting-field"
                 label="Dashboard role"
-                selectedKey={userRole}
-                onChange={(value) => setUserRole(value as DashboardUser["role"])}
+                selectedKey={accountRole}
+                onChange={(value) => setAccountRole(value as DashboardAccount["role"])}
                 options={[
-                  { value: "user", label: "User", description: "Can create own projects and access invited projects" },
-                  { value: "admin", label: "Admin", description: "Can create users; project access still requires ownership or invite" },
+                  { value: "standard", label: "Standard", description: "Can create projects and access invited projects" },
+                  { value: "admin", label: "Admin", description: "Can create accounts; project access still requires ownership or invite" },
                 ]}
               />
-              {userStatus ? <p className="project-modal-error">{userStatus}</p> : null}
+              {accountStatus ? <p className="project-modal-error">{accountStatus}</p> : null}
               <footer>
-                <Button variant="ghost" onPress={closeUserModal}>Cancel</Button>
-                <Button isDisabled={userSaving} type="submit" variant="primary">{userSaving ? "Creating" : "Create user"}</Button>
+                <Button variant="ghost" onPress={closeAccountModal}>Cancel</Button>
+                <Button isDisabled={accountSaving} type="submit" variant="primary">{accountSaving ? "Creating" : "Create account"}</Button>
               </footer>
             </form>
           </section>
@@ -4306,7 +4382,7 @@ function ProjectsPage(props: {
                 <div className="project-key-block">
                   <span>{createdProject.project.id}</span>
                   <output data-muted="true">
-                    {createdProject.databaseMode === "multiTenant" ? "Landlord + tenant databases" : "Single project database"}
+                    {createdProject.databaseMode === "multiTenant" ? "Control Plane + tenant databases" : "Single project database"}
                   </output>
                   <textarea
                     readOnly
@@ -4335,7 +4411,7 @@ function ProjectsPage(props: {
                   onChange={(value) => setDatabaseMode(value as DatabaseMode)}
                   options={[
                     { value: "single", label: "Single project database", description: "One database for project data" },
-                    { value: "multiTenant", label: "Landlord + tenant databases", description: "Project DB plus tenant DBs" },
+                    { value: "multiTenant", label: "Control Plane + tenant databases", description: "Project DB plus tenant DBs" },
                   ]}
                 />
                 {createError ? <p className="project-modal-error">{createError}</p> : null}
@@ -4390,17 +4466,15 @@ function AccountProfileDialog(props: { session: DashboardSession; onClose: () =>
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    void fetchAccountAccessTokens()
-      .then((nextTokens) => {
-        if (!cancelled) setTokens(nextTokens);
-      })
-      .catch((reason) => {
-        if (!cancelled) setError(reason instanceof Error ? reason.message : "Could not load API keys");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+    const stop = watchDashboard(`${runtimeBaseURL}/dev/auth/tokens`, { headers: dashboardAuthHeaders() },
+      (payload: { tokens?: AccountAccessToken[] }) => {
+        if (cancelled) return;
+        setTokens(payload.tokens ?? []); setLoading(false);
+      }, (error) => {
+        if (cancelled) return;
+        setTokens([]); setError(error.message); setLoading(false);
       });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; stop(); };
   }, []);
 
   const createToken = async (event: FormEvent<HTMLFormElement>) => {
@@ -4461,7 +4535,7 @@ function AccountProfileDialog(props: { session: DashboardSession; onClose: () =>
               <Avatar.Fallback>{profileInitials(props.session.name)}</Avatar.Fallback>
             </Avatar>
             <div>
-              <p className="eyebrow">Account control plane</p>
+              <p className="eyebrow">Control Plane account</p>
               <h2 id="account-profile-title">{props.session.name}</h2>
               <span>{props.session.email}</span>
             </div>
@@ -4585,7 +4659,7 @@ const HEALTH_COLORS = {
   cache: "var(--success)",
   latency: "var(--warning)",
   query: "#4f7cff",
-  mutation: "var(--success)",
+  reducer: "var(--success)",
   action: "var(--warning)",
   lag: "var(--accent)",
   completed: "var(--success)",
@@ -4782,7 +4856,7 @@ function OverviewPage(props: { project: ProjectTarget }) {
     for (const fn of Object.values(functions)) {
       totalCalls += fn.calls;
       totalErrors += fn.errors;
-      totalDuration += fn.averageDurationMs * fn.calls;
+      totalDuration += fn.totalDurationMs ?? fn.averageDurationMs * fn.calls;
     }
     const cacheSeries = (metrics?.cache?.series ?? []).map((point) => ({
       label: shortClockLabel(point.time),
@@ -4791,7 +4865,7 @@ function OverviewPage(props: { project: ProjectTarget }) {
     const runningSeries = (metrics?.running?.series ?? []).map((point) => ({
       label: shortClockLabel(point.time),
       Queries: point.query,
-      Mutations: point.mutation,
+      Reducers: point.reducer,
       Actions: point.action,
     }));
     const schedulerSeries = (metrics?.scheduler?.series ?? []).map((point) => ({
@@ -4803,14 +4877,14 @@ function OverviewPage(props: { project: ProjectTarget }) {
     const loadSeries = (metrics?.load?.series ?? []).map((point) => ({
       label: shortClockLabel(point.time),
       Connections: point.connections,
-      Users: point.users,
+      Accounts: point.accounts,
       Subscriptions: point.subscriptions,
       cpu: point.cpuPercent,
       memory: point.memoryBytes,
     }));
     const propagationSeries = (metrics?.propagation?.series ?? []).map((point) => ({
       label: shortClockLabel(point.time),
-      "Last user": point.maxMs,
+      "Last account": point.maxMs,
       p95: point.p95Ms,
       Average: point.averageMs,
       "Server max": point.serverMaxMs,
@@ -4874,7 +4948,7 @@ function OverviewPage(props: { project: ProjectTarget }) {
           <HealthStat label="Function calls" value={formatCount(derived.totalCalls)} sub={`${formatCount(derived.totalErrors)} errors`} />
           <HealthStat label="Failure rate" value={`${derived.failureRate.toFixed(1)}%`} tone={derived.failureRate > 0 ? "danger" : "success"} />
           <HealthStat label="Cache hit rate" value={`${cacheHitRate.toFixed(0)}%`} tone="success" />
-          <HealthStat label="Connections" value={String(connections)} sub={`${subscriptions} subscriptions`} />
+          <HealthStat label="Connections" value={String(connections)} sub={`${subscriptions} live streams`} />
           <HealthStat label="Running now" value={String(runningNow)} tone={runningNow > 0 ? "warning" : "default"} />
           <HealthStat label="Scheduler lag" value={formatDuration(lagMs)} sub={`${queued} queued`} tone={lagMs > 1000 ? "danger" : "default"} />
         </section>
@@ -4970,7 +5044,7 @@ function OverviewPage(props: { project: ProjectTarget }) {
           </div>
           <div className="health-grid">
             <HealthChartCard
-              title="Time to last user"
+              title="Time to last account"
               value={derived.propagationNow ? formatDuration(derived.propagationNow.maxMs || derived.propagationNow.serverMaxMs) : "—"}
               tone={derived.propagationNow && (derived.propagationNow.maxMs || derived.propagationNow.serverMaxMs) > (metrics?.propagation?.targetMs ?? 200) ? "danger" : "success"}
               hint="max commit→browser-ack delay, measured on the server clock (skew-free upper bound); 'Server max' isolates backend fan-out from network/browser time"
@@ -4983,10 +5057,10 @@ function OverviewPage(props: { project: ProjectTarget }) {
                   <Tooltip contentStyle={HEALTH_TOOLTIP_STYLE} labelStyle={{ color: "var(--muted)" }} formatter={(value) => formatDuration(Number(value))} />
                   <Legend wrapperStyle={{ fontSize: 11 }} iconType="plainline" />
                   <ReferenceLine y={metrics?.propagation?.targetMs ?? 200} stroke="var(--success)" strokeDasharray="4 4" label={{ value: "target", fontSize: 10, fill: "var(--muted)", position: "insideTopRight" }} />
-                  <Line type="monotone" dataKey="Last user" stroke={HEALTH_COLORS.errors} strokeWidth={2} dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="Last account" stroke={HEALTH_COLORS.errors} strokeWidth={2} dot={false} isAnimationActive={false} />
                   <Line type="monotone" dataKey="p95" stroke={HEALTH_COLORS.latency} strokeWidth={2} dot={false} isAnimationActive={false} />
                   <Line type="monotone" dataKey="Average" stroke={HEALTH_COLORS.query} strokeWidth={2} dot={false} isAnimationActive={false} />
-                  <Line type="monotone" dataKey="Server max" stroke={HEALTH_COLORS.mutation} strokeWidth={1.5} strokeDasharray="5 3" dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="Server max" stroke={HEALTH_COLORS.reducer} strokeWidth={1.5} strokeDasharray="5 3" dot={false} isAnimationActive={false} />
                 </LineChart>
               </ResponsiveContainer>
             </HealthChartCard>
@@ -5002,7 +5076,7 @@ function OverviewPage(props: { project: ProjectTarget }) {
             <span>last 3 h · 30s samples · all projects</span>
           </div>
           <div className="health-grid">
-            <HealthChartCard title="Connections & Users" value={String(connections)} hint="live sockets and distinct users, sampled every 30s">
+            <HealthChartCard title="Connections & Accounts" value={String(connections)} hint="live sockets and distinct accounts, sampled every 30s">
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={derived.loadSeries} margin={HEALTH_CHART_MARGIN}>
                   <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
@@ -5011,12 +5085,12 @@ function OverviewPage(props: { project: ProjectTarget }) {
                   <Tooltip contentStyle={HEALTH_TOOLTIP_STYLE} labelStyle={{ color: "var(--muted)" }} />
                   <Legend wrapperStyle={{ fontSize: 11 }} iconType="plainline" />
                   <Line type="monotone" dataKey="Connections" stroke={HEALTH_COLORS.query} strokeWidth={2} dot={false} isAnimationActive={false} />
-                  <Line type="monotone" dataKey="Users" stroke={HEALTH_COLORS.mutation} strokeWidth={2} dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="Accounts" stroke={HEALTH_COLORS.reducer} strokeWidth={2} dot={false} isAnimationActive={false} />
                 </LineChart>
               </ResponsiveContainer>
             </HealthChartCard>
 
-            <HealthChartCard title="Subscriptions" value={String(subscriptions)} hint="open query + sync subscriptions across all connections">
+            <HealthChartCard title="Live streams" value={String(subscriptions)} hint="Live Queries and Replica Collections across all connections">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={derived.loadSeries} margin={HEALTH_CHART_MARGIN}>
                   <defs>
@@ -5081,7 +5155,7 @@ function OverviewPage(props: { project: ProjectTarget }) {
                   <Tooltip contentStyle={HEALTH_TOOLTIP_STYLE} labelStyle={{ color: "var(--muted)" }} />
                   <Legend wrapperStyle={{ fontSize: 11 }} iconType="plainline" />
                   <Line type="monotone" dataKey="Queries" stroke={HEALTH_COLORS.query} strokeWidth={2} dot={false} isAnimationActive={false} />
-                  <Line type="monotone" dataKey="Mutations" stroke={HEALTH_COLORS.mutation} strokeWidth={2} dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="Reducers" stroke={HEALTH_COLORS.reducer} strokeWidth={2} dot={false} isAnimationActive={false} />
                   <Line type="monotone" dataKey="Actions" stroke={HEALTH_COLORS.action} strokeWidth={2} dot={false} isAnimationActive={false} />
                 </LineChart>
               </ResponsiveContainer>
@@ -5226,7 +5300,8 @@ function FunctionsPage(props: { project: ProjectTarget; themeMode: ThemeMode; on
   const functionStats = buildFunctionStats(selectedFunction ? runtimeMetrics?.functions[selectedFunction.name] : undefined, runtimeMetrics?.cache);
   const recentLogs = (runtimeMetrics?.logs ?? []).slice(0, 20);
   const visibleFunctions = runtimeFunctions.filter((item) =>
-    [item.name, item.kind, item.source].some((value) => value.toLowerCase().includes(search.toLowerCase())),
+    [item.name, item.kind, item.realtime, item.visibility, item.source, item.classification ?? "", item.description ?? "", ...(item.tags ?? [])]
+      .some((value) => value.toLowerCase().includes(search.toLowerCase())),
   );
   const runtimeFunctionRows = functionInfosToRows(runtimeFunctions);
 
@@ -5238,15 +5313,12 @@ function FunctionsPage(props: { project: ProjectTarget; themeMode: ThemeMode; on
     }
     let cancelled = false;
 
-    fetch(`${runtimeBaseURL}/dev/manifest`, { headers: runtimeHeaders(props.project) })
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.statusText))))
-      .then((payload: ManifestResponse) => {
+    const stop = watchDashboard(`${runtimeURLForProject(props.project)}/dev/manifest`, { headers: runtimeHeaders(props.project) }, (payload: ManifestResponse) => {
         if (cancelled) return;
         const nextFunctions = manifestFunctionsToRows(payload);
         setRuntimeFunctions(nextFunctions);
         setSelectedName((current) => (nextFunctions.some((item) => item.name === current) ? current : nextFunctions[0]?.name ?? ""));
-      })
-      .catch(() => {
+      }, () => {
         if (!cancelled) {
           setRuntimeFunctions([]);
           setSelectedName("");
@@ -5255,6 +5327,7 @@ function FunctionsPage(props: { project: ProjectTarget; themeMode: ThemeMode; on
 
     return () => {
       cancelled = true;
+      stop();
     };
   }, [props.project]);
 
@@ -5284,9 +5357,10 @@ function FunctionsPage(props: { project: ProjectTarget; themeMode: ThemeMode; on
               variant={item.name === selectedName ? "secondary" : "ghost"}
             >
               <span className="function-kind" aria-hidden="true">
-                {item.kind === "mutation" ? "fn" : "q"}
+                {item.kind === "reducer" ? "r" : item.kind === "action" ? "a" : "q"}
               </span>
               <span>{item.name}</span>
+              {item.classification === "interactive" ? <span className="function-agent-marker">agent</span> : null}
             </Button>
           ))}
         </div>
@@ -5302,7 +5376,8 @@ function FunctionsPage(props: { project: ProjectTarget; themeMode: ThemeMode; on
                   {selectedFunction.kind}
                 </Chip>
               </div>
-              <p>{selectedFunction.source}</p>
+              <p>{selectedFunction.description || "No description declared."}</p>
+              <p>{selectedFunction.realtime} · {selectedFunction.classification ?? "system"} · confirmation {selectedFunction.confirmation ?? "none"} · visibility {selectedFunction.visibility} · capabilities {selectedFunction.capabilities ?? "none"} · {selectedFunction.source}</p>
             </div>
             <Button size="sm" variant="primary" onPress={() => props.onAction(`${selectedFunction.name} queued for local execution MVP`)}>
               Run Function
@@ -5371,6 +5446,8 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
   const [tenants, setTenants] = useState<TenantTarget[]>([]);
   const [selectedTenant, setSelectedTenant] = useState(() => dataSourceFromURL());
   const [selectedTable, setSelectedTable] = useState(() => dataStateFromURL().table);
+  // Administrative `/dev/data` pagination is an operator-facing REST view,
+  // not application state. App Live Queries below read only LocalReplica.
   const [rowCache, setRowCache] = useState<Record<number, Record<string, unknown>>>({});
   const [requestedOffset, setRequestedOffset] = useState(0);
   const [visibleOffset, setVisibleOffset] = useState(0);
@@ -5414,7 +5491,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
   rowCacheRef.current = rowCache;
   requestedOffsetRef.current = requestedOffset;
   const multiTenantMode = props.databaseMode === "multiTenant" || detectedMultiTenant;
-  const currentTenantID = multiTenantMode && selectedTenant !== landlordDataSourceID ? selectedTenant : "";
+  const currentTenantID = multiTenantMode && selectedTenant !== controlPlaneDataSourceID ? selectedTenant : "";
   const activeTenant = tenants.find((tenant) => tenant.id === currentTenantID) ?? null;
   const visibleTenants = useMemo(
     () => props.hideTestTenants ? tenants.filter((tenant) => !tenantLooksInternalOrTest(tenant)) : tenants,
@@ -5428,7 +5505,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
 
   useEffect(() => {
     const state = dataStateFromURL();
-    setSelectedTenant(props.databaseMode === "multiTenant" ? state.sourceID : landlordDataSourceID);
+    setSelectedTenant(props.databaseMode === "multiTenant" ? state.sourceID : controlPlaneDataSourceID);
     setSelectedTable(state.table);
     setTableSearch(state.tableSearch);
     setRowSearchInput(state.rowSearch);
@@ -5443,8 +5520,8 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
 
   useEffect(() => {
     if (multiTenantMode) return;
-    setSelectedTenant(landlordDataSourceID);
-    setDataSourceInURL(landlordDataSourceID, true);
+    setSelectedTenant(controlPlaneDataSourceID);
+    setDataSourceInURL(controlPlaneDataSourceID, true);
     setTenants([]);
     setSelectedTable("");
     setRowCache({});
@@ -5455,7 +5532,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
   useEffect(() => {
     const onPopState = () => {
       const state = dataStateFromURL();
-      setSelectedTenant(multiTenantMode ? state.sourceID : landlordDataSourceID);
+      setSelectedTenant(multiTenantMode ? state.sourceID : controlPlaneDataSourceID);
       setSelectedTable(state.table);
       setTableSearch(state.tableSearch);
       setRowSearchInput(state.rowSearch);
@@ -5503,9 +5580,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
     }
 
     const params = new URLSearchParams({ project: props.project.id });
-    fetch(`${baseURL}/dev/tenants?${params.toString()}`, { headers: runtimeHeaders(props.project) })
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.statusText))))
-      .then((payload: { tenants?: TenantTarget[] }) => {
+    const stop = watchDashboard(`${baseURL}/dev/tenants?${params.toString()}`, { headers: runtimeHeaders(props.project) }, (payload: { tenants?: TenantTarget[] }) => {
         if (cancelled) return;
         const nextTenants = payload.tenants ?? [];
         const selectableTenants = props.hideTestTenants ? nextTenants.filter((tenant) => !tenantLooksInternalOrTest(tenant)) : nextTenants;
@@ -5514,19 +5589,19 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
         if (hasTenants) setDetectedMultiTenant(true);
         props.onTenantsDetected?.(hasTenants);
         setSelectedTenant((current) => {
-          const nextSource = current === landlordDataSourceID || selectableTenants.some((tenant) => tenant.id === current)
+          const nextSource = current === controlPlaneDataSourceID || selectableTenants.some((tenant) => tenant.id === current)
             ? current
-            : landlordDataSourceID;
+            : controlPlaneDataSourceID;
           if (nextSource !== current) setDataSourceInURL(nextSource, true);
           return nextSource;
         });
-      })
-      .catch(() => {
+      }, () => {
         if (!cancelled) setTenants([]);
       });
 
     return () => {
       cancelled = true;
+      stop();
     };
   }, [props.hideTestTenants, props.project]);
 
@@ -5534,8 +5609,8 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
     if (!props.hideTestTenants || !currentTenantID) return;
     const selected = tenants.find((tenant) => tenant.id === currentTenantID);
     if (!selected || !tenantLooksInternalOrTest(selected)) return;
-    setSelectedTenant(landlordDataSourceID);
-    setDataSourceInURL(landlordDataSourceID, true);
+    setSelectedTenant(controlPlaneDataSourceID);
+    setDataSourceInURL(controlPlaneDataSourceID, true);
     setSelectedTable("");
     setRowCache({});
     setRequestedOffset(0);
@@ -5565,21 +5640,14 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
     if (currentTenantID) params.set("tenant", currentTenantID);
     const tablesQuery = params.toString();
     const tablesURL = `${baseURL}/dev/data/tables${tablesQuery ? `?${tablesQuery}` : ""}`;
-    fetch(tablesURL, { headers: runtimeHeaders(props.project, undefined, currentTenantID) })
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.statusText))))
-      .then((payload: { tables: DataTableInfo[] }) => {
+    const stop = watchDashboard(tablesURL, { headers: runtimeHeaders(props.project, undefined, currentTenantID) }, (payload: { tables: DataTableInfo[] }) => {
         if (cancelled) return;
         const nextTables = payload.tables ?? [];
-        if (!currentTenantID && tablesLookMultiTenant(nextTables)) {
-          setDetectedMultiTenant(true);
-          props.onTenantsDetected?.(true);
-        }
         setTables(nextTables);
-        setStatus(currentTenantID ? `Viewing tenant database: ${activeTenantDisplay}` : "Viewing landlord / project database");
+        setStatus(currentTenantID ? `Viewing tenant database: ${activeTenantDisplay}` : "Viewing Control Plane / project database");
         setRuntimeAvailable(true);
         setSelectedTable((current) => (nextTables.some((table) => table.name === current) ? current : nextTables[0]?.name ?? ""));
-      })
-      .catch(() => {
+      }, () => {
         if (!cancelled) {
           setTables([]);
           setSelectedTable("");
@@ -5590,6 +5658,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
 
     return () => {
       cancelled = true;
+      stop();
     };
   }, [activeTenantDisplay, currentTenantID, props.project, refreshKey]);
 
@@ -5638,31 +5707,31 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
 
     inFlightOffsetRef.current = requestedOffset;
 
-    fetch(`${baseURL}/dev/data/tables/${selectedTable}/rows?${params.toString()}`, {
+    let receivedRows = false;
+    const stop = watchDashboard(`${baseURL}/dev/data/tables/${selectedTable}/rows?${params.toString()}`, {
       headers: runtimeHeaders(props.project, undefined, currentTenantID),
       signal: controller.signal,
-    })
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.statusText))))
-      .then((payload: DataRowsResponse) => {
+    }, (payload: DataRowsResponse) => {
         if (cancelled) return;
         const offset = payload.offset ?? requestedOffset;
         if (offset !== requestedOffsetRef.current) return;
-        setRowCache((current) => mergeRowsIntoCache(current, payload.rows, offset));
+        const changed = receivedRows;
+        receivedRows = true;
+        setRowCache((current) => mergeRowsIntoCache(changed ? {} : current, payload.rows, offset));
         setMatchingRows(payload.total ?? (rowSearch.trim() || filtersKey !== "[]" ? payload.rows.length : activeTable.rowCount));
         setStatus(payload.total === undefined
           ? "Connected to Gonvex Runtime (restart needed for server sort)"
-          : currentTenantID ? `Viewing tenant database: ${activeTenantDisplay}` : "Viewing landlord / project database");
+          : currentTenantID ? `Viewing tenant database: ${activeTenantDisplay}` : "Viewing Control Plane / project database");
         setRuntimeAvailable(true);
-      })
-      .catch(() => {
+        inFlightOffsetRef.current = null;
+      }, () => {
         if (controller.signal.aborted) return;
         if (!cancelled) {
           setRowCache({});
           setMatchingRows(0);
           setRuntimeAvailable(false);
         }
-      })
-      .finally(() => {
+
         if (!cancelled && inFlightOffsetRef.current === requestedOffset) {
           inFlightOffsetRef.current = null;
         }
@@ -5670,6 +5739,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
 
     return () => {
       cancelled = true;
+      stop();
       controller.abort();
       if (inFlightOffsetRef.current === requestedOffset) {
         inFlightOffsetRef.current = null;
@@ -5698,7 +5768,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
   const editingRow = editingRowIndex === null ? undefined : rowCache[editingRowIndex];
   const editingRowID = dataRowIdentity(editingRow);
   const erdGraph = useMemo(() => createERDGraph(tables), [tables]);
-  const erdLayoutKey = `${erdLayoutStoragePrefix}:${props.project.id}:${currentTenantID || "landlord"}`;
+  const erdLayoutKey = `${erdLayoutStoragePrefix}:${props.project.id}:${currentTenantID || controlPlaneDataSourceURLValue}`;
   const selectedERDTableInfo = tables.find((table) => table.name === selectedERDTable) ?? null;
   const selectedERDRelations = erdGraph.edges.filter((edge) => edge.source === selectedERDTable || edge.target === selectedERDTable);
   const handleERDNodesChange = useCallback((changes: NodeChange<Node<ERDNodeData>>[]) => {
@@ -5962,8 +6032,8 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
         throw new Error(payload.error ?? response.statusText);
       }
       setTenants((current) => current.filter((tenant) => tenant.id !== currentTenantID));
-      setSelectedTenant(landlordDataSourceID);
-      setDataSourceInURL(landlordDataSourceID);
+      setSelectedTenant(controlPlaneDataSourceID);
+      setDataSourceInURL(controlPlaneDataSourceID);
       setSelectedTable("");
       setRowCache({});
       setRequestedOffset(0);
@@ -6008,7 +6078,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
               variant={table.name === selectedTable ? "secondary" : "ghost"}
             >
               <span>{table.name}</span>
-              <small>{table.rowCount}</small>
+              <small title={table.rowCountEstimated ? "Estimated row count" : "Row count"}>{table.rowCountEstimated ? "≈" : ""}{table.rowCount}</small>
             </Button>
           ))}
           {visibleTables.length === 0 ? <span className="empty-list-note">No matching tables</span> : null}
@@ -6027,7 +6097,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
             <div className="data-table-nameline">
               <h2 id="data-table-title">{activeTable?.name ?? "No tables"}</h2>
               <span className="row-count">
-                {activeTable ? `${activeTable.rowCount} rows · ${activeTable.columns.length} columns` : "No schema pushed for this project"}
+                {activeTable ? `${activeTable.rowCountEstimated ? "≈" : ""}${activeTable.rowCount} rows · ${activeTable.columns.length} columns` : "No schema pushed for this project"}
               </span>
             </div>
           </div>
@@ -6048,10 +6118,10 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
                   setRequestedOffset(0);
                   setVisibleOffset(0);
                   const tenant = tenants.find((item) => item.id === value) ?? null;
-                  props.onAction(value === landlordDataSourceID ? "Viewing landlord / project database" : `Viewing tenant database ${tenantDisplayLabel(tenant, value)}`);
+                  props.onAction(value === controlPlaneDataSourceID ? "Viewing Control Plane / project database" : `Viewing tenant database ${tenantDisplayLabel(tenant, value)}`);
                 }}
                 options={[
-                  { value: landlordDataSourceID, label: "Landlord" },
+                  { value: controlPlaneDataSourceID, label: "Control Plane" },
                   ...visibleTenants.map((tenant) => tenantDropdownOption(tenant)),
                 ]}
               />
@@ -6192,7 +6262,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
                 {!activeTable
                   ? "Connect a project and push its schema before tables appear here."
                   : runtimeAvailable
-                  ? "Create a document or run a mutation to start storing data."
+                  ? "Create a document or run a Reducer to start storing data."
                   : "Start Gonvex Runtime with `pnpm dev:runtime` to read and insert real database rows."}
               </span>
               <Button size="sm" variant="primary" onPress={openAddDocument} isDisabled={!runtimeAvailable || !activeTable}>
@@ -6244,7 +6314,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
                       <Button size="sm" variant="ghost" onPress={() => setSelectedERDTable("")}>Close</Button>
                     </header>
                     <div className="erd-detail-stats">
-                      <span>{selectedERDTableInfo.rowCount.toLocaleString()} rows</span>
+                      <span>{selectedERDTableInfo.rowCountEstimated ? "≈" : ""}{selectedERDTableInfo.rowCount.toLocaleString()} rows</span>
                       <span>{selectedERDTableInfo.columns.length.toLocaleString()} columns</span>
                       <span>{selectedERDRelations.length.toLocaleString()} relations</span>
                     </div>
@@ -6379,7 +6449,7 @@ function DataPage(props: { databaseMode: DatabaseMode; hideTestTenants: boolean;
             <div className="delete-tenant-body">
               <p>
                 This permanently drops the tenant database <strong>{activeTenantDatabase}</strong> and removes its
-                landlord references from <code>tenants</code>, <code>users</code>, and <code>userTenantMap</code>. This cannot be undone.
+                tenant-directory and account-membership projections from the Control Plane. This cannot be undone.
               </p>
               <label className="delete-tenant-field">
                 <span>Type <strong>{activeTenantDatabase}</strong> to confirm</span>
@@ -6434,7 +6504,7 @@ function createERDGraph(tables: DataTableInfo[]): { nodes: Node<ERDNodeData>[]; 
           <div className="erd-table-bubble">
             <strong>{table.name}</strong>
             <div>
-              <span>{table.rowCount.toLocaleString()} rows</span>
+              <span>{table.rowCountEstimated ? "≈" : ""}{table.rowCount.toLocaleString()} rows</span>
               <span>{relations.toLocaleString()} links</span>
             </div>
           </div>
@@ -6638,30 +6708,16 @@ const testSortColumns: Record<string, string> = {
   spot: "spot_name",
 };
 
-function taskGridCursor(rowCache: Record<number, Record<string, unknown>>, offset: number): Pick<TestTaskGridArgs, "cursorCreatedAt" | "cursorId"> {
-  if (offset <= 0) return {};
-  const anchor = rowCache[offset - 1];
-  if (!anchor) return {};
-  const cursorId = formatCellValue(anchor.id);
-  const cursorCreatedAt = formatCellValue(anchor.created_at);
-  if (!cursorId || !cursorCreatedAt) return {};
-  return { cursorCreatedAt, cursorId };
-}
-
 function testTaskGridArgs(
   offset: number,
   search: string,
   sort: TestSortState,
   filters: DataFilter[],
-  rowCache: Record<number, Record<string, unknown>>,
 ): TestTaskGridArgs {
   const trimmedSearch = search.trim();
   return {
     offset,
     limit: testTaskPageSize,
-    columns: testTaskDataColumns,
-    count: trimmedSearch ? "false" : "estimate",
-    ...taskGridCursor(rowCache, offset),
     ...(sort.direction !== "default" ? { sort: testSortColumns[sort.key] ?? sort.key, direction: sort.direction } : {}),
     ...(filters.length > 0 ? { filters } : {}),
     ...(trimmedSearch ? { search: trimmedSearch } : {}),
@@ -6670,24 +6726,6 @@ function testTaskGridArgs(
 
 function testTaskGridStateKey(search: string, sort: TestSortState, filters: DataFilter[]): string {
   return JSON.stringify({ search: search.trim(), sort, filters });
-}
-
-function taskGridSearchParams(args: TestTaskGridArgs): URLSearchParams {
-  const params = new URLSearchParams({
-    offset: String(args.offset),
-    limit: String(args.limit),
-    count: args.count,
-    columns: args.columns.join(","),
-  });
-  if (args.search) params.set("search", args.search);
-  if (args.sort) {
-    params.set("sort", args.sort);
-    if (args.direction) params.set("direction", args.direction);
-  }
-  if (args.filters?.length) params.set("filters", JSON.stringify(args.filters));
-  if (args.cursorCreatedAt) params.set("cursorCreatedAt", args.cursorCreatedAt);
-  if (args.cursorId) params.set("cursorId", args.cursorId);
-  return params;
 }
 
 const statusColors: Record<string, string> = {
@@ -7135,10 +7173,10 @@ function AssigneePickerCard(props: {
   return (
     <div className="grid-filter-layer" onMouseDown={props.onClose} role="presentation">
       <div className="assignee-editor assignee-editor--floating" style={{ left, top, width }} onMouseDown={(event) => event.stopPropagation()}>
-        <SearchField aria-label="Search users" className="assignee-editor-search" fullWidth onChange={setSearch} value={search}>
+        <SearchField aria-label="Search members" className="assignee-editor-search" fullWidth onChange={setSearch} value={search}>
           <SearchField.Group>
             <SearchField.SearchIcon />
-            <SearchField.Input autoFocus placeholder="Search users..." />
+            <SearchField.Input autoFocus placeholder="Search members..." />
             <SearchField.ClearButton />
           </SearchField.Group>
         </SearchField>
@@ -7177,7 +7215,7 @@ function AssigneeProfileCard(props: { menu: AssigneeProfileMenu; onClose: () => 
         </Avatar>
         <div>
           <strong>{props.menu.name}</strong>
-          <span>Assigned user</span>
+          <span>Assigned account</span>
         </div>
       </div>
     </div>
@@ -7185,7 +7223,9 @@ function AssigneeProfileCard(props: { menu: AssigneeProfileMenu; onClose: () => 
 }
 
 function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onAction: ActionHandler }) {
-  const [rowCache, setRowCache] = useState<Record<number, Record<string, unknown>>>({});
+  // React owns only requested window descriptors. Rows and memberships are
+  // always read from the normalized LocalReplica.
+  const [liveWindows, setLiveWindows] = useState<Record<number, { offset: number; signature: string; args: TestTaskGridArgs }>>({});
   const [visibleOffset, setVisibleOffset] = useState(0);
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
@@ -7199,14 +7239,14 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
   const [selectedRows, setSelectedRows] = useState<Set<number>>(() => new Set());
   const [selectedRowTimes, setSelectedRowTimes] = useState<Record<number, number>>({});
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>({});
-  const [total, setTotal] = useState(0);
+  const [total, setTotal] = useState<number | undefined>();
   const [status, setStatus] = useState("Loading Whagons-style task rows...");
   const [queryLoading, setQueryLoading] = useState(true);
   const [randomizing, setRandomizing] = useState(false);
   const [liveOffset, setLiveOffset] = useState(0);
   const [tenants, setTenants] = useState<TenantTarget[]>([]);
-  const [selectedTenant, setSelectedTenant] = useState<string>(landlordDataSourceID);
-  const currentTenantID = selectedTenant !== landlordDataSourceID ? selectedTenant : "";
+  const [selectedTenant, setSelectedTenant] = useState<string>(controlPlaneDataSourceID);
+  const currentTenantID = selectedTenant !== controlPlaneDataSourceID ? selectedTenant : "";
   const activeTenant = tenants.find((tenant) => tenant.id === currentTenantID) ?? null;
   const [client, setClient] = useState(() => projectIsProvisioned(props.project) ? gonvexClientForProject(props.project) : null);
   const viewportHeight = useViewportHeight();
@@ -7219,25 +7259,50 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
     .filter(([column, filter]) => isTestColumnFilterActive(filter, testColumnFilterKind(column)))
     .map(([column]) => column);
   const filterColumnValues = filterMenu ? filterValuesByColumn[filterMenu.column] ?? [] : [];
+  const subscribeReplica = useCallback((listener: () => void) => client?.localReplica.subscribe(listener) ?? (() => undefined), [client]);
+  const getReplicaVersion = useCallback(() => client?.localReplica.version() ?? 0, [client]);
+  const getServerReplicaVersion = useCallback(() => 0, []);
+  const replicaVersion = useSyncExternalStore(subscribeReplica, getReplicaVersion, getServerReplicaVersion);
+  const replicaRows = useMemo(() => {
+    const next: Record<number, Record<string, unknown>> = {};
+    if (!client) return next;
+    for (const descriptor of Object.values(liveWindows)) {
+      const rows = client.localReplica.windowRows(descriptor.signature) as Record<string, unknown>[];
+      rows.forEach((row, index) => {
+        next[descriptor.offset + index] = row;
+      });
+    }
+    return next;
+  }, [client, liveWindows, replicaVersion]);
+  const cachedTotal = useMemo(() => {
+    if (!client) return undefined;
+    const descriptor = liveWindows[liveOffset];
+    if (!descriptor) return undefined;
+    const skeleton = client.localReplica.getWindow(descriptor.signature)?.resultSkeleton;
+    if (!skeleton || typeof skeleton !== "object" || Array.isArray(skeleton)) return undefined;
+    const value = (skeleton as Record<string, unknown>).total;
+    return typeof value === "number" ? value : undefined;
+  }, [client, liveOffset, liveWindows, replicaVersion]);
+  const gridTotal = total ?? cachedTotal ?? 0;
   const assigneeAvatarByName: Record<string, string> = {};
-  for (const row of Object.values(rowCache)) {
+  for (const row of Object.values(replicaRows)) {
     const names = [...splitAllUserNames(row), ...splitAssigneeNames(row)];
     const urls = [...splitAllUserAvatarUrls(row), ...splitAssigneeAvatarUrls(row)];
     names.forEach((name, index) => {
       if (urls[index] && !assigneeAvatarByName[name]) assigneeAvatarByName[name] = urls[index];
     });
   }
-  const assigneeOptions = Array.from(new Set(Object.values(rowCache).flatMap((row) => [...splitAllUserNames(row), ...splitAssigneeNames(row)])))
+  const assigneeOptions = Array.from(new Set(Object.values(replicaRows).flatMap((row) => [...splitAllUserNames(row), ...splitAssigneeNames(row)])))
     .sort((left, right) => left.localeCompare(right, undefined, { sensitivity: "base" }));
   const sortKeyRef = useRef(`${sort.key}:${sort.direction}`);
-  const rowCacheRef = useRef(rowCache);
+  const replicaRowsRef = useRef(replicaRows);
   const liveOffsetRef = useRef(liveOffset);
   const fetchTimersRef = useRef<ScrollFetchTimers>({ debounceTimer: null, stopTimer: null });
   const pendingScrollRef = useRef<ScrollFetchPending>({ startRow: 0, height: 1 });
   const gridStateKey = testTaskGridStateKey(search, sort, activeFilters);
   const gridStateKeyRef = useRef(gridStateKey);
 
-  rowCacheRef.current = rowCache;
+  replicaRowsRef.current = replicaRows;
   liveOffsetRef.current = liveOffset;
 
   useEffect(() => {
@@ -7254,7 +7319,7 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
   }, [searchInput]);
 
   useEffect(() => {
-    setSelectedTenant(landlordDataSourceID);
+    setSelectedTenant(controlPlaneDataSourceID);
     let cancelled = false;
     const baseURL = runtimeURLForProject(props.project);
     if (!projectIsProvisioned(props.project) || !baseURL) {
@@ -7262,22 +7327,20 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
       return;
     }
     const params = new URLSearchParams({ project: props.project.id });
-    fetch(`${baseURL}/dev/tenants?${params.toString()}`, { headers: runtimeHeaders(props.project) })
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.statusText))))
-      .then((payload: { tenants?: TenantTarget[] }) => {
+    const stop = watchDashboard(`${baseURL}/dev/tenants?${params.toString()}`, { headers: runtimeHeaders(props.project) }, (payload: { tenants?: TenantTarget[] }) => {
         if (cancelled) return;
         const nextTenants = payload.tenants ?? [];
         setTenants(nextTenants);
         // Default to the first real tenant so the lab shows live data instead of
-        // the typically empty landlord database.
+        // the typically empty Control Plane database.
         const firstReal = nextTenants.find((tenant) => !tenantLooksInternalOrTest(tenant));
         if (firstReal) setSelectedTenant(firstReal.id);
-      })
-      .catch(() => {
+      }, () => {
         if (!cancelled) setTenants([]);
       });
     return () => {
       cancelled = true;
+      stop();
     };
   }, [props.project.id]);
 
@@ -7299,7 +7362,7 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
     clearScrollRowFetch(fetchTimersRef);
     setLiveOffset(0);
     setVisibleOffset(0);
-    setRowCache({});
+    setLiveWindows({});
     setTotal(0);
     setQueryLoading(true);
   }, [props.project.id, currentTenantID, search, activeFiltersKey]);
@@ -7309,7 +7372,7 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
     if (sortKeyRef.current === nextSortKey) return;
     sortKeyRef.current = nextSortKey;
     clearScrollRowFetch(fetchTimersRef);
-    setRowCache({});
+    setLiveWindows({});
     setVisibleOffset(0);
     setLiveOffset(0);
     setQueryLoading(true);
@@ -7321,9 +7384,14 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
     client.connect();
     const subscribedOffset = liveOffset;
     const subscribedStateKey = gridStateKeyRef.current;
-    const args = testTaskGridArgs(subscribedOffset, search, sort, activeFilters, rowCacheRef.current);
-    if (Object.keys(rowCacheRef.current).length === 0) setQueryLoading(true);
-    const unsubscribe = client.subscribeQuery(api["tasks.grid"], args as unknown as JsonValue, (message) => {
+    const args = testTaskGridArgs(subscribedOffset, search, sort, activeFilters);
+    const signature = client.replicaSignature(api.tasks.grid, args as unknown as JsonValue);
+    setLiveWindows((current) => ({
+      ...current,
+      [subscribedOffset]: { offset: subscribedOffset, signature, args },
+    }));
+    if (Object.keys(replicaRowsRef.current).length === 0) setQueryLoading(true);
+    const unsubscribe = client.subscribeLiveQuery(api.tasks.grid, args as unknown as JsonValue, (message) => {
       if (cancelled) return;
       if (message.type === "query.error") {
         setQueryLoading(false);
@@ -7331,15 +7399,14 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
         return;
       }
       if (message.type !== "query.result") return;
-      const payload = message.result as DataRowsResponse;
+      const payload = message.result as TestGridResponse;
       const offset = payload.offset ?? subscribedOffset;
       if (offset !== subscribedOffset) return;
       if (liveOffsetRef.current !== subscribedOffset) return;
       if (gridStateKeyRef.current !== subscribedStateKey) return;
-      setRowCache((current) => mergeRowsIntoCache(current, payload.rows, offset));
       setTotal(payload.total ?? payload.rows.length);
       setQueryLoading(false);
-      setStatus(message.reason === "invalidate" ? "Live · updated" : "Live via Gonvex binding");
+      setStatus(message.reason === "change" ? "Live · updated" : "Live via Gonvex binding");
     });
     return () => {
       cancelled = true;
@@ -7356,20 +7423,20 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
     setRandomizing(true);
     setStatus("Randomizing 3k task statuses/priorities...");
     try {
-      const result = await client.mutation<RandomizeTasksResponse>(
-        api["tasks.randomizeStatusPriority"],
+      const result = await client.reducer<RandomizeTasksResponse>(
+        api.tasks.randomizeStatusPriority,
         { count: 3000 } as unknown as JsonValue,
-      );
+      ) as RandomizeTasksResponse;
       setStatus(`Randomized ${result.updated.toLocaleString()} tasks in ${result.durationMs.toLocaleString()}ms`);
       props.onAction(`Randomized ${result.updated.toLocaleString()} task rows`);
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Randomize mutation failed");
+      setStatus(error instanceof Error ? error.message : "Randomize Reducer failed");
     } finally {
       setRandomizing(false);
     }
   };
 
-  const showInitialQueryLoading = queryLoading && Object.keys(rowCache).length === 0;
+  const showInitialQueryLoading = queryLoading && Object.keys(replicaRows).length === 0;
 
   return (
     <section className="test-table-shell">
@@ -7377,7 +7444,7 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
         <div>
           <p className="eyebrow">{status}</p>
           <h2>Task rendering lab</h2>
-          <span>{total} matching rows · Glide custom renderers · Whagons-like fields</span>
+          <span>{gridTotal} matching rows · Glide custom renderers · Whagons-like fields</span>
         </div>
         <div className="test-table-actions">
           <AppSelect
@@ -7390,10 +7457,10 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
             onChange={(value) => {
               setSelectedTenant(value);
               const tenant = tenants.find((item) => item.id === value) ?? null;
-              props.onAction(value === landlordDataSourceID ? "Viewing landlord tasks" : `Viewing ${tenantDisplayLabel(tenant, value)} tasks`);
+              props.onAction(value === controlPlaneDataSourceID ? "Viewing Control Plane tasks" : `Viewing ${tenantDisplayLabel(tenant, value)} tasks`);
             }}
             options={[
-              { value: landlordDataSourceID, label: "Landlord" },
+              { value: controlPlaneDataSourceID, label: "Control Plane" },
               ...tenants.map((tenant) => tenantDropdownOption(tenant)),
             ]}
           />
@@ -7433,9 +7500,9 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
             <span>{search.trim() ? `Searching "${search.trim()}"` : "Fetching task rows"}</span>
           </div>
         ) : null}
-        getCellContent={createWhagonsTaskCellGetter(rowCache, hoveredRow, selectedRows, selectedRowTimes)}
+        getCellContent={createWhagonsTaskCellGetter(replicaRows, hoveredRow, selectedRows, selectedRowTimes)}
         height="100%"
-        rowCount={total}
+        rowCount={gridTotal}
         rowHeight={64}
         themeMode={props.themeMode}
         onCellClick={(cell, event) => {
@@ -7464,7 +7531,7 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
           if (columnId === "assignee") {
             event.preventDefault();
             setFilterMenu(null);
-            const row = rowCache[cell[1]] ?? {};
+            const row = replicaRows[cell[1]] ?? {};
             const bounds = {
               x: event.bounds.x + event.localEventX,
               y: event.bounds.y + event.localEventY,
@@ -7479,7 +7546,7 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
               const names = splitAssigneeNames(row);
               const avatarUrls = splitAssigneeAvatarUrls(row);
               setAssigneeMenu(null);
-              setAssigneeProfileMenu({ name: names[target.index] ?? "User", avatarUrl: avatarUrls[target.index], bounds });
+              setAssigneeProfileMenu({ name: names[target.index] ?? "Account", avatarUrl: avatarUrls[target.index], bounds });
             } else {
               setAssigneeMenu(null);
               setAssigneeProfileMenu(null);
@@ -7496,15 +7563,9 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
         onCellEdited={(cell, newValue) => {
           const columnId = String(testTaskColumns[cell[0]]?.id ?? "");
           if (columnId !== "assignee" || newValue.kind !== GridCellKind.Custom) return;
-          const data = newValue.data as WhTaskCellData;
-          setRowCache((current) => ({
-            ...current,
-            [cell[1]]: {
-              ...current[cell[1]],
-              assignee_names: (data.names ?? []).join(", "),
-              assignee_avatar_urls: (data.avatarUrls ?? []).join(","),
-            },
-          }));
+          // Row edits must go through a Whagons Reducer. The normalized
+          // LocalReplica is never mutated by the dashboard.
+          setStatus("Assignee changes require a Whagons Reducer");
         }}
         onHeaderClick={(columnIndex) => {
           const columnConfig = testTaskColumns[columnIndex];
@@ -7517,7 +7578,7 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
           const columnConfig = testTaskColumns[columnIndex];
           const column = String(columnConfig?.id ?? "");
           if (!column || !columnConfig?.filterKind) return;
-          const values = sortedUniqueColumnValues(rowCache, column);
+          const values = sortedUniqueColumnValues(replicaRows, column);
           if (values.length > 0) {
             setFilterValuesByColumn((current) => ({
               ...current,
@@ -7560,18 +7621,11 @@ function TestPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
       {assigneeMenu ? (
         <AssigneePickerCard
           menu={assigneeMenu}
-          names={splitAssigneeNames(rowCache[assigneeMenu.rowIndex] ?? {})}
+          names={splitAssigneeNames(replicaRows[assigneeMenu.rowIndex] ?? {})}
           options={assigneeOptions}
           avatarUrls={assigneeAvatarByName}
           onApply={(names) => {
-            setRowCache((current) => ({
-              ...current,
-              [assigneeMenu.rowIndex]: {
-                ...current[assigneeMenu.rowIndex],
-                assignee_names: names.join(", "),
-                assignee_avatar_urls: names.map((name) => assigneeAvatarByName[name] ?? "").join(","),
-              },
-            }));
+            setStatus("Assignee changes require a Whagons Reducer");
             setAssigneeMenu(null);
           }}
           onClose={() => setAssigneeMenu(null)}
@@ -7649,9 +7703,7 @@ function FilesPage(props: {
       return;
     }
 
-    fetch(`${baseURL}/dev/storage/files`, { headers: runtimeHeaders(props.project) })
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.statusText))))
-      .then((payload: StorageFilesResponse) => {
+    const stop = watchDashboard(`${baseURL}/dev/storage/files`, { headers: runtimeHeaders(props.project) }, (payload: StorageFilesResponse) => {
         if (cancelled) return;
         const rows = (payload.files ?? []).map(fileFromStorageObject);
         setRuntimeFiles(rows);
@@ -7662,8 +7714,7 @@ function FilesPage(props: {
         } else {
           setStatus("Connected — no files in storage yet");
         }
-      })
-      .catch(() => {
+      }, () => {
         if (!cancelled) {
           setRuntimeFiles([]);
           setStatus("Could not load files — runtime unreachable.");
@@ -7672,6 +7723,7 @@ function FilesPage(props: {
 
     return () => {
       cancelled = true;
+      stop();
     };
   }, [props.project]);
 
@@ -7845,7 +7897,7 @@ function FilesPage(props: {
 type LogBadgeCellData = {
   kind: "logBadge";
   label: string;
-  tone: "neutral" | "query" | "mutation" | "action" | "success" | "error";
+  tone: "neutral" | "query" | "reducer" | "action" | "success" | "error";
 };
 
 const logBadgeRenderer: CustomRenderer = {
@@ -7856,7 +7908,7 @@ const logBadgeRenderer: CustomRenderer = {
     const palette: Record<LogBadgeCellData["tone"], { background: string; foreground: string }> = {
       neutral: { background: "rgba(120, 120, 120, 0.13)", foreground: theme.textMedium },
       query: { background: "rgba(59, 130, 246, 0.15)", foreground: "#3b82f6" },
-      mutation: { background: "rgba(168, 85, 247, 0.15)", foreground: "#a855f7" },
+      reducer: { background: "rgba(168, 85, 247, 0.15)", foreground: "#a855f7" },
       action: { background: "rgba(234, 179, 8, 0.16)", foreground: "#b58100" },
       success: { background: "rgba(34, 197, 94, 0.15)", foreground: "#219653" },
       error: { background: "rgba(239, 68, 68, 0.16)", foreground: "#e5484d" },
@@ -7930,7 +7982,7 @@ export function LogDetailsSheet(props: { entry: RuntimeLogEntry; onClose: () => 
 
   const fields: Array<[string, string]> = [
     ["Execution ID", executionID],
-    ["Sync subscription ID", props.entry.operationId || "Not captured"],
+    ["Replica stream ID", props.entry.operationId || "Not captured"],
     ["Function", props.entry.path || "runtime"],
     ["Type", props.entry.kind || "unknown"],
     ["Started", formatLogDateTime(runtimeLogStart(props.entry))],
@@ -7938,7 +7990,7 @@ export function LogDetailsSheet(props: { entry: RuntimeLogEntry; onClose: () => 
     ["Duration", formatDuration(props.entry.durationMs)],
     ["Project", props.entry.project ?? "Not captured"],
     ["Tenant", props.entry.tenant ?? "Not captured"],
-    ["User", props.entry.userEmail || props.entry.userId || "Anonymous / not captured"],
+    ["Account", props.entry.accountEmail || props.entry.accountId || "Anonymous / not captured"],
     ["Connection", props.entry.connectionId || "Not captured"],
     ["Client", [props.entry.browser, props.entry.platform, props.entry.deviceType].filter(Boolean).join(" · ") || "Not captured"],
     ["Outcome", props.entry.outcome || "unknown"],
@@ -8052,7 +8104,7 @@ function LogsPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
     formatDuration(entry.durationMs),
     entry.error
       ? entry.error
-      : [entry.reason, entry.connectionId, entry.browser, entry.tenant ? `tenant ${entry.tenant}` : "", entry.userEmail || entry.userId || ""].filter(Boolean).join(" · ") || "—",
+      : [entry.reason, entry.connectionId, entry.browser, entry.tenant ? `tenant ${entry.tenant}` : "", entry.accountEmail || entry.accountId || ""].filter(Boolean).join(" · ") || "—",
   ]);
 
   const logErrorTextColor = props.themeMode === "dark" ? "#ff6b78" : "#d93f45";
@@ -8062,7 +8114,7 @@ function LogsPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
     const isError = (entry?.outcome || "unknown") === "error";
     if (column === 2) {
       const entryKind = entry?.kind || "unknown";
-      const tone = entryKind === "query" || entryKind === "mutation" || entryKind === "action" ? entryKind : "neutral";
+      const tone = entryKind === "query" || entryKind === "reducer" || entryKind === "action" ? entryKind : "neutral";
       return logBadgeCell(value, tone);
     }
     if (column === 3) {
@@ -8111,7 +8163,7 @@ function LogsPage(props: { project: ProjectTarget; themeMode: ThemeMode; onActio
       formatDuration(entry.durationMs),
       entry.error
         ? entry.error
-        : [entry.reason, entry.connectionId, entry.browser, entry.tenant ? `tenant ${entry.tenant}` : "", entry.userEmail || entry.userId || ""].filter(Boolean).join(" · ") || "—",
+        : [entry.reason, entry.connectionId, entry.browser, entry.tenant ? `tenant ${entry.tenant}` : "", entry.accountEmail || entry.accountId || ""].filter(Boolean).join(" · ") || "—",
     ].join("\t")).join("\n");
     try {
       await navigator.clipboard.writeText(`${header}\n${body}`);
@@ -8280,11 +8332,11 @@ type DashboardErrorGroup = {
   count: number; firstSeen: string; lastSeen: string; tenants: Record<string, number>;
   // Optional: runtimes older than levels omit it, and those groups are errors.
   level?: "error" | "warning";
-  users: Record<string, number>; devices: Record<string, number>; releases: Record<string, number>;
+  accounts: Record<string, number>; devices: Record<string, number>; releases: Record<string, number>;
   environments: Record<string, number>; regression?: boolean; assignee?: string;
   latest: {
     timestamp: string; stack?: string; url?: string; userAgent?: string; release?: string; tenant?: string; environment?: string;
-    user?: Record<string, unknown>; tags?: Record<string, string>; context?: Record<string, unknown>; breadcrumbs?: Array<Record<string, unknown>>;
+    account?: Record<string, unknown>; tags?: Record<string, string>; context?: Record<string, unknown>; breadcrumbs?: Array<Record<string, unknown>>;
   };
 };
 
@@ -8298,8 +8350,8 @@ async function readErrorTrackingResponse<T>(
   let rawBody = "";
 
   try {
-    // Reading the body as text first lets us turn legacy runtime responses such
-    // as `404 page not found` into a useful compatibility message. Calling
+    // Reading the body as text first turns non-JSON proxy responses such as
+    // `404 page not found` into a useful runtime message. Calling
     // response.json() directly reports the confusing "non-whitespace" parser
     // error because the leading HTTP status happens to be a valid JSON number.
     if (typeof response.text === "function") {
@@ -8331,26 +8383,20 @@ async function readErrorTrackingResponse<T>(
   return payload as T;
 }
 
-export function ErrorsPage(props: { project: ProjectTarget }) {
+function ErrorsPage(props: { project: ProjectTarget }) {
   const [groups, setGroups] = useState<DashboardErrorGroup[]>([]);
   const [releases, setReleases] = useState<string[]>([]);
   const [release, setRelease] = useState("all");
   const [status, setStatus] = useState("unresolved");
   const [level, setLevel] = useState("all");
-  const [period, setPeriod] = useState("24h");
-  const requestSequence = useRef(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const [checked, setChecked] = useState<Set<string>>(new Set());
-  const [resolving, setResolving] = useState(false);
-  const [resolutionNotice, setResolutionNotice] = useState("");
   const [copied, setCopied] = useState<string | null>(null);
   const [runtimeState, setRuntimeState] = useState<ErrorTrackingRuntimeState>("checking");
 
   const load = useCallback(async () => {
-    const sequence = ++requestSequence.current;
     setLoading(true);
     setRuntimeState("checking");
     const runtimeURL = runtimeURLForProject(props.project);
@@ -8359,42 +8405,26 @@ export function ErrorsPage(props: { project: ProjectTarget }) {
       if (status !== "all") params.set("status", status);
       if (release !== "all") params.set("release", release);
       if (level !== "all") params.set("level", level);
-      params.set("export", "1");
-      if (period !== "all") params.set("since", new Date(Date.now() - (period === "24h" ? 1 : 7) * 86400000).toISOString());
-      const collected = new Map<string, DashboardErrorGroup>();
-      const cursors = new Set<string>();
-      let nextReleases: string[] = [];
-      do {
-        const response = await fetch(`${runtimeURL}/dev/errors/groups?${params.toString()}`, { headers: runtimeHeaders(props.project) });
-        const payload = await readErrorTrackingResponse<{ groups?: DashboardErrorGroup[]; releases?: string[]; since?: string; nextCursor?: string }>(response, {
-          action: "Loading error groups", routeRequired: true, runtimeURL,
-        });
-        if (sequence !== requestSequence.current) return;
-        if (period !== "all" && !payload.since) throw new Error("This runtime cannot calculate recent impact yet. Choose All history or update the runtime.");
-        for (const group of payload.groups ?? []) collected.set(group.fingerprint, group);
-        nextReleases = payload.releases ?? [];
-        if (!payload.nextCursor) break;
-        if (cursors.has(payload.nextCursor)) throw new Error("Error export repeated a page. Refresh to retry.");
-        cursors.add(payload.nextCursor);
-        params.set("cursor", payload.nextCursor);
-      } while (true);
-      setGroups([...collected.values()].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen)));
+      const response = await fetch(`${runtimeURL}/dev/errors/groups${params.size ? `?${params.toString()}` : ""}`, { headers: runtimeHeaders(props.project) });
+      const payload = await readErrorTrackingResponse<{ groups?: DashboardErrorGroup[]; releases?: string[] }>(response, {
+        action: "Loading error groups",
+        routeRequired: true,
+        runtimeURL,
+      });
+      const nextReleases = payload.releases ?? [];
+      setGroups(payload.groups ?? []);
       setReleases(nextReleases);
       if (release !== "all" && !nextReleases.includes(release)) setRelease("all");
       setError("");
       setRuntimeState("capturing");
     } catch (reason) {
-      if (sequence !== requestSequence.current) return;
-      setGroups([]);
       setError(reason instanceof Error ? reason.message : "Could not load error groups");
       setRuntimeState("unavailable");
     }
-    finally { if (sequence === requestSequence.current) setLoading(false); }
-  }, [props.project, release, status, level, period]);
+    finally { setLoading(false); }
+  }, [props.project, release, status, level]);
 
-  useEffect(() => { void load(); return () => { requestSequence.current++; }; }, [load]);
-
-  useEffect(() => { setChecked(new Set()); }, [props.project, release, status, level, search, period]);
+  useEffect(() => { void load(); }, [load]);
 
   const updateGroup = async (group: DashboardErrorGroup, update: Record<string, string>) => {
     const runtimeURL = runtimeURLForProject(props.project);
@@ -8423,39 +8453,9 @@ export function ErrorsPage(props: { project: ProjectTarget }) {
 
   const normalizedSearch = search.trim().toLowerCase();
   const visibleGroups = groups.filter((group) => !normalizedSearch || [group.title, group.culprit, group.fingerprint, ...Object.keys(group.tenants), ...Object.keys(group.releases)].some((value) => value?.toLowerCase().includes(normalizedSearch)));
-  const selectableGroups = visibleGroups.filter((group) => group.status === "unresolved");
-  const checkedGroups = selectableGroups.filter((group) => checked.has(group.fingerprint));
-  const allChecked = selectableGroups.length > 0 && checkedGroups.length === selectableGroups.length;
-
-  const resolveSelected = async () => {
-    if (resolving || checkedGroups.length === 0) return;
-    setResolving(true);
-    setResolutionNotice("");
-    const failed = new Set<string>();
-    const runtimeURL = runtimeURLForProject(props.project);
-    // Resolve only the visible selection captured at click time. Keep failures
-    // selected for retry, and reload once rather than after every PATCH.
-    for (const group of checkedGroups) {
-      try {
-        const response = await fetch(`${runtimeURL}/dev/errors/groups/${group.fingerprint}`, {
-          method: "PATCH", headers: runtimeHeaders(props.project, { "content-type": "application/json" }),
-          body: JSON.stringify({ status: "resolved" }),
-        });
-        await readErrorTrackingResponse(response, { action: "Resolving error group", runtimeURL });
-      } catch { failed.add(group.fingerprint); }
-    }
-    const resolved = checkedGroups.length - failed.size;
-    setChecked(failed);
-    await load();
-    setResolutionNotice(`${resolved} ${resolved === 1 ? "group" : "groups"} resolved. ${failed.size ? `${failed.size} could not be resolved. Retry the selected groups.` : "History is preserved."}`);
-    setResolving(false);
-  };
-
-  const impactedTenants = new Set(visibleGroups.flatMap((group) => Object.keys(group.tenants))).size;
-  const impactedUsers = new Set(visibleGroups.flatMap((group) => Object.keys(group.users))).size;
-  const periodLabel = period === "all" ? "All recorded history" : period === "24h" ? "Last 24 hours" : "Last 7 days";
-  const occurrences = visibleGroups.reduce((total, group) => total + group.count, 0);
-  const regressions = visibleGroups.filter((group) => group.regression).length;
+  const impactedTenants = new Set(groups.flatMap((group) => Object.keys(group.tenants))).size;
+  const occurrences = groups.reduce((total, group) => total + group.count, 0);
+  const regressions = groups.filter((group) => group.regression).length;
   const releaseOptions: SelectOption[] = [
     { value: "all", label: "All releases", description: "Errors from every release" },
     ...releases.map((value, index) => ({
@@ -8477,23 +8477,18 @@ export function ErrorsPage(props: { project: ProjectTarget }) {
 
   return <section className="errors-inbox" aria-label="Error groups">
     <div className="errors-command-header">
-      <div><p className="eyebrow">Incident intelligence</p><h2>Errors affecting real users</h2><p>Grouped by error signature, with tenant, release, user, and machine context.</p></div>
+      <div><p className="eyebrow">Incident intelligence</p><h2>Errors affecting real accounts</h2><p>Grouped by root cause, enriched with tenant, release, account, and machine context.</p></div>
       <div className="errors-live-indicator" data-state={runtimeState} aria-live="polite"><span aria-hidden="true" /><strong>{runtimeStatus.label}</strong><small>{runtimeStatus.detail}</small></div>
     </div>
-    <p className="errors-period-caption">{periodLabel}. Counts and affected users reflect events in this period and the current filters. History is retained.</p>
     <div className="errors-stat-strip" aria-label="Error impact summary">
-      <div><span>Groups</span><strong>{visibleGroups.length}</strong></div>
+      <div><span>Groups</span><strong>{groups.length}</strong></div>
       <div><span>Occurrences</span><strong>{occurrences}</strong></div>
       <div><span>Tenants hit</span><strong>{impactedTenants}</strong></div>
-      <div><span>Users hit</span><strong>{impactedUsers}</strong></div>
       <div data-alert={regressions > 0 ? "true" : undefined}><span>Regressions</span><strong>{regressions}</strong></div>
     </div>
     <div className="errors-toolbar">
       <input className="errors-search" aria-label="Search error groups" placeholder="Search message, tenant, release, fingerprint…" value={search} onChange={(event) => setSearch(event.target.value)} />
       <div className="errors-toolbar-actions">
-        <AppSelect ariaLabel="Error time period" selectedKey={period} onChange={setPeriod} options={[
-          { value: "24h", label: "Last 24 hours" }, { value: "7d", label: "Last 7 days" }, { value: "all", label: "All history" },
-        ]} />
         <AppSelect
           ariaLabel="Error release"
           className="errors-release-filter"
@@ -8512,15 +8507,9 @@ export function ErrorsPage(props: { project: ProjectTarget }) {
           <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
           <Select.Popover><ListBox><ListBox.Item id="unresolved">Unresolved</ListBox.Item><ListBox.Item id="resolved">Resolved</ListBox.Item><ListBox.Item id="ignored">Ignored</ListBox.Item><ListBox.Item id="all">All groups</ListBox.Item></ListBox></Select.Popover>
         </Select>
-        <Button size="sm" variant="secondary" isDisabled={resolving || loading} onPress={() => void load()}>Refresh</Button>
+        <Button size="sm" variant="secondary" onPress={() => void load()}>Refresh</Button>
       </div>
     </div>
-    <div className="errors-bulk-toolbar">
-      <label className="errors-select-label"><input type="checkbox" aria-label="Select all visible unresolved groups" checked={allChecked} ref={(node) => { if (node) node.indeterminate = checkedGroups.length > 0 && !allChecked; }} disabled={loading || resolving || selectableGroups.length === 0} onChange={() => setChecked(allChecked ? new Set() : new Set(selectableGroups.map((group) => group.fingerprint)))} />Select visible ({selectableGroups.length})</label>
-      <Button size="sm" variant="secondary" isDisabled={loading || resolving || checkedGroups.length === 0} onPress={() => void resolveSelected()}>{resolving ? "Resolving…" : `Resolve selected (${checkedGroups.length})`}</Button>
-      <span>History is kept. New occurrences reopen resolved groups.</span>
-    </div>
-    {resolutionNotice ? <p role="status">{resolutionNotice}</p> : null}
     {error ? <p className="form-error" role="alert">{error}</p> : null}
     {loading ? <p>Loading error groups…</p> : null}
     {!loading && !error && visibleGroups.length === 0 ? <div className="errors-empty"><span className="errors-empty-mark">✓</span><strong>{groups.length ? "No matching groups" : release === "all" ? `No ${status === "all" ? "captured" : status} errors` : `No errors in ${release}`}</strong><span>{groups.length ? "Try a tenant, release, or part of the error message." : release === "all" ? "Captured browser and Gonvex operation failures will appear here automatically." : "Choose another release or refresh after new errors are captured."}</span></div> : null}
@@ -8532,14 +8521,11 @@ export function ErrorsPage(props: { project: ProjectTarget }) {
           : "";
         const errorContextLabel = group.latest.tags?.source === "runtime" ? "Execution context" : "Captured context";
         return <article className="error-group-card" data-expanded={expanded ? "true" : undefined} data-level={group.level ?? "error"} data-priority={group.priority} key={group.fingerprint}>
-          <div className="error-group-heading">
-          {group.status === "unresolved" ? <label className="error-group-select"><input type="checkbox" aria-label={`Select ${group.title}`} checked={checked.has(group.fingerprint)} disabled={resolving || loading} onChange={(event) => setChecked((previous) => { const next = new Set(previous); if (event.target.checked) next.add(group.fingerprint); else next.delete(group.fingerprint); return next; })} /></label> : null}
           <button className="error-group-summary" type="button" aria-expanded={expanded} onClick={() => setSelected(expanded ? null : group.fingerprint)}>
             <div className="error-group-main"><div className="error-group-title"><span className="error-priority">{group.priority}</span>{group.level === "warning" ? <span className="error-level">warning</span> : null}{group.regression ? <span className="error-regression">regression</span> : null}<strong>{group.title}</strong></div><code>{group.culprit || group.fingerprint}</code><span>Last seen {new Date(group.lastSeen).toLocaleString()} · first seen {new Date(group.firstSeen).toLocaleDateString()}</span></div>
-            <div className="error-impact"><div><strong>{group.count}</strong><span>events</span></div><div><strong>{Object.keys(group.tenants).length}</strong><span>tenants</span></div><div><strong>{Object.keys(group.users).length}</strong><span>users</span></div><div><strong>{Object.keys(group.devices).length}</strong><span>machines</span></div></div>
+            <div className="error-impact"><div><strong>{group.count}</strong><span>events</span></div><div><strong>{Object.keys(group.tenants).length}</strong><span>tenants</span></div><div><strong>{Object.keys(group.accounts).length}</strong><span>accounts</span></div><div><strong>{Object.keys(group.devices).length}</strong><span>machines</span></div></div>
             <span className="error-expand-mark" aria-hidden="true">{expanded ? "−" : "+"}</span>
           </button>
-          </div>
           {expanded ? <div className="error-group-detail">
             <div className="error-detail-primary">
               <div className="error-detail-heading"><div><span>Latest exception</span><strong>{group.latest.release || "Unknown release"}</strong></div><code>{group.fingerprint}</code></div>
@@ -8555,7 +8541,7 @@ export function ErrorsPage(props: { project: ProjectTarget }) {
               <ErrorBreakdown title="Tenants" values={group.tenants} />
               <ErrorBreakdown title="Releases" values={group.releases} />
               <ErrorBreakdown title="Machines" values={group.devices} maskKeys />
-              <div className="error-triage-actions"><span>Triage</span><div><Button size="sm" variant="secondary" onPress={() => void copyBrief(group)}>{copied === group.fingerprint ? "Brief copied" : "Copy agent brief"}</Button>{group.status === "resolved" ? <Button size="sm" variant="ghost" isDisabled={resolving} onPress={() => void updateGroup(group, { status: "unresolved" })}>Reopen</Button> : <Button size="sm" variant="ghost" isDisabled={resolving} onPress={() => void updateGroup(group, { status: "resolved" })}>Resolve</Button>}<Button size="sm" variant="ghost" isDisabled={resolving} onPress={() => void updateGroup(group, { status: "ignored" })}>Ignore</Button></div></div>
+              <div className="error-triage-actions"><span>Triage</span><div><Button size="sm" variant="secondary" onPress={() => void copyBrief(group)}>{copied === group.fingerprint ? "Brief copied" : "Copy agent brief"}</Button>{group.status === "resolved" ? <Button size="sm" variant="ghost" onPress={() => void updateGroup(group, { status: "unresolved" })}>Reopen</Button> : <Button size="sm" variant="ghost" onPress={() => void updateGroup(group, { status: "resolved" })}>Resolve</Button>}<Button size="sm" variant="ghost" onPress={() => void updateGroup(group, { status: "ignored" })}>Ignore</Button></div></div>
             </aside>
           </div> : null}
         </article>;
@@ -8748,10 +8734,10 @@ function realtimeActivityLabel(activity: string): string {
     auth: "Authenticated",
     "query.subscribe": "Subscribed",
     "query.unsubscribe": "Unsubscribed",
-    "mutation.call": "Called mutation",
+    "reducer.call": "Called Reducer",
     "action.call": "Called action",
     query: "Received query update",
-    mutation: "Received mutation result",
+    reducer: "Received Reducer result",
     action: "Received action result",
   };
   return labels[activity] ?? activity.replaceAll(".", " ");
@@ -8788,8 +8774,8 @@ export function RealtimeDashboard(props: {
   const visibleConnections = normalizedSearch
     ? details.filter((connection) => [
       connection.id,
-      connection.userEmail,
-      connection.userId,
+      connection.accountEmail,
+      connection.accountId,
       connection.tenant,
       connection.browser,
       connection.platform,
@@ -8798,14 +8784,14 @@ export function RealtimeDashboard(props: {
     ].some((value) => String(value ?? "").toLowerCase().includes(normalizedSearch)))
     : details;
 
-  const users = useMemo(() => {
+  const accounts = useMemo(() => {
     const grouped = new Map<string, RealtimeUserGroup>();
     for (const connection of visibleConnections) {
-      const key = connection.userId || "anonymous";
+      const key = connection.accountId || "anonymous";
       const current = grouped.get(key) ?? {
         key,
-        label: connection.userEmail || connection.userId || "Anonymous sessions",
-        secondary: connection.userEmail && connection.userId ? connection.userId : connection.authenticated ? "Authenticated user" : "Not authenticated",
+        label: connection.accountEmail || connection.accountId || "Anonymous sessions",
+        secondary: connection.accountEmail && connection.accountId ? connection.accountId : connection.authenticated ? "Authenticated account" : "Not authenticated",
         connections: [],
         subscriptions: 0,
         tenants: [],
@@ -8822,8 +8808,7 @@ export function RealtimeDashboard(props: {
   const activitySince = Date.now() - 5 * 60 * 1000;
   const recentEventCount = (props.metrics?.logs ?? []).filter((entry) => new Date(entry.time).getTime() >= activitySince).length;
   const reportedConnections = websocket?.connections ?? 0;
-  const reportedUsers = websocket?.users ?? users.length;
-  const hasLegacySummaryOnly = reportedConnections > 0 && details.length === 0;
+  const reportedAccounts = websocket?.accounts ?? accounts.length;
 
   return (
     <div className="realtime-shell">
@@ -8831,7 +8816,7 @@ export function RealtimeDashboard(props: {
         <div>
           <div className="realtime-kicker"><span className={`health-pulse ${props.reachable ? "is-live" : "is-down"}`} aria-hidden="true" /> Live presence</div>
           <h2>Who is connected right now?</h2>
-          <p>Trace each browser session from a user to its tenant and active query subscriptions.</p>
+        <p>Trace each browser session from an account to its tenant, Live Queries, and Replica Collections.</p>
         </div>
         <div className="realtime-refresh-state" data-state={props.reachable ? "live" : "offline"}>
           <strong>{props.reachable ? "Streaming" : "Runtime offline"}</strong>
@@ -8840,9 +8825,9 @@ export function RealtimeDashboard(props: {
       </header>
 
       <section className="realtime-stat-strip" aria-label="Realtime summary">
-        <div><span>Users online</span><strong>{reportedUsers}</strong></div>
+        <div><span>Accounts online</span><strong>{reportedAccounts}</strong></div>
         <div><span>Connections</span><strong>{reportedConnections}</strong></div>
-        <div><span>Subscriptions</span><strong>{websocket?.subscriptions ?? 0}</strong></div>
+        <div><span>Live streams</span><strong>{websocket?.subscriptions ?? 0}</strong></div>
         <div><span>Events · 5 min</span><strong>{recentEventCount}</strong></div>
       </section>
 
@@ -8850,25 +8835,25 @@ export function RealtimeDashboard(props: {
         <main className="realtime-main">
           <section className="realtime-panel" aria-labelledby="online-users-title">
             <header className="realtime-panel-header">
-              <div><span>Presence</span><h3 id="online-users-title">Online users</h3></div>
-              <small>{users.length} {users.length === 1 ? "identity" : "identities"}</small>
+              <div><span>Presence</span><h3 id="online-users-title">Online accounts</h3></div>
+              <small>{accounts.length} {accounts.length === 1 ? "identity" : "identities"}</small>
             </header>
             <div className="realtime-user-list">
-              {users.map((user) => (
-                <article className="realtime-user" key={user.key}>
-                  <div className="realtime-avatar" aria-hidden="true">{realtimeInitials(user.label)}</div>
+              {accounts.map((account) => (
+                <article className="realtime-user" key={account.key}>
+                  <div className="realtime-avatar" aria-hidden="true">{realtimeInitials(account.label)}</div>
                   <span className="realtime-online-dot" aria-label="Online" />
-                  <div className="realtime-user-name"><strong>{user.label}</strong><code>{user.secondary}</code></div>
-                  <div className="realtime-user-destinations"><span>Tenants</span><strong>{user.tenants.join(", ") || props.project.id}</strong></div>
-                  <div className="realtime-user-count"><strong>{user.connections.length}</strong><span>{user.connections.length === 1 ? "connection" : "connections"}</span></div>
-                  <div className="realtime-user-count"><strong>{user.subscriptions}</strong><span>subscriptions</span></div>
+                  <div className="realtime-user-name"><strong>{account.label}</strong><code>{account.secondary}</code></div>
+                  <div className="realtime-user-destinations"><span>Tenants</span><strong>{account.tenants.join(", ") || props.project.id}</strong></div>
+                  <div className="realtime-user-count"><strong>{account.connections.length}</strong><span>{account.connections.length === 1 ? "connection" : "connections"}</span></div>
+                  <div className="realtime-user-count"><strong>{account.subscriptions}</strong><span>live streams</span></div>
                 </article>
               ))}
-              {users.length === 0 ? (
+              {accounts.length === 0 ? (
                 <div className="realtime-empty">
                   <span aria-hidden="true">○</span>
-                  <strong>{normalizedSearch ? "No connections match that search" : "No users online"}</strong>
-                  <p>{normalizedSearch ? "Try a user, tenant, browser, or function name." : "New WebSocket sessions will appear here as soon as a client connects."}</p>
+                  <strong>{normalizedSearch ? "No connections match that search" : "No accounts online"}</strong>
+                  <p>{normalizedSearch ? "Try an account, tenant, browser, or function name." : "New WebSocket sessions will appear here as soon as a client connects."}</p>
                 </div>
               ) : null}
             </div>
@@ -8878,17 +8863,12 @@ export function RealtimeDashboard(props: {
             <header className="realtime-panel-header realtime-panel-header--search">
               <div><span>Connection paths</span><h3 id="connections-title">Every connection</h3></div>
               <label className="realtime-search">
-                <input aria-label="Search connections" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search user, tenant, function…" type="search" />
+                <input aria-label="Search connections" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search account, tenant, function…" type="search" />
               </label>
             </header>
-            {hasLegacySummaryOnly ? (
-              <div className="realtime-compatibility" role="status">
-                This runtime reports {reportedConnections} live {reportedConnections === 1 ? "connection" : "connections"}, but it predates connection-level details. Restart it with this build to inspect destinations and users.
-              </div>
-            ) : null}
             <div className="realtime-connection-list">
               {visibleConnections.map((connection) => {
-                const identity = connection.userEmail || connection.userId || "Anonymous";
+                const identity = connection.accountEmail || connection.accountId || "Anonymous";
                 const subscriptionCounts = connection.subscriptions.reduce((counts, subscription) => {
                   counts.set(subscription, (counts.get(subscription) ?? 0) + 1);
                   return counts;
@@ -8905,12 +8885,12 @@ export function RealtimeDashboard(props: {
                       <b aria-hidden="true">→</b>
                       <div><span>Destination</span><strong>{connection.tenant || connection.project}</strong></div>
                       <b aria-hidden="true">→</b>
-                      <div><span>Watching</span><strong>{connection.subscriptions.length} {connection.subscriptions.length === 1 ? "query" : "queries"}</strong></div>
+                      <div><span>Watching</span><strong>{connection.subscriptions.length} {connection.subscriptions.length === 1 ? "stream" : "streams"}</strong></div>
                     </div>
                     <div className="realtime-connection-foot">
                       <details className="realtime-subscription-disclosure">
                         <summary aria-label={`Show ${connection.subscriptions.length} subscriptions for ${connection.id}`}>
-                          <span>Subscriptions</span>
+                          <span>Live streams</span>
                           <strong>{connection.subscriptions.length}</strong>
                           <em>{connection.subscriptions.length === 0 ? "None active" : "View paths"}</em>
                         </summary>
@@ -8944,13 +8924,13 @@ export function RealtimeDashboard(props: {
               <article className="realtime-event" key={`${entry.time}:${entry.executionId ?? entry.path}:${index}`} data-outcome={entry.outcome}>
                 <span className="realtime-event-line" aria-hidden="true" />
                 <div className="realtime-event-top"><strong>{entry.path}</strong><time dateTime={entry.time}>{realtimeRelativeTime(entry.time)}</time></div>
-                <p><span>{entry.kind}</span>{entry.userEmail || entry.userId ? ` by ${entry.userEmail || entry.userId}` : ""}</p>
+                <p><span>{entry.kind}</span>{entry.accountEmail || entry.accountId ? ` by ${entry.accountEmail || entry.accountId}` : ""}</p>
                 <div><code>{entry.tenant || props.project.id}</code><span>{formatDuration(entry.durationMs)} · {entry.outcome}</span></div>
               </article>
             ))}
             {recentActivity.length === 0 ? (
               <div className="realtime-empty realtime-empty--activity">
-                <span aria-hidden="true">↯</span><strong>No project activity yet</strong><p>Queries, mutations, and actions will stream into this timeline.</p>
+                <span aria-hidden="true">↯</span><strong>No project activity yet</strong><p>Queries, Reducers, and Actions will stream into this timeline.</p>
               </div>
             ) : null}
           </div>
@@ -9135,8 +9115,18 @@ function SettingsPage(props: {
   }, [props.project]);
 
   useEffect(() => {
-    if (activeSection === "members") void loadMembers();
-  }, [activeSection, loadMembers]);
+    if (activeSection !== "members") return;
+    setMembersLoading(true);
+    return watchDashboard(`${runtimeURLForProject(props.project)}/dev/projects/${encodeURIComponent(props.project.id)}/members`, { headers: runtimeHeaders(props.project) },
+      (payload: { members?: ProjectMember[]; invitations?: ProjectInvitation[] }) => {
+        setMembers(payload.members ?? []);
+        setInvitations(payload.invitations ?? []);
+        setMembersLoading(false);
+      }, (error) => {
+        setMembers([]); setInvitations([]);
+        setMemberStatus(error.message); setMembersLoading(false);
+      });
+  }, [activeSection, props.project]);
 
   const inviteMember = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -9367,7 +9357,7 @@ function SettingsPage(props: {
         ) : null}
 
         {activeSection === "database" ? (
-          <SettingsCard title="Database Structure" description="Choose whether this project stores app data in one project database or splits it across landlord and tenant databases.">
+          <SettingsCard title="Database Structure" description="Choose whether this project stores app data in one project database or splits it across the Control Plane and tenant databases.">
             <div className="settings-grid">
               <AppSelect
                 ariaLabel="Database structure"
@@ -9377,12 +9367,12 @@ function SettingsPage(props: {
                 onChange={(value) => props.onDatabaseModeChange(value as DatabaseMode)}
                 options={[
                   { value: "single", label: "Single project database" },
-                  { value: "multiTenant", label: "Landlord + tenant databases" },
+                  { value: "multiTenant", label: "Control Plane + tenant databases" },
                 ]}
               />
               <SettingField
                 label="Data browser"
-                value={props.databaseMode === "multiTenant" ? "Shows landlord/project DB plus tenant DB selector" : "Shows project DB only"}
+                value={props.databaseMode === "multiTenant" ? "Shows Control Plane/project DB plus tenant DB selector" : "Shows project DB only"}
               />
               <label className="setting-field setting-checkbox-field">
                 <span>Tenant selector</span>
@@ -9395,7 +9385,7 @@ function SettingsPage(props: {
                   <Checkbox.Content>Hide test and internal tenant DBs</Checkbox.Content>
                 </Checkbox.Root>
               </label>
-              <SettingField label="Landlord DB" value={props.project.database} />
+              <SettingField label="Control Plane DB" value={props.project.database} />
             </div>
             <p className="settings-note">
               Tenant databases are created and listed by the runtime. The Data tab sends the selected tenant id to the runtime when browsing rows.
@@ -9517,7 +9507,7 @@ function SettingsPage(props: {
         ) : null}
 
         {activeSection === "members" ? (
-          <SettingsCard title="Members" description="Invite users who may access this project. Users can sign in only after an admin creates their account.">
+          <SettingsCard title="Members" description="Invite accounts into this project. An Account must exist before it can become a project Member.">
             <form className="env-form" onSubmit={inviteMember}>
               <label className="setting-field">
                 <span>Email</span>
@@ -9571,7 +9561,7 @@ function SettingsPage(props: {
               {invitations.filter((invitation) => !invitation.accepted).map((invitation) => (
                 <div className="env-row" role="row" key={invitation.id}>
                   <code role="cell">{invitation.email}</code>
-                  <span role="cell">Pending user</span>
+                  <span role="cell">Pending account</span>
                   <span role="cell">{invitation.role}</span>
                   <span role="cell">invited</span>
                 </div>

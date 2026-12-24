@@ -11,7 +11,7 @@ function classifyGonvexDiff(input) {
   return { ...diff, uiFiles, isUi: uiFiles.length > 0, classification: uiFiles.length ? 'ui' : 'non-ui',
     reason: uiFiles.length ? diff.reason : 'no dashboard UI source changed' };
 }
-const eligible = pr => pr.state === 'open' && !pr.draft && ['main', 'staging'].includes(pr.base?.ref);
+const eligible = pr => pr.state === 'open' && !pr.draft && pr.base?.ref === 'main';
 const membership = pulls => JSON.stringify(pulls.map(pr => [pr.number, pr.head.sha, pr.base.sha, pr.body]).sort((a, b) => a[0] - b[0]));
 async function existingBlocker({ github, context }, pr) {
   if ((pr.labels || []).some(label => ['hold', 'on-hold', 'do-not-merge', 'blocked', 'wip', 'product-fit-blocked', 'needs-product-fit', 'product-fit', 'mergify/configuration-migration'].includes(label.name))) return 'Explicit hold or product/config flag remains open';
@@ -32,6 +32,7 @@ async function existingBlocker({ github, context }, pr) {
   return null;
 }
 async function reconcileUiMergeStatus({ github, context }) {
+  if (!eligible(context.payload.pull_request)) return;
   const sha = context.payload.pull_request.head.sha;
   const members = async () => (await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 })).filter(pr => eligible(pr) && pr.head.sha === sha && pr.base.ref === context.payload.pull_request.base.ref);
   const pulls = await members();
@@ -54,7 +55,7 @@ async function reconcileUiMergeStatus({ github, context }) {
 async function reconcileBrowserLabels({ github, context, validate, version }) {
   const pr = context.payload.pull_request;
   const labels = new Set((pr.labels || []).map(label => label.name));
-  if (pr.draft || [1072, 1406].includes(pr.number) || labels.has('hold')) return;
+  if (!eligible(pr) || [1072, 1406].includes(pr.number) || labels.has('hold')) return;
   const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number: pr.number, per_page: 100 });
   const diff = classifyGonvexDiff({ files, expectedCount: pr.changed_files });
   if (!diff.complete) throw new Error(diff.reason);

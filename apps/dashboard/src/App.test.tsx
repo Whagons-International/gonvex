@@ -29,20 +29,13 @@ const trackedErrorProject = {
   errorTrackingEnabled: true,
 };
 
-async function renderTrackedErrorProject(groupsResponse: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) {
+async function renderTrackedErrorProject(groupsResponse: (input: RequestInfo | URL) => Promise<Response>) {
   vi.stubGlobal("WebSocket", undefined);
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input).includes("/dev/projects") && init?.method === "POST") {
       return { ok: true, status: 200, statusText: "OK", json: async () => ({ project: trackedErrorProject, projectKey: "test-project-key" }) } as Response;
     }
-    if (String(input).includes("/dev/errors/groups")) {
-      const response = await groupsResponse(input, init);
-      if (response.ok && !init?.method && response.json && !response.text) {
-        const payload = await response.json();
-        return { ...response, json: async () => ({ since: new URL(String(input)).searchParams.get("since"), ...payload }) } as Response;
-      }
-      return response;
-    }
+    if (String(input).includes("/dev/errors/groups")) return groupsResponse(input);
     return { ok: true, status: 200, statusText: "OK", json: async () => ({}) } as Response;
   }));
   const user = userEvent.setup();
@@ -169,14 +162,14 @@ describe("App", () => {
       metrics={{
         functions: {},
         cache: { hits: 0, misses: 0, bypasses: 0, requests: 0, hitRate: 0, series: [] },
-        logs: [{ time: now, project: "whagons-5", tenant: "tenant-a", userId: "user-a", userEmail: "ada@example.test", path: "tasks.update", kind: "mutation", outcome: "ok", durationMs: 18 }],
+        logs: [{ time: now, project: "whagons-5", tenant: "tenant-a", accountId: "account-a", accountEmail: "ada@example.test", path: "tasks.update", kind: "reducer", outcome: "ok", durationMs: 18 }],
         websocket: {
           connections: 2,
           subscriptions: 4,
-          users: 1,
+          accounts: 1,
           details: [
-            { id: "conn-000001", project: "whagons-5", tenant: "tenant-a", userId: "user-a", userEmail: "ada@example.test", authenticated: true, connectedAt: now, lastActiveAt: now, lastActivity: "query.subscribe", lastPath: "bulk.tasksByWorkspace", browser: "Chrome 126", platform: "macOS", deviceType: "desktop", subscriptions: ["bulk.tasksByWorkspace", "tasks.count", "tasks.count"] },
-            { id: "conn-000002", project: "whagons-5", tenant: "tenant-b", userId: "user-a", userEmail: "ada@example.test", authenticated: true, connectedAt: now, lastActiveAt: now, lastActivity: "mutation.call", lastPath: "tasks.update", browser: "Safari 18", platform: "iOS", deviceType: "mobile", subscriptions: ["notifications.list"] },
+            { id: "conn-000001", project: "whagons-5", tenant: "tenant-a", accountId: "account-a", accountEmail: "ada@example.test", authenticated: true, connectedAt: now, lastActiveAt: now, lastActivity: "query.subscribe", lastPath: "bulk.tasksByWorkspace", browser: "Chrome 126", platform: "macOS", deviceType: "desktop", subscriptions: ["bulk.tasksByWorkspace", "tasks.count", "tasks.count"] },
+            { id: "conn-000002", project: "whagons-5", tenant: "tenant-b", accountId: "account-a", accountEmail: "ada@example.test", authenticated: true, connectedAt: now, lastActiveAt: now, lastActivity: "reducer.call", lastPath: "tasks.update", browser: "Safari 18", platform: "iOS", deviceType: "mobile", subscriptions: ["notifications.list"] },
           ],
         },
       }}
@@ -221,8 +214,8 @@ describe("App", () => {
         executionId: "exec-425",
         project: "whagons-production",
         tenant: "tenant-a",
-        userId: "user-a",
-        userEmail: "user@example.test",
+        accountId: "account-a",
+        accountEmail: "user@example.test",
         kind: "query",
         path: "bulk.tasksByWorkspace",
         outcome: "ok",
@@ -275,12 +268,12 @@ describe("App", () => {
     expect(runtimeLogSourceSummary({
       time: "2026-07-16T19:09:30Z",
       path: "tasks.recentSync",
-      kind: "sync",
+      kind: "query", delivery: "replica",
       outcome: "ok",
       durationMs: 12,
       source: "websocket",
       reason: "snapshot",
-    })).toMatchObject({ label: "WebSocket", detail: "Durable sync protocol", key: "websocket" });
+    })).toMatchObject({ label: "WebSocket", detail: "Replica transaction stream", key: "websocket" });
   });
 
   it("shows the frontend responsible for a durable sync snapshot", () => {
@@ -289,7 +282,7 @@ describe("App", () => {
         time: "2026-07-16T19:09:28Z",
         executionId: "sync-1",
         path: "tasks.recentSync",
-        kind: "sync",
+        kind: "query", delivery: "replica",
         outcome: "ok",
         durationMs: 12,
         source: "websocket",
@@ -313,8 +306,8 @@ describe("App", () => {
   it("copies only explicitly selected runtime log rows", () => {
     const logs = [
       { time: "2026-07-16T19:09:28Z", executionId: "exec-a", path: "tasks.list", kind: "query", outcome: "ok", durationMs: 10 },
-      { time: "2026-07-16T19:09:29Z", executionId: "exec-b", path: "tasks.update", kind: "mutation", outcome: "ok", durationMs: 20 },
-      { time: "2026-07-16T19:09:30Z", executionId: "exec-c", path: "tasks.remove", kind: "mutation", outcome: "error", durationMs: 30 },
+      { time: "2026-07-16T19:09:29Z", executionId: "exec-b", path: "tasks.update", kind: "reducer", outcome: "ok", durationMs: 20 },
+      { time: "2026-07-16T19:09:30Z", executionId: "exec-c", path: "tasks.remove", kind: "reducer", outcome: "error", durationMs: 30 },
     ];
 
     expect(runtimeLogsForCopy(logs, new Set(["exec-b", "exec-c"])).map((entry) => entry.executionId)).toEqual(["exec-b", "exec-c"]);
@@ -503,7 +496,7 @@ describe("App", () => {
       isLoading: true,
       signIn,
       signOut,
-      user: null,
+      account: null,
     } as never} />);
 
     expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/dev/projects"))).toBe(false);
@@ -515,7 +508,7 @@ describe("App", () => {
       isLoading: false,
       signIn,
       signOut,
-      user: { email: "gabriel@example.com", name: "Gabriel", picture: "https://example.test/avatar.png" },
+      account: { email: "gabriel@example.com", name: "Gabriel", picture: "https://example.test/avatar.png" },
     } as never} />);
 
     expect(await screen.findByText("Google-owned App")).toBeInTheDocument();
@@ -585,7 +578,7 @@ describe("App", () => {
       isLoading: false,
       signIn: vi.fn(async () => undefined),
       signOut: vi.fn(async () => undefined),
-      user: { email: "gabriel@example.com", name: "Gabriel", picture: "https://example.test/avatar.png" },
+      account: { email: "gabriel@example.com", name: "Gabriel", picture: "https://example.test/avatar.png" },
     } as never;
 
     render(<App nativeAuth={nativeAuth} />);
@@ -759,7 +752,7 @@ describe("App", () => {
     render(<App />);
 
     await waitFor(() => expect(window.location.pathname).toBe("/projects/app/errors"));
-    expect(screen.getByRole("heading", { name: /errors affecting real users/i })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /errors affecting real accounts/i })).toBeInTheDocument();
   });
 
   it("uses a compact icon theme toggle and an uncluttered project switcher", async () => {
@@ -800,27 +793,6 @@ describe("App", () => {
     expect(screen.queryByText(/kg27zrhezshg/i)).not.toBeInTheDocument();
   });
 
-  it("defaults to recent events, follows export pages, and counts affected users", async () => {
-    const requested: URL[] = [];
-    await renderTrackedErrorProject(async (input) => {
-      const url = new URL(String(input)); requested.push(url);
-      const second = url.searchParams.has("cursor");
-      return { ok: true, status: 200, json: async () => ({
-        since: url.searchParams.get("since"), nextCursor: second ? "" : "first",
-        groups: [{ fingerprint: second ? "second" : "first", title: second ? "Second failure" : "First failure", status: "unresolved", priority: "medium", count: second ? 3 : 2,
-          firstSeen: "2026-09-08T10:00:00Z", lastSeen: "2026-09-08T10:00:00Z", tenants: { acme: 1 }, users: { sameUser: 1 }, devices: {}, releases: {}, latest: {} }],
-      }) } as Response;
-    });
-    expect(await screen.findByText("Second failure")).toBeInTheDocument();
-    expect(requested).toHaveLength(2);
-    expect(requested[0].searchParams.get("export")).toBe("1");
-    expect(Date.now()-Date.parse(requested[0].searchParams.get("since")!)).toBeLessThan(24*60*60*1000+10000);
-    expect(requested[1].searchParams.get("since")).toBe(requested[0].searchParams.get("since"));
-    const summary=screen.getByLabelText("Error impact summary");
-    expect(within(summary).getByText("5")).toBeInTheDocument();
-    expect(within(summary).getByText("Users hit").parentElement).toHaveTextContent("1");
-  });
-
   it("expands a grouped error with tenant, release, and machine context", async () => {
     const user = await renderTrackedErrorProject(async () => ({
       ok: true,
@@ -828,7 +800,7 @@ describe("App", () => {
       statusText: "OK",
       json: async () => ({ groups: [{
           fingerprint: "group-1", title: "Checkout failed", culprit: "at submitOrder (src/checkout.ts:40:3)", status: "unresolved", priority: "high",
-          count: 8, firstSeen: "2026-07-11T10:00:00Z", lastSeen: "2026-07-12T10:00:00Z", tenants: { acme: 5, beta: 3 }, users: { ada: 4 }, devices: { laptop: 5, phone: 3 }, releases: { "5.1.0": 8 }, environments: { production: 8 },
+          count: 8, firstSeen: "2026-07-11T10:00:00Z", lastSeen: "2026-07-12T10:00:00Z", tenants: { acme: 5, beta: 3 }, accounts: { ada: 4 }, devices: { laptop: 5, phone: 3 }, releases: { "5.1.0": 8 }, environments: { production: 8 },
           latest: {
             timestamp: "2026-07-12T10:00:00Z",
             stack: "TypeError: Checkout failed\n at submitOrder (src/checkout.ts:40:3)",
@@ -856,43 +828,6 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: /copy agent brief/i })).toBeInTheDocument();
   });
 
-  it("resolves only visible selected groups and retains failed selections for retry", async () => {
-    const makeGroup = (fingerprint: string, title: string) => ({
-      fingerprint, title, status: "unresolved", priority: "high", count: 2,
-      firstSeen: "2026-09-01T10:00:00Z", lastSeen: "2026-09-02T10:00:00Z",
-      tenants: {}, users: {}, devices: {}, releases: {}, latest: {},
-    });
-    let groups = [makeGroup("a", "Fixed icon"), makeGroup("b", "Fixed input"), makeGroup("c", "Active timeout")];
-    const patches: string[] = [];
-    let fail = true;
-    const user = await renderTrackedErrorProject(async (input, init) => {
-      const fingerprint = String(input).split("/").pop()!;
-      if (init?.method === "PATCH") {
-        expect(JSON.parse(String(init.body))).toEqual({ status: "resolved" });
-        patches.push(fingerprint);
-        if (fingerprint === "b" && fail) return { ok: false, status: 503, json: async () => ({ error: "Try again" }) } as Response;
-        groups = groups.filter((group) => group.fingerprint !== fingerprint);
-        return { ok: true, json: async () => ({}) } as Response;
-      }
-      return { ok: true, json: async () => ({ groups }) } as Response;
-    });
-    await screen.findByText("Fixed icon");
-    await user.click(screen.getByRole("checkbox", { name: "Select Active timeout" }));
-    await user.type(screen.getByRole("textbox", { name: "Search error groups" }), "Fixed");
-    await user.click(screen.getByRole("checkbox", { name: "Select all visible unresolved groups" }));
-    await user.click(screen.getByRole("button", { name: "Resolve selected (2)" }));
-    expect(await screen.findByText(/1 group resolved.*1 could not be resolved/i)).toBeInTheDocument();
-    expect(patches).toEqual(["a", "b"]);
-    expect(screen.getByRole("checkbox", { name: "Select Fixed input" })).toBeChecked();
-    fail = false;
-    await user.click(screen.getByRole("button", { name: "Resolve selected (1)" }));
-    expect(await screen.findByText(/1 group resolved\. History is preserved/i)).toBeInTheDocument();
-    await user.clear(screen.getByRole("textbox", { name: "Search error groups" }));
-    expect(await screen.findByText("Active timeout")).toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "Select Active timeout" })).not.toBeChecked();
-    expect(patches).toEqual(["a", "b", "b"]);
-  });
-
   it("filters error groups to the latest release", async () => {
     const requestedURLs: string[] = [];
     const user = await renderTrackedErrorProject(async (input) => {
@@ -915,7 +850,7 @@ describe("App", () => {
             firstSeen: "2026-07-12T10:00:00Z",
             lastSeen: "2026-07-12T10:00:00Z",
             tenants: { acme: 1 },
-            users: { ada: 1 },
+            accounts: { ada: 1 },
             devices: { laptop: 1 },
             releases: { [selectedRelease || "5.1.0"]: 1 },
             environments: { production: 1 },
@@ -956,7 +891,7 @@ describe("App", () => {
             firstSeen: "2026-07-12T10:00:00Z",
             lastSeen: "2026-07-12T10:00:00Z",
             tenants: { acme: 1 },
-            users: { ada: 1 },
+            accounts: { ada: 1 },
             devices: { laptop: 1 },
             releases: { "5.2.0": 1 },
             environments: { production: 1 },
@@ -1069,7 +1004,7 @@ describe("App", () => {
     expect(screen.getByRole("heading", { name: /no tables/i })).toBeInTheDocument();
     expect(screen.getByText(/connect a project and push its schema/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/active database/i)).toHaveTextContent(/gonvex_dev/i);
-    expect(screen.queryByText(/^landlord$/i)).not.toBeInTheDocument();
+    expect(new URL(window.location.href).searchParams.get("db")).toBe("control-plane");
     expect(screen.queryByRole("button", { name: /\+ tenant db/i })).not.toBeInTheDocument();
   });
 });

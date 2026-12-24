@@ -1,6 +1,6 @@
 {
   "name": "@gonvex/react",
-  "version": "0.1.32",
+  "version": "0.5.2-sqlite.1",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -31,8 +31,8 @@
     "jsdom": "^29.1.1",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
-    "typescript": "^6.0.3",
-    "vitest": "^4.1.11"
+    "typescript": "7.0.2",
+    "vitest": "^4.1.6"
   },
   "main": "./dist/index.js",
   "files": [

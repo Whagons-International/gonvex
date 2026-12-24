@@ -1,6 +1,6 @@
 {
   "name": "@gonvex/cli",
-  "version": "0.1.32",
+  "version": "0.5.2-sqlite.1",
   "type": "module",
   "bin": {
     "gonvex": "./dist/index.js"
@@ -33,11 +33,14 @@
   },
   "dependencies": {
     "@gonvex/client": "workspace:*",
-    "@gonvex/react": "workspace:*"
+    "@gonvex/react": "workspace:*",
+    "rolldown": "^1.2.3",
+    "@gonvex/local-runtime": "workspace:*",
+    "typescript-api": "npm:typescript@6.0.3"
   },
   "devDependencies": {
     "@types/node": "^24.12.4",
-    "typescript": "^6.0.3"
+    "typescript": "7.0.2"
   },
   "main": "./dist/index.js"
 }

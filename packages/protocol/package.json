@@ -1,6 +1,6 @@
 {
   "name": "@gonvex/protocol",
-  "version": "0.1.32",
+  "version": "0.5.2-sqlite.1",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -18,7 +18,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
-    "typescript": "^6.0.3"
+    "typescript": "7.0.2"
   },
   "main": "./dist/index.js",
   "files": [

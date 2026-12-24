@@ -1,56 +1,83 @@
 # Gonvex
 
-Gonvex is an open source Convex-style backend for teams that want the same fast
-app-building loop with Go, Postgres, TypeScript, React, and realtime data.
+Gonvex is an open source realtime backend built on SQLite, with TypeScript
+backend functions and generated React bindings.
 
-You write backend functions next to your app, Gonvex generates frontend API
-references, and your React UI calls queries and mutations over a realtime
-runtime.
+Define reads, writes, and external work beside your app. Gonvex runs your
+functions on a Rust runtime, stores durable data in one SQLite file per tenant, and keeps clients
+up to date through Live Queries or a persistent Local Replica.
+
+[Documentation](https://whagons-international.github.io/gonvex/) ·
+[Quickstart](#quickstart) ·
+[Project blog](https://gabrielmalek.com/projects/gonvex) ·
+[Self-hosting](#self-hosting) ·
+[Contributing](#contributing)
 
 ```tsx
 import { api } from "./gonvex/_generated/api";
-import { useMutation, useQuery } from "./gonvex/_generated/react";
+import { useReducer, useReplicaCollection } from "./gonvex/_generated/react";
 
 export function Tasks() {
-  const tasks = useQuery(api.tasks.list, { status: "open" });
-  const createTask = useMutation(api.tasks.create);
+  const tasks = useReplicaCollection(api.tasks.list, {});
+  const createTask = useReducer(api.tasks.create);
 
   return <TaskList tasks={tasks ?? []} onCreate={createTask} />;
 }
 ```
 
-Gonvex is for developers who like Convex's product shape but want infrastructure they can inspect, extend, and self-host.
-
-> **Status: beta.** The runtime, self-hosted stack, generic Go function
-> execution, native Google auth, multi-tenant routing, realtime subscriptions,
-> durable sync collections, scheduling, and dashboard are implemented. Migration
+> **Status: beta.** The Rust runtime, self-hosted stack, TypeScript module execution,
+> modular authentication, multi-tenant routing, Live Queries,
+> Replica Collections, scheduling, and dashboard are implemented. Migration
 > rollouts, fleet backup/restore, deployment automation, and a public hosted
 > service are still stabilizing before 1.0.
 
+The current source tree has one server implementation: Rust. Application
+modules are TypeScript executed in the bounded V8 host; there is no alternate
+runtime or plugin fallback.
+
 ## Why Gonvex
 
-- **Go backend functions**: define queries, mutations, actions, HTTP handlers, schema, and LiveGrid-style data views in Go.
+- **Three executable kinds**: define read-only Queries, transactional Reducers, and external-work Actions in TypeScript.
 - **TypeScript client bindings**: generate stable API references, schema metadata, and React hook exports from your backend.
-- **Realtime by default**: subscribe to query results over WebSockets and refresh UI when data changes.
-- **Durable sync collections**: render authorized table collections from IndexedDB and resume from a Postgres change cursor.
-- **Postgres underneath**: keep your data in a database you already know how to run, back up, inspect, and tune.
-- **Projects, tenants, and auth**: route isolated tenant databases, verify memberships, and add native Google OAuth without a per-app identity SDK.
-- **Background work**: register interval or cron jobs and schedule mutations/actions after a transaction commits.
+- **Committed realtime truth**: route exact SQLite transaction changes through one durable change feed.
+- **Local Replica**: render normalized entities from IndexedDB or SQLite and apply each server transaction atomically.
+- **Live Queries**: keep exact indexed server windows over datasets too large to replicate.
+- **SQLite underneath**: each tenant is one SQLite file owned by the runtime, so reads and writes run in process with no database server, connection pool, or network round trip. Inspect, copy, and back up databases as ordinary files.
+- **Projects, tenants, and auth**: route isolated tenant databases, verify Members, and select Gonvex-native, Firebase, external OIDC, or hybrid project authentication.
+- **Agent API catalogs**: emit a deterministic, signed inventory of interactive functions and invoke them through the acting Member's normal authorization path.
+- **Background work**: commit Action outbox rows with business data and process external work after commit.
 - **Operational tooling**: inspect functions, data, files, errors, metrics, connections, and scheduler health in the dashboard.
-- **Self-hostable runtime**: run Gonvex with Postgres, Valkey/Redis, and optional S3-compatible object storage.
+- **Self-hostable runtime**: run Gonvex as one runtime process with a persistent data directory and optional S3-compatible object storage.
 - **Open source core**: the runtime, CLI, client packages, dashboard, docs, and starter templates live in this repo.
+
+## Gonvex v2 model
+
+The public execution model has three executable kinds: `Query`, `Reducer`,
+and `Action`. Reads are delivered through Replica Collections and Live Queries.
+Applications use Reducers for durable
+writes, Actions for external work, Replica Collections for bounded local data,
+and Live Queries for indexed server-computed windows.
+
+The identity model is a Control Plane plus isolated tenant databases. The
+Control Plane owns Accounts, auth identities, the tenant directory and routing,
+and the `account_tenant_index` projection. A tenant database owns Members and
+tenant roles, teams, and permissions.
 
 ## Quickstart
 
-First, start the local reference runtime in a separate checkout:
+You need Docker with Compose and Make for the runtime, plus Node.js and npm
+for your app. Repository development uses Node.js 24 and pnpm 11.1.2.
+
+Start the local reference runtime in a separate terminal:
 
 ```bash
 git clone https://github.com/Whagons-International/gonvex.git
 cd gonvex
+cp .env.example .env
 make stack
 ```
 
-Then create a new app:
+Once the stack is ready, create a new app in another terminal:
 
 ```bash
 npm create gonvex@latest my-app
@@ -59,7 +86,11 @@ npm install
 npm run dev
 ```
 
-Or start Gonvex in an existing app:
+The runtime listens at `http://localhost:8080` and the dashboard at
+`http://localhost:3000`. Your app's `npm run dev` starts the frontend and watches
+backend code; keep the runtime stack running separately.
+
+To add Gonvex to an existing app:
 
 ```bash
 npm install --save-dev @gonvex/cli
@@ -73,102 +104,180 @@ A Gonvex app keeps backend code beside the frontend:
 ```txt
 my-app/
   gonvex/
-    schema.go
-    tasks.go
+    index.ts
+    tasks.ts
     _generated/
       api.ts
       client.ts
       react.ts
+  migrations/
+    tenant/
+      001_initial.sql
   src/
   gonvex.json
   package.json
 ```
 
-## Define Your Backend
+## Define your backend
 
-Schema and functions are written in Go:
+Application functions are TypeScript. Versioned SQL migrations own the tenant
+schema:
 
-```go
-package backend
+```ts
+import { reducer, schema } from "@gonvex/module-sdk";
 
-import "github.com/gonvex/gonvex/pkg/gonvex"
-
-func Schema(s *gonvex.Schema) {
-  s.Table("tasks", func(t *gonvex.Table) {
-    t.ID("id")
-    t.String("title")
-    t.String("status")
-    t.Time("created_at")
-    t.Index("by_status", "status")
-  })
-}
-
-type ListTasksArgs struct {
-  Status string `json:"status,omitempty"`
-}
-
-func Register(app *gonvex.App) {
-  app.Query(
-    "tasks.list",
-    ListTasks,
-    gonvex.Reads("tasks").Filters("status").OrdersBy("created_at"),
-  )
-  app.Mutation("tasks.create", CreateTask, gonvex.Writes("tasks"))
-}
-
-func ListTasks(ctx *gonvex.QueryCtx, args ListTasksArgs) ([]Task, error) {
-  // Query Postgres through Gonvex APIs.
-}
+export const create = reducer({
+  args: schema.object({ id: schema.id("tasks"), title: schema.string() }),
+  offline: { mode: "allowed", conflict: "expectedVersion" },
+  optimistic: {
+    effects: [{ operation: "upsert", entity: "tasks", id: ["id"], value: { id: { $arg: "id" }, title: { $arg: "title" } } }],
+  },
+  run: ({ db }, task) => db.insert("tasks", task),
+});
 ```
 
 During development, `gonvex dev` watches the `gonvex/` folder, regenerates
-TypeScript bindings, uploads the Go source bundle and manifest, applies safe
-schema changes, and optionally runs your app dev server.
+client bindings, bundles the TypeScript module for the bounded V8 host, applies
+versioned SQL migrations, and optionally runs your app dev server.
 
-## Realtime Queries and Durable Sync
+## Agent function catalogs
 
-Use a live query for computed results, joins, search, aggregates, and dynamic
-windows. Gonvex coalesces matching subscriptions, uses declared read/write
-dependencies to avoid unrelated reruns, suppresses unchanged results, and can
-send keyed-list patches.
+Interactive functions carry literal metadata in their normal declaration:
 
-Use a sync collection when the browser should keep a bounded, authorized
-single-table collection locally:
-
-```go
-app.Sync(
-  "tasks.recent",
-  RecentTasks,
-  gonvex.SyncTable("tasks").
-    Columns("id", "title", "status", "updated_at", "deleted_at").
-    ExcludeWhenSet("deleted_at").
-    OrderBy("updated_at", "desc").
-    Progressive().
-    Budget(500, 8388608),
-)
+```ts
+export const start = reducer({
+  interactive: true,
+  description: "Start a task and assign the acting member.",
+  agent: { tags: ["tasks", "workflow"], confirmation: "none" },
+  args: schema.object({ taskId: schema.id("tasks") }),
+  result: schema.object({ taskId: schema.id("tasks") }),
+  offline: { mode: "onlineOnly", reason: "requires current workflow state" },
+  nonOptimisticReason: "workflow state is server-authoritative",
+  run: async (ctx, args) => { /* normal authorization and business logic */ },
+});
 ```
 
-```tsx
-import { useSync, useSyncSelector } from "./gonvex/_generated/react";
+Generate grep-friendly NDJSON and readable TypeScript signatures from the
+compiled, hashed artifact:
 
-const tasks = useSync<Task>(api.tasks.recent, {});
-const openCount = useSyncSelector<Task, number>(
+```bash
+gonvex functions emit --format ndjson --output agent-api.ndjson
+gonvex functions emit --format typescript --output agent-api.d.ts
+gonvex functions check
+```
+
+An Agent Action may declare `capabilities: { functions: true }` and call
+`ctx.functions.invoke({ path, args, artifactHash })`. The Rust host accepts only
+functions classified as interactive, validates their schemas and active artifact
+hash, rechecks tenant membership, and runs the same Query, Reducer, or Action
+used by the UI. The catalog describes the callable API. It does not grant access.
+
+## Live Queries and Replica Collections
+
+Use a Live Query for indexed search, filters, sorting, and dynamic windows over
+unbounded data. Every Live Query has a structured plan, so Gonvex derives its
+dependencies and never needs declared writes or broad invalidation.
+
+```ts
+import { liveQuery } from "@gonvex/module-sdk";
+
+export const grid = liveQuery({
+  liveQueryPlan: {
+    table: "tasks",
+    key: "id",
+    columns: ["id", "workspaceId", "title", "status", "createdAt"],
+    where: { operator: "eq", column: "workspaceId", value: { argument: "workspaceId" } },
+    search: { argument: "search", columns: ["title"] },
+    sort: {
+      columnArgument: "sort",
+      directionArgument: "direction",
+      defaultColumn: "createdAt",
+      defaultDirection: "desc",
+      allowedColumns: ["createdAt", "title"],
+    },
+    window: { offsetArgument: "offset", limitArgument: "limit", defaultLimit: 100, maxLimit: 250 },
+  },
+});
+```
+
+Use a Replica Collection when the browser should keep a bounded, authorized
+single-table collection locally:
+
+```ts
+import { replicaCollection } from "@gonvex/module-sdk";
+
+export const recent = replicaCollection({
+  replica: {
+    table: "tasks",
+    key: "id",
+    columns: ["id", "workspaceId", "title", "status", "updatedAt", "deletedAt"],
+    excludeWhenSet: ["deletedAt"],
+    orderBy: "updatedAt",
+    orderDirection: "desc",
+    mode: "progressive",
+    maxRows: 500,
+    maxBytes: 8_388_608,
+  },
+});
+```
+
+Both delivery modes require one explicit, centralized visibility plan for the
+source table. Gonvex injects it into snapshot and Live Query SQL and evaluates
+the same plan over committed old/new rows before routing Replica changes:
+
+```ts
+import { visibility } from "@gonvex/module-sdk";
+
+export const taskVisibility = visibility({
+  table: "tasks",
+  key: "id",
+  sets: {
+    workspaces: {
+      table: "workspaceMembers",
+      select: "workspaceId",
+      joins: [],
+      where: [{ table: "workspaceMembers", column: "memberId", context: "member.id" }],
+    },
+  },
+  where: {
+    operator: "or",
+    children: [
+      { operator: "permission", value: "tasks.viewAll" },
+      { operator: "inSet", column: "workspaceId", set: "workspaces" },
+    ],
+  },
+});
+```
+
+Use `{ operator: "public" }` only for intentionally public tables such as
+status definitions. A module update that exposes Live or Replica delivery
+without a visibility plan is rejected.
+
+```tsx
+import { useReplicaCollection, useReplicaSelector } from "./gonvex/_generated/react";
+
+const tasks = useReplicaCollection<Task>(api.tasks.recent, {});
+const openCount = useReplicaSelector<Task, number>(
   api.tasks.recent,
   {},
   (rows) => rows.filter((task) => task.status === "open").length,
 );
 ```
 
-Sync collections render from a scope-isolated IndexedDB store, then resume with
-delta-only delivery when the retained Postgres cursor is still valid. Writes
-still go through mutations. Mutations with generated optimistic metadata are
-durably overlaid onto every matching sync or query projection and reconcile on
-the authoritative mutation id; callers can opt into disconnect replay with
+Replica Collections render from a scope-isolated Local Replica, then resume
+from the retained server revision. Writes go through Reducers. Optimistic
+transactions are overlaid on normalized entities and reconcile through the
+origin command ID plus committed revision; callers can opt into offline replay with
 `{ offline: "queue" }`.
 
-## Native Google Login
+## Authentication
 
-Create, provision, and wire a production-origin Google app through Gonvex itself:
+Authentication is project-scoped. Gonvex-native auth can be enabled on its own,
+or a project can exchange Firebase or external OIDC identity tokens for a
+canonical Gonvex session. Tenant admission always checks the tenant database's
+active `members.account_id` row.
+
+Native Google OAuth remains available:
 
 ```bash
 npm create gonvex@latest my-app -- \
@@ -196,14 +305,18 @@ server-side, and issues project-scoped accounts and rotating sessions using
 Authorization Code + PKCE. Enabling the provider also makes the runtime enforce
 authentication for that project; the sign-in screen is not the security boundary.
 
-## Self-Hosting
+Firebase projects keep provider-specific login UX in Firebase and install the
+optional client adapter instead of using Gonvex's provider buttons. Gonvex
+verifies each Firebase ID token, resolves the project Account identity, issues a
+rotating Gonvex session, and preserves tenant-local Member authorization.
+
+## Self-hosting
 
 Gonvex is designed to be self-hosted. A full deployment has:
 
 ```txt
-Gonvex runtime       Executes functions, serves HTTP/WebSocket traffic, routes projects and tenants
-Postgres            Stores app data and Gonvex control-plane data
-Valkey or Redis     Required for cache, realtime coordination, and ephemeral app state
+Gonvex Rust runtime  Executes functions, serves HTTP/WebSocket traffic, routes projects and tenants
+Data directory      SQLite files for app data (one per tenant) and the Control Plane, owned by the runtime
 Object storage      Optional S3-compatible storage for apps that use file APIs
 Dashboard           Optional web UI for inspecting projects, tables, functions, logs, and metrics
 ```
@@ -222,70 +335,38 @@ This starts:
 ```txt
 Runtime:   http://localhost:8080
 Dashboard: http://localhost:3000
-Postgres:  localhost:5432
-Valkey:    localhost:6380
 S3 API:    http://localhost:9000
 MinIO UI:  http://localhost:9001
 ```
 
-For production self-hosting, put the runtime behind TLS, provide managed Postgres and Valkey/Redis, configure backups, set allowed origins, and use S3-compatible storage only if your app needs files. Production deployment automation is still early, so treat the Docker stack as the best current reference implementation rather than a finished operations guide.
+For production self-hosting, put the runtime behind TLS, mount a persistent volume at the runtime's `GONVEX_DATA_DIR`, run exactly one runtime per data directory (stop the old container before starting the new one), configure backups (the production Compose file includes a SQLite backup sidecar) and allowed origins, and add S3-compatible storage when you need file APIs. Production deployment automation is still early, so treat the Docker stack as the best current reference implementation rather than a finished operations guide.
 
-### Telegram performance alerts
+The Rust runtime does not use Redis or Valkey. Older release notes and health
+response fields retain their historical names; the cache fields report disabled.
+DuckDB analysis is an explicit build option, excluded from default builds.
+See [runtime dependencies and backend choices](docs/runtime-dependencies.md).
 
-Set `GONVEX_TELEGRAM_BOT_TOKEN` and `GONVEX_TELEGRAM_CHAT_ID` on the runtime service. Both are required. Coolify's own notification settings and settings on a retired runtime application are not inherited by the active runtime container. The production Compose template forwards these optional settings only to the runtime.
+## Before production
 
-- `GONVEX_ALERT_OPERATION_DURATION` defaults to `5s`. Completed server queries, mutations, actions and sync operations at or above this duration alert, whether successful or failed. These alerts work with telemetry persistence disabled.
-- Client round trips and timeouts use the same threshold when the client has `telemetry: true`. Timeout reports require the updated client SDK and a working connection to deliver them. Offline clients and requests that never finish cannot be detected by a completion-based alert alone.
-- `GONVEX_ALERT_TTLU` continues to cover live query invalidation propagation separately, defaulting to `5s`. A subscription's age is not treated as a slow request.
-- `GONVEX_ALERT_COOLDOWN` defaults to `15m`. Slow-operation alerts are deduplicated per project, tenant, function and operation kind, including duplicate server/client reports. CPU and TTLU cooldowns remain separate. The cooldown map holds at most 1024 active keys; additional keys are suppressed until entries expire. Delivery uses the existing bounded background queue.
-
-An 18-second workspace query and a reported 20-second timeout qualify at the default threshold. A successful 1.73-second acknowledgment does not. Set an individual threshold to `0` to disable it. Alerts identify the environment, tenant, function, duration and outcome, without request arguments, raw error messages or user identities. After merging, deploy the runtime and configure its destination before expecting notifications; client timeout coverage additionally requires shipping the updated SDK in the consuming app.
-
-`VALKEY_URL` (or the legacy alias `REDIS_URL`) is mandatory. The runtime pings
-it during startup and exits with an actionable error if it is unset, invalid,
-or unreachable; there is no in-memory fallback.
-
-## Current Scope
-
-Gonvex currently includes:
-
-- generic uploaded Go function execution for queries, mutations, actions, HTTP
-  handlers, internal mutations, LiveGrid functions, and sync collections
-- safe Postgres schema sync with project and tenant scopes
-- generated TypeScript API and schema references
-- React hooks for queries, mutations, actions, auth, connection state, and sync
-- reconnecting WebSocket client with typed failures and operation timeouts
-- dependency-aware realtime invalidation, shared subscription runners, result
-  revisions, unchanged suppression, and adaptive list patches
-- transparent, scope-isolated browser query cache
-- durable delta sync backed by Postgres and IndexedDB
-- multi-project and database-per-tenant routing
-- native Google OAuth with PKCE, memberships, invitations, roles, and live
-  session revocation
-- recurring and one-shot scheduled work
-- optional S3-compatible files, browser error reporting, and uploaded data-file
-  analysis
-- dashboard views for projects, tenants, data, functions, files, logs, errors,
-  metrics, realtime connections, and scheduler health
-
-Still in progress before a stable production release:
-
-- migration previews, explicit destructive changes, rollback, and staged tenant
-  rollout controls
-- automated tenant database backup/restore, moves, and fleet operations
-- deployment records, zero-downtime upgrade automation, and rollback tooling
-- enterprise identity providers, organization policy, SSO, and audit export
-- a generally available hosted control plane
+Gonvex is in beta. Before adopting it, read the
+[current limits](https://whagons-international.github.io/gonvex/docs/current-limits/)
+and [deployment model](https://whagons-international.github.io/gonvex/docs/deployment/).
+Work still in progress includes migration previews and staged tenant rollouts,
+fleet backup and restore, zero-downtime upgrades and rollback tooling,
+organization policy and SSO administration, and a public hosted control plane.
 
 ## Documentation
 
-- Docs: https://desarso.github.io/gonvex/
-- Quickstart: https://desarso.github.io/gonvex/docs/quickstart/
-- Installation: https://desarso.github.io/gonvex/docs/installation/
-- Deployment model: https://desarso.github.io/gonvex/docs/deployment/
-- Current limits: https://desarso.github.io/gonvex/docs/current-limits/
-- Durable sync: https://desarso.github.io/gonvex/docs/durable-sync/
-- Scheduling: https://desarso.github.io/gonvex/docs/scheduling/
+- Project blog: [Gonvex by Gabriel Malek](https://gabrielmalek.com/projects/gonvex)
+- [Documentation](https://whagons-international.github.io/gonvex/)
+- [Quickstart](https://whagons-international.github.io/gonvex/docs/quickstart/)
+- [Installation](https://whagons-international.github.io/gonvex/docs/installation/)
+- [Deployment model](https://whagons-international.github.io/gonvex/docs/deployment/)
+- [Current limits](https://whagons-international.github.io/gonvex/docs/current-limits/)
+- [Replica Collections and Local Replica](apps/docs/content/docs/replica-collections.mdx)
+- [Scheduling](https://whagons-international.github.io/gonvex/docs/scheduling/)
+- Public tenant functions for signed-out browsers: [docs/public-functions.md](docs/public-functions.md)
+- Agent function catalog and attribution: [docs/agent-function-catalog-and-attribution.md](docs/agent-function-catalog-and-attribution.md)
 
 Run the docs locally:
 
@@ -294,23 +375,23 @@ pnpm install
 pnpm dev:docs
 ```
 
-## Repository Layout
+## Repository layout
 
 ```txt
 apps/dashboard/          Dashboard and local integration harness
 apps/docs/               Documentation site
-apps/query-cache-test/    Browser cache integration harness
+apps/local-replica-test/  Local Replica integration harness
 packages/client/         Browser WebSocket client
 packages/react/          React provider and hooks
 packages/protocol/       Shared TypeScript protocol types
 packages/gonvex/         CLI package
 packages/create-gonvex/  App initializer
-pkg/gonvex/              Public Go function SDK
-pkg/manifest/            Runtime manifest model
+packages/module-sdk/     TypeScript Query/Reducer/Action module SDK
 templates/vite-react/    Default starter template
-cmd/gonvex/              Go manifest/code-generation CLI
-cmd/gonvex-load/         Persistent WebSocket and mutation load runner
-server/                  Go runtime server
+rust/crates/admin-cli/   Database migration and operator CLI
+rust/crates/runtime/     Rust HTTP, WebSocket, Control Plane, tenant, and execution runtime
+rust/crates/module-host/ Rust process supervising bounded V8 module generations
+rust/crates/store/       Rust SQLite storage: routing, transactions, change feed, and provisioning
 infra/                   Local infrastructure helpers
 releases/                Versioned release notes
 ```
@@ -358,15 +439,15 @@ Useful checks:
 ```bash
 pnpm typecheck
 pnpm test
-pnpm test:go
 pnpm build
+cd rust && cargo test --workspace --all-targets
 ```
 
 Useful development commands:
 
 ```bash
-make services      # start local Postgres and Valkey
-make runtime       # run the Go runtime with Air
+make services      # no-op: the runtime keeps SQLite files in ./data
+make runtime       # run the local runtime
 make dashboard     # run the dashboard app
 make packages      # watch/build npm packages
 make docs          # run docs at http://localhost:3001

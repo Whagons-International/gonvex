@@ -2,9 +2,9 @@
 
 The Gonvex CLI for app-local development with the Gonvex runtime.
 
-Gonvex gives you a Convex-style workflow with Go backend functions, generated
-TypeScript bindings, React hooks, realtime subscriptions, and a local runtime
-backed by Postgres.
+Gonvex provides TypeScript backend functions, generated TypeScript bindings,
+React hooks, transaction-ordered realtime delivery, and a persistent Local
+Replica backed by per-tenant SQLite databases.
 
 ## Install
 
@@ -60,10 +60,25 @@ frontend dev server:
 npx gonvex dev -- vite
 ```
 
-The manifest supports queries, mutations, actions, authenticated and public HTTP
-handlers, internal mutations, LiveGrid functions, declared read/write
-dependencies, and durable sync definitions. The uploaded source bundle is
-compiled and cached by the runtime. Registered `app.Cron`, `app.CronExpr`,
+The manifest supports exactly Queries, Reducers, and Actions as executable
+application kinds. Structured Live Queries and bounded Replica Collections are
+Query delivery modes. Live Query dependencies are derived from their plans;
+declared write sets do not exist. TypeScript modules are bundled by the CLI into
+one self-contained, platform-neutral ESM
+module before upload. The default entrypoint search starts at `gonvex/index.ts`;
+configure a different project-relative path with `module.entrypoint` in
+`gonvex.json`:
+
+```json
+{
+  "language": "typescript",
+  "module": { "entrypoint": "gonvex/index.ts" }
+}
+```
+
+Build output is written to `gonvex/_build/module.js` and is not watched as source.
+Unresolved packages and Node built-in imports fail the build instead of becoming
+runtime imports. Registered `app.Cron`, `app.CronExpr`,
 `app.TenantCron`, and `app.TenantCronExpr` schedules are loaded from that
 compiled app.
 
@@ -73,8 +88,23 @@ Run a one-shot sync for CI or Docker builds:
 npx gonvex dev --once
 ```
 
+Emit or verify the deterministic interactive-function catalog used by agent
+orchestration:
+
+```bash
+npx gonvex functions emit --format ndjson --output agent-api.ndjson
+npx gonvex functions emit --format typescript --output agent-api.d.ts
+npx gonvex functions check
+```
+
+Both files are derived from the compiled module artifact, sorted by public
+function path, and contain the artifact hash. The NDJSON format stores one
+complete function contract per line. The TypeScript declaration renders the
+same schemas, classification, offline policy, optimistic transaction,
+description, tags, and confirmation requirement as literal types.
+
 By default, `gonvex dev` streams only runtime warnings and errors to the
-terminal. To tail every query, mutation, and action:
+terminal. To tail every Query, Reducer, and Action:
 
 ```bash
 npx gonvex dev --verbose-logs -- vite
@@ -90,20 +120,36 @@ npx gonvex env push .env.production
 npx gonvex env remove NAME
 ```
 
-Enable native Google login for an app without Firebase or a per-app Google Cloud
-project:
+Enable native authentication without Firebase or a browser provider SDK:
 
 ```bash
 npx gonvex auth add google --origin http://localhost:5173
 npx gonvex auth status
 npx gonvex auth doctor
-npx gonvex auth users
+npx gonvex auth accounts
 ```
 
 The command registers the exact callback with the runtime and writes
-`gonvex/auth.tsx`, which exports a configured provider, hook, and Google sign-in
-button. A Gonvex installation operator configures one central Google OAuth client;
-future app projects reuse it through the runtime.
+`gonvex/auth.tsx`, which exports a configured provider and hook. The hook exposes
+password login plus explicit Google, Microsoft, and Apple selection. A Gonvex
+operator stores provider credentials in the Control Plane. Client code receives
+only public provider settings and `hasClientSecret` flags.
+
+Configure Firebase as the project's identity provider with a project key:
+
+```bash
+npx gonvex auth configure firebase \
+  --firebase-project-id whagons-prod \
+  --mode firebase \
+  --signup-mode inviteOnly
+npx gonvex auth status firebase
+```
+
+Add `--firebase-tenant-id` for Firebase Authentication multi-tenancy. An
+optional `--admin-credentials-file` uploads Firebase Admin credentials through
+the trusted project endpoint. The runtime encrypts them and never returns or
+prints their contents. Generic OIDC uses `auth configure external-oidc` with
+`--issuer`, `--audience`, and `--jwks-url`.
 
 For a new app, provision and wire everything at once:
 
@@ -128,7 +174,7 @@ CLI sends the selected project key in both supported authentication headers, and
 the runtime scopes that key to the exact project in the request. If environment
 commands return `dashboard sign-in is required` while `gonvex dev --once` works,
 upgrade and recreate the runtime; updating this npm package alone does not update
-the deployed Go runtime.
+the deployed Gonvex runtime.
 
 ## Runtime Settings
 
@@ -161,4 +207,4 @@ public HTTPS/WSS origin.
 
 ## Documentation
 
-Full docs live at https://desarso.github.io/gonvex/
+Full docs live at https://whagons-international.github.io/gonvex/

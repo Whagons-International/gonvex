@@ -17,18 +17,18 @@ Project
 Tenant
   One customer/account/workspace inside a project. A tenant can have isolated data.
 
-Landlord database
-  Runtime control database. Stores projects, tenants, users, memberships, roles, routes, and tenant DB connections.
+Control Plane database
+  Runtime control database. Stores projects, Accounts, tenant-directory projections, auth identities, routes, and tenant DB connections. Tenant databases own authoritative Members, roles, and permissions.
 
 Tenant database
   App data database for one tenant or a shard/group of tenants.
 ```
 
-## Why A Landlord Database Exists
+## Why A Control Plane Database Exists
 
 The runtime cannot route requests by reading the app database first, because it needs to know which app database to connect to.
 
-The landlord database answers:
+The Control Plane database answers:
 
 ```txt
 Which project is this request for?
@@ -64,7 +64,7 @@ single
   The project uses one application database and one project-wide scope.
 
 multiTenant
-  Every runtime-created tenant receives an isolated PostgreSQL database.
+  Every runtime-created tenant receives an isolated SQLite database file.
 ```
 
 Choose the mode with `gonvex project create --database-mode
@@ -81,7 +81,7 @@ The dashboard provides:
 - tenant list inside a project
 - create tenant screen
 - tenant switcher inside a project
-- user/membership view
+- Account/Member view
 - role/permission view
 - project environment variables
 - tenant database connection status
@@ -139,6 +139,6 @@ const client = new GonvexClient("wss://runtime.example.com/ws", {
 client.setAuth({ token: sessionToken, tenant: "acme" });
 ```
 
-Then all queries/mutations execute against the verified active tenant.
+Then all Queries and Reducers execute against the verified active tenant.
 
 For the current React client wiring and safe tenant-switching pattern, see [Frontend Multitenancy](./frontend-multitenancy).

@@ -16,6 +16,15 @@ coverage
 *.tgz
 tmp/
 packages/gonvex/templates/
+**/gonvex/_build/
+test-results/
 .DS_Store
 .ralph/
 .recovery/
+rust/target/
+
+rust/target-websocket/
+verification/**/__pycache__/
+
+# Local runtime SQLite data directory (GONVEX_DATA_DIR default)
+/data/

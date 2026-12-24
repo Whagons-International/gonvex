@@ -15,10 +15,8 @@ npm run dev
 ```
 
 The generated app expects a running Gonvex runtime. `npm run dev` watches and
-syncs the backend and starts Vite; it does not start Postgres, Valkey, or the Go
-runtime. New local projects receive
-`VALKEY_URL=redis://127.0.0.1:6380/0`; Gonvex requires that service to be
-reachable when the runtime starts.
+syncs the backend and starts Vite; it does not start the Rust
+runtime (which stores data in SQLite files). Start it separately. The Rust runtime does not require Redis or Valkey.
 
 With pnpm:
 
@@ -60,8 +58,8 @@ the first workspace invitation.
 ```txt
 my-app/
   gonvex/
-    schema.go
-    messages.go
+    index.ts
+    messages.ts
     _generated/
   src/
   gonvex.json
@@ -80,4 +78,4 @@ The generated app uses `@gonvex/cli`, `@gonvex/client`, and `@gonvex/react`.
 
 ## Documentation
 
-Full docs live at https://desarso.github.io/gonvex/
+Full docs live at https://whagons-international.github.io/gonvex/

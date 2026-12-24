@@ -8,71 +8,90 @@ import { fileURLToPath } from "node:url";
 
 const cli = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 
-test("dev manifest preserves sync chains separated by Go comments", () => {
-  const project = mkdtempSync(join(tmpdir(), "gonvex-cli-sync-chain-"));
+test("codegen preserves a TypeScript Replica Collection contract", () => {
+  const project = mkdtempSync(join(tmpdir(), "gonvex-cli-replica-collection-"));
   try {
     mkdirSync(join(project, "gonvex"));
-    writeFileSync(join(project, "gonvex.json"), JSON.stringify({ project: "sync-chain-test" }));
-    writeFileSync(
-      join(project, "gonvex", "functions.go"),
-      `package app
-
-import "github.com/gonvex/gonvex/pkg/gonvex"
-
-func Register(app *gonvex.App) {
-  app.Sync(
-    "sync.tasks",
-    Tasks,
-    gonvex.SyncTable("tasks").
-      Key("_id").
-      Columns("_id", "tenantId", "workspaceId").
-      EqualArg("tenantId").
-      EqualArg("workspaceId").
-      ExcludeWhenSet("deletedAt").
-      // Comments, punctuation (), and fake .Eager() calls are trivia here.
-      VisibilityDependsOn("taskAcks", "taskApprovalInstances").
-      OrderBy("id", "desc").
-      Progressive().
-      Budget(100, 4194304),
-    gonvex.Reads("tasks").
-      // Dependency chain comments must be harmless too.
-      Columns("_id", "tenantId").Filters("tenantId").Windowed(),
-  )
-}
-`,
-    );
-
+    writeFileSync(join(project, "gonvex.json"), JSON.stringify({ project: "replica-test", module: { entrypoint: "gonvex/index.ts" } }));
+    writeFileSync(join(project, "gonvex", "index.ts"), `
+const schema = {
+  object: (fields) => ({ kind: "object", fields }),
+  array: (items) => ({ kind: "array", items }),
+  id: (entity) => ({ kind: "id", entity }),
+  string: () => ({ kind: "string" }),
+};
+const replicaCollection = (options) => options;
+export const tasks = replicaCollection({
+  args: schema.object({}),
+  result: schema.array(schema.object({ id: schema.id("tasks"), title: schema.string() })),
+  replica: {
+    table: "tasks",
+    key: "id",
+    columns: ["id", "title"],
+    mode: "progressive",
+    maxRows: 100,
+    maxBytes: 4194304,
+  },
+  run: async () => [],
+});
+`);
     const environment = Object.fromEntries(
       Object.entries(process.env).filter(([, value]) => !value?.trimStart().startsWith("()")),
     );
-    spawnSync(
-      process.execPath,
-      [cli, "dev", "--project", project, "--runtime-url", "http://127.0.0.1:65534", "--once"],
-      { env: environment, encoding: "utf8" },
-    );
-
+    const generated = spawnSync(process.execPath, [cli, "codegen", "--project", project], { env: environment, encoding: "utf8" });
+    assert.equal(generated.status, 0, generated.stderr);
     const manifest = JSON.parse(readFileSync(join(project, "gonvex", "_generated", "manifest.json"), "utf8"));
-    assert.deepEqual(manifest.functions["sync.tasks"].sync, {
+    assert.deepEqual(manifest.functions.tasks.replica, {
       table: "tasks",
-      key: "_id",
-      columns: ["_id", "tenantId", "workspaceId"],
+      key: "id",
+      columns: ["id", "title"],
       mode: "progressive",
-      equalFilters: { tenantId: "tenantId", workspaceId: "workspaceId" },
-      excludeWhenSet: ["deletedAt"],
-      visibilityTables: ["taskAcks", "taskApprovalInstances"],
-      orderBy: "id",
-      orderDirection: "desc",
       maxRows: 100,
       maxBytes: 4194304,
     });
-    assert.deepEqual(manifest.functions["sync.tasks"].dependencies, {
-      reads: [{
-        table: "tasks",
-        columns: ["_id", "tenantId"],
-        filters: ["tenantId"],
-        windowed: true,
-      }],
-    });
+    const apiSource = readFileSync(join(project, "gonvex", "_generated", "api.ts"), "utf8");
+    assert.match(apiSource, /replica:\s*\{[\s\S]*?key:\s*"id"[\s\S]*?table:\s*"tasks"/);
+  } finally {
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("codegen refreshes existing agent catalogs to the built artifact", () => {
+  const project = mkdtempSync(join(tmpdir(), "gonvex-cli-agent-catalog-"));
+  try {
+    mkdirSync(join(project, "gonvex"));
+    writeFileSync(join(project, "gonvex.json"), JSON.stringify({ project: "catalog-test", module: { entrypoint: "gonvex/index.ts" } }));
+    writeFileSync(join(project, "gonvex", "index.ts"), `
+const schema = {
+  object: (fields) => ({ kind: "object", fields }),
+  string: () => ({ kind: "string" }),
+};
+const action = (options) => options;
+export const greet = action({
+  args: schema.object({ name: schema.string() }),
+  result: schema.string(),
+  interactive: true,
+  run: async (_ctx, args) => "Hello " + args.name,
+});
+`);
+    writeFileSync(join(project, "agent-api.ndjson"), "stale\n");
+    writeFileSync(join(project, "agent-api.d.ts"), "stale\n");
+    const environment = Object.fromEntries(
+      Object.entries(process.env).filter(([, value]) => !value?.trimStart().startsWith("()")),
+    );
+    const generated = spawnSync(process.execPath, [cli, "codegen", "--project", project], { env: environment, encoding: "utf8" });
+    assert.equal(generated.status, 0, generated.stderr);
+
+    const manifest = JSON.parse(readFileSync(join(project, "gonvex", "_generated", "manifest.json"), "utf8"));
+    const ndjson = readFileSync(join(project, "agent-api.ndjson"), "utf8");
+    const typescript = readFileSync(join(project, "agent-api.d.ts"), "utf8");
+    assert.match(ndjson, /"path":"greet"/);
+    assert.match(ndjson, new RegExp(`"artifactHash":"${manifest.module.hash}"`));
+    assert.match(typescript, /"greet": \{/);
+    assert.match(typescript, new RegExp(`artifactHash: "${manifest.module.hash}"`));
+
+    const checked = spawnSync(process.execPath, [cli, "functions", "check", "--project", project], { env: environment, encoding: "utf8" });
+    assert.equal(checked.status, 0, checked.stderr);
   } finally {
     rmSync(project, { recursive: true, force: true });
   }

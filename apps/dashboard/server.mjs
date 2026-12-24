@@ -11,7 +11,6 @@ export const sessionCookieName = "gonvex_dashboard_session";
 const rootDir = process.env.DASHBOARD_STATIC_ROOT ?? "/usr/share/nginx/html";
 const port = Number(process.env.PORT ?? "80");
 const authEnabled = envFlag(process.env.DASHBOARD_AUTH_ENABLED, true);
-const authUser = normalizeEmail(process.env.DASHBOARD_AUTH_USER ?? "");
 const authPassword = process.env.DASHBOARD_AUTH_PASSWORD ?? "";
 const sessionSecret = process.env.DASHBOARD_SESSION_SECRET ?? authPassword;
 const cookieSecure = envFlag(process.env.DASHBOARD_COOKIE_SECURE, true);
@@ -73,15 +72,6 @@ function constantTimeEqual(left, right) {
   return timingSafeEqual(leftBuffer, rightBuffer);
 }
 
-function displayNameFromEmail(email) {
-  const local = normalizeEmail(email).split("@")[0] || "Gonvex user";
-  return local
-    .split(/[._-]+/)
-    .filter(Boolean)
-    .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
 function parseCookies(header) {
   const cookies = new Map();
   for (const part of String(header ?? "").split(";")) {
@@ -133,6 +123,9 @@ function proxyHeaders(headers, targetHost) {
 
 function proxyResponseHeaders(headers) {
   const next = { ...headers };
+  next["content-security-policy"] = [next["content-security-policy"], "frame-ancestors 'none'"].filter(Boolean).join(", ");
+  next["x-frame-options"] = "DENY";
+  next["x-content-type-options"] = "nosniff";
   for (const header of hopByHopHeaders) delete next[header];
   return next;
 }
@@ -177,18 +170,23 @@ function sessionFromRequest(request) {
   return verifySessionCookie(parseCookies(request.headers.cookie).get(sessionCookieName), sessionSecret);
 }
 
-function signedSession(session) {
-  const { accessToken: _ignored, ...payload } = session;
-  const accessToken = signSession(payload, sessionSecret);
-  return { accessToken, session: { ...payload, accessToken } };
-}
 
 async function handleAPI(request, response, url) {
   if (url.pathname === "/api/dashboard/session" && request.method === "GET") {
     const session = sessionFromRequest(request);
     if (!session) return writeJSON(response, 401, { error: "unauthorized" });
-    const token = parseCookies(request.headers.cookie).get(sessionCookieName);
-    return writeJSON(response, 200, { session: { ...session, accessToken: token } });
+    if (!authEnabled) return writeJSON(response, 200, { session });
+    if (!session.accessToken) return writeJSON(response, 401, { error: "unauthorized" });
+    try {
+      const upstream = await fetch(`${runtimeURL}/dev/auth/me`, {
+        headers: { authorization: `Bearer ${session.accessToken}` },
+      });
+      if (!upstream.ok) return writeJSON(response, upstream.status === 401 ? 401 : 503, { error: "session could not be validated" });
+      const { account } = await upstream.json();
+      return writeJSON(response, 200, { session: { ...session, ...account } });
+    } catch {
+      return writeJSON(response, 503, { error: "session could not be validated" });
+    }
   }
 
   if (url.pathname === "/api/dashboard/logout" && request.method === "POST") {
@@ -218,24 +216,17 @@ async function handleAPI(request, response, url) {
       });
       const payload = await runtimeResponse.json().catch(() => ({}));
       if (!runtimeResponse.ok || !payload.session) {
-        throw new Error(payload.error ?? "runtime dashboard login failed");
+        return writeJSON(response, runtimeResponse.status === 401 ? 401 : 503, { error: "dashboard login failed" });
       }
       session = payload.session;
     } catch {
-      if (!authUser || !authPassword) return writeJSON(response, 503, { error: "dashboard auth is not configured" });
-      if (!verifyCredentials(parsed.email, parsed.password, authUser, authPassword)) {
-        return writeJSON(response, 401, { error: "invalid email or password" });
-      }
-      session = {
-        email: authUser,
-        expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
-        name: displayNameFromEmail(authUser),
-        provider: "gonvex",
-      };
+      return writeJSON(response, 503, { error: "dashboard auth is unavailable" });
     }
-    const signed = signedSession(session);
-    return writeJSON(response, 200, { session: signed.session }, {
-      "Set-Cookie": `${sessionCookieName}=${encodeURIComponent(signed.accessToken)}; ${cookieOptions(7 * 24 * 60 * 60)}`,
+    if (!session.accessToken) return writeJSON(response, 503, { error: "dashboard session is unavailable" });
+    // The cookie protects the envelope; the runtime owns the revocable token.
+    const cookie = signSession(session, sessionSecret);
+    return writeJSON(response, 200, { session }, {
+      "Set-Cookie": `${sessionCookieName}=${encodeURIComponent(cookie)}; ${cookieOptions(7 * 24 * 60 * 60)}`,
     });
   }
 
@@ -284,17 +275,57 @@ async function handleRequest(request, response) {
   return serveFile(response, join(rootDir, "index.html"));
 }
 
+function proxyRuntimeUpgrade(request, socket, head) {
+  const url = new URL(request.url ?? "/", "http://dashboard.local");
+  if (!["/dev/dashboard/ws", "/dev/metrics/stream", "/ws"].includes(url.pathname)) {
+    socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+    return;
+  }
+  const target = new URL(`${url.pathname}${url.search}`, `${runtimeURL}/`);
+  const requestRuntime = target.protocol === "https:" ? requestHTTPS : requestHTTP;
+  const upstream = requestRuntime(target, {
+    headers: { ...proxyHeaders(request.headers, target.host), connection: "Upgrade", upgrade: "websocket" },
+  });
+  upstream.setTimeout(10_000, () => upstream.destroy());
+  upstream.on("upgrade", (response, peer, upstreamHead) => {
+    upstream.setTimeout(0);
+    const headers = Object.entries(response.headers).flatMap(([name, value]) =>
+      Array.isArray(value) ? value.map((item) => `${name}: ${item}`) : [`${name}: ${value}`]);
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\n${headers.join("\r\n")}\r\n\r\n`);
+    if (upstreamHead.length) socket.write(upstreamHead);
+    if (head.length) peer.write(head);
+    socket.on("error", () => peer.destroy());
+    peer.on("error", () => socket.destroy());
+    socket.on("close", () => peer.destroy());
+    peer.on("close", () => socket.destroy());
+    socket.pipe(peer).pipe(socket);
+  });
+  upstream.on("response", (response) => {
+    response.resume();
+    socket.end(`HTTP/1.1 ${response.statusCode ?? 502} Upstream rejected upgrade\r\nConnection: close\r\n\r\n`);
+  });
+  upstream.on("error", () => socket.destroy());
+  socket.on("error", () => upstream.destroy());
+  socket.on("close", () => upstream.destroy());
+  upstream.end();
+}
+
 export function createDashboardServer() {
   if (authEnabled && !sessionSecret) {
     throw new Error("DASHBOARD_SESSION_SECRET is required.");
   }
-  return createServer((request, response) => {
+  const server = createServer((request, response) => {
+    response.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    response.setHeader("X-Frame-Options", "DENY");
+    response.setHeader("X-Content-Type-Options", "nosniff");
     handleRequest(request, response).catch((error) => {
       console.error(error);
       if (response.headersSent) response.destroy(error);
       else writeJSON(response, 500, { error: "internal server error" });
     });
   });
+  server.on("upgrade", proxyRuntimeUpgrade);
+  return server;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
