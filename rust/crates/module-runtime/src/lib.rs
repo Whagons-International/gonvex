@@ -25,7 +25,11 @@ pub const MAX_INVOCATION_DEPTH: u8 = 8;
 pub const MAX_DURABLE_HOPS: u8 = 32;
 
 mod capabilities;
+mod network_origins;
 pub use capabilities::{effective_capabilities, structural_capabilities};
+pub use network_origins::{
+    is_public_ip, is_public_url_host, AllowedNetworkOrigins, HTTPS_WILDCARD_ORIGIN,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ModuleGeneration = u64;

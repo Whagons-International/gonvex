@@ -856,10 +856,12 @@ const validateActionCapabilities = (profile: "standard" | "agent", value: Action
     const seen = new Set<string>();
     for (const origin of value.networkOrigins) {
       if (typeof origin !== "string") throw new Error(`action ${path} networkOrigins must contain strings`);
-      let parsed: URL;
-      try { parsed = new URL(origin); } catch { throw new Error(`action ${path} network origin ${JSON.stringify(origin)} is invalid`); }
-      if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.origin !== origin || parsed.username || parsed.password) {
-        throw new Error(`action ${path} network origin ${JSON.stringify(origin)} must be an exact HTTP(S) origin`);
+      if (origin !== "https://*") {
+        let parsed: URL;
+        try { parsed = new URL(origin); } catch { throw new Error(`action ${path} network origin ${JSON.stringify(origin)} is invalid`); }
+        if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.origin !== origin || parsed.username || parsed.password || parsed.hostname.includes("*")) {
+          throw new Error(`action ${path} network origin ${JSON.stringify(origin)} must be an exact HTTP(S) origin or "https://*"`);
+        }
       }
       if (seen.has(origin)) throw new Error(`action ${path} declares duplicate network origin ${origin}`);
       seen.add(origin);
