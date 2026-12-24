@@ -1622,6 +1622,282 @@ mod host_call_tests {
             }
         });
     }
+
+    struct RecordingFetchHost {
+        urls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingFetchHost {
+        fn new() -> Self {
+            Self {
+                urls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded(&self) -> Vec<String> {
+            self.urls.lock().unwrap().clone()
+        }
+    }
+
+    impl ModuleHost for RecordingFetchHost {
+        fn call<'a>(
+            &'a self,
+            _: &'a InvocationContext,
+            call: HostCall,
+        ) -> BoxFuture<'a, Result<HostResponse, HostError>> {
+            Box::pin(async move {
+                match call {
+                    HostCall::Fetch { request } => {
+                        let parsed: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                        let url = parsed["url"].as_str().unwrap().to_owned();
+                        self.urls.lock().unwrap().push(url.clone());
+                        Ok(HostResponse {
+                            value: serde_json::to_vec(&json!({
+                                "status": 200,
+                                "headers": {"content-type": "text/plain"},
+                                "url": url,
+                                "body": "ok",
+                            }))
+                            .unwrap(),
+                        })
+                    }
+                    other => Err(HostError::Failed(format!("unexpected call {other:?}"))),
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn wildcard_https_origin_permits_public_https_fetches_in_v8() {
+        run_v8_test(async {
+            let engine = V8ModuleEngine::from_artifact(
+                ModuleArtifact {
+                    manifest: ModuleManifest {
+                        module_id: "wildcard-https-allow".into(),
+                        generation: 1,
+                        language: ModuleLanguage::TypeScript,
+                        artifact_hash: "test".into(),
+                        functions: vec![FunctionContract {
+                            path: "resolve".into(),
+                            kind: FunctionKind::Action,
+                            internal: false,
+                            delivery: None,
+                            args_schema: Some(json!({"kind":"any"})),
+                            result_schema: Some(json!({"kind":"any"})),
+                            metadata: Map::from_iter([
+                                ("export".into(), json!("resolve")),
+                                (
+                                    "actionCapabilities".into(),
+                                    json!({"networkOrigins": ["https://*"]}),
+                                ),
+                            ]),
+                        }],
+                        metadata: Map::new(),
+                    },
+                    payload: br#"export async function resolve(ctx) {
+                const doh = await ctx.fetch('https://cloudflare-dns.com/dns-query?name=example.com&type=A');
+                const page = await ctx.fetch('https://example.com/article');
+                const customPort = await ctx.fetch('https://sub.example.com:8443/feed');
+                return {
+                    doh: await doh.text(),
+                    page: await page.text(),
+                    customPort: await customPort.text(),
+                };
+            }"#
+                    .to_vec(),
+                },
+                V8Config::default(),
+            )
+            .unwrap();
+            let host = RecordingFetchHost::new();
+            let result = engine
+                .invoke(
+                    &host,
+                    Invocation {
+                        function: "resolve".into(),
+                        kind: FunctionKind::Action,
+                        args: b"null".to_vec(),
+                        context: InvocationContext {
+                            generation: 1,
+                            capabilities: Capabilities {
+                                network: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+                .expect("wildcard https://* must permit public HTTPS fetches");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&result.value).unwrap(),
+                json!({"doh": "ok", "page": "ok", "customPort": "ok"})
+            );
+            assert_eq!(
+                host.recorded(),
+                vec![
+                    "https://cloudflare-dns.com/dns-query?name=example.com&type=A",
+                    "https://example.com/article",
+                    "https://sub.example.com:8443/feed",
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn wildcard_https_origin_rejects_http_malformed_and_private_targets_even_when_caught() {
+        run_v8_test(async {
+            let engine = V8ModuleEngine::from_artifact(
+                ModuleArtifact {
+                    manifest: ModuleManifest {
+                        module_id: "wildcard-https-deny".into(),
+                        generation: 1,
+                        language: ModuleLanguage::TypeScript,
+                        artifact_hash: "test".into(),
+                        functions: vec![FunctionContract {
+                            path: "probe".into(),
+                            kind: FunctionKind::Action,
+                            internal: false,
+                            delivery: None,
+                            args_schema: Some(json!({"kind":"any"})),
+                            result_schema: Some(json!({"kind":"any"})),
+                            metadata: Map::from_iter([
+                                ("export".into(), json!("probe")),
+                                (
+                                    "actionCapabilities".into(),
+                                    json!({"networkOrigins": ["https://*"]}),
+                                ),
+                            ]),
+                        }],
+                        metadata: Map::new(),
+                    },
+                    payload: br#"export async function probe(ctx, args) {
+                try {
+                    await ctx.fetch(args.url);
+                    return 'allowed';
+                } catch {
+                    return 'caught';
+                }
+            }"#
+                    .to_vec(),
+                },
+                V8Config::default(),
+            )
+            .unwrap();
+            let host = RecordingFetchHost::new();
+            for denied_url in [
+                "http://example.com/article",
+                "http://cloudflare-dns.com/dns-query",
+                "not-a-url",
+                "/relative/path",
+                "file:///etc/passwd",
+                "https://*",
+                "https://*.example.com/page",
+                "https://user:pass@example.com/page",
+                "https://localhost/admin",
+                "https://sub.localhost/admin",
+                "https://127.0.0.1/admin",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://10.0.0.1/internal",
+                "https://[::1]/admin",
+                "https://metadata.google.internal/computeMetadata/v1/",
+            ] {
+                let err = engine
+                    .invoke(
+                        &host,
+                        Invocation {
+                            function: "probe".into(),
+                            kind: FunctionKind::Action,
+                            args: serde_json::to_vec(&json!({ "url": denied_url })).unwrap(),
+                            context: InvocationContext {
+                                generation: 1,
+                                capabilities: Capabilities {
+                                    network: true,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        },
+                    )
+                    .await
+                    .expect_err(&format!(
+                        "expected {denied_url} to be denied even when caught in JS"
+                    ));
+                assert!(
+                    err.to_string()
+                        .contains("fetch origin is not declared for this Action"),
+                    "unexpected error for {denied_url}: {err}"
+                );
+            }
+            assert!(
+                host.recorded().is_empty(),
+                "denied URLs must never reach the host: {:?}",
+                host.recorded()
+            );
+        });
+    }
+
+    #[test]
+    fn http_wildcard_origin_does_not_permit_http_fetches() {
+        run_v8_test(async {
+            let engine = V8ModuleEngine::from_artifact(
+                ModuleArtifact {
+                    manifest: ModuleManifest {
+                        module_id: "wildcard-http-deny".into(),
+                        generation: 1,
+                        language: ModuleLanguage::TypeScript,
+                        artifact_hash: "test".into(),
+                        functions: vec![FunctionContract {
+                            path: "probe".into(),
+                            kind: FunctionKind::Action,
+                            internal: false,
+                            delivery: None,
+                            args_schema: Some(json!({"kind":"any"})),
+                            result_schema: Some(json!({"kind":"any"})),
+                            metadata: Map::from_iter([
+                                ("export".into(), json!("probe")),
+                                (
+                                    "actionCapabilities".into(),
+                                    json!({"networkOrigins": ["http://*"]}),
+                                ),
+                            ]),
+                        }],
+                        metadata: Map::new(),
+                    },
+                    payload: br#"export async function probe(ctx) {
+                return await ctx.fetch('http://example.com/article');
+            }"#
+                    .to_vec(),
+                },
+                V8Config::default(),
+            )
+            .unwrap();
+            let host = RecordingFetchHost::new();
+            let err = engine
+                .invoke(
+                    &host,
+                    Invocation {
+                        function: "probe".into(),
+                        kind: FunctionKind::Action,
+                        args: b"null".to_vec(),
+                        context: InvocationContext {
+                            generation: 1,
+                            capabilities: Capabilities {
+                                network: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+                .expect_err("http://* must never match arbitrary http origins");
+            assert!(err
+                .to_string()
+                .contains("fetch origin is not declared for this Action"));
+            assert!(host.recorded().is_empty());
+        });
+    }
 }
 
 #[cfg(test)]

@@ -653,6 +653,34 @@ export const run = action({
   assert.deepEqual(moduleManifestFunctions(artifact).run.actionCapabilities.sandbox, { duckdb: true });
 });
 
+test("artifact parser allows https://* wildcard and rejects unsafe wildcard networkOrigins", async (t) => {
+  const allowed = await moduleProject(t, `
+    const schema = { object: fields => ({ kind: "object", fields }), any: () => ({ kind: "any" }) };
+    const action = definition => definition;
+    export const resolve = action({
+      capabilities: { networkOrigins: ["https://*"] },
+      args: schema.object({}), result: schema.any(), run: async () => null,
+    });
+  `);
+  const artifact = await buildModuleArtifact({ root: allowed.root, backendDir: allowed.backendDir, files: [allowed.entrypoint], migrations: [] });
+  assert.deepEqual(moduleManifestFunctions(artifact).resolve.actionCapabilities.networkOrigins, ["https://*"]);
+
+  for (const bad of ['"http://*"', '"https://*.example.com"', '"https://*:8443"']) {
+    const project = await moduleProject(t, `
+      const schema = { object: fields => ({ kind: "object", fields }), any: () => ({ kind: "any" }) };
+      const action = definition => definition;
+      export const badAction = action({
+        capabilities: { networkOrigins: [${bad}] },
+        args: schema.object({}), result: schema.any(), run: async () => null,
+      });
+    `);
+    await assert.rejects(
+      buildModuleArtifact({ root: project.root, backendDir: project.backendDir, files: [project.entrypoint], migrations: [] }),
+      /exact HTTP\(S\) origin/,
+    );
+  }
+});
+
 
 test("related Live Query scopes preserve nested predicates and trusted identity references", async (t) => {
   const project = await moduleProject(t, `
