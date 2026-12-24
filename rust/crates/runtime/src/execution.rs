@@ -1387,9 +1387,8 @@ impl Runtime {
                     )
                     .await
                     .map(|_| ())
-                    .map_err(|error| error.to_string())
                 }
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(ExecutionError::from(error)),
             }
         };
         tokio::pin!(delivery);
@@ -1414,13 +1413,40 @@ impl Runtime {
                     .complete_action(&fallback_session.route, &claimed.id)
                     .await;
             }
+            // Only a typed, uncircumvented host denial is terminal. A JS throw,
+            // even with identical wording, retains the normal retry policy.
+            Err(ExecutionError::ModuleHost(crate::module_host::ModuleHostError::Remote {
+                code,
+                message,
+                retryable: false,
+            })) if code == gonvex_module_host::protocol::codes::FETCH_ORIGIN_DENIED => {
+                match control
+                    .park_action(
+                        &fallback_session.route,
+                        &claimed.id,
+                        claimed.attempts,
+                        &message,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        tracing::error!(action = %claimed.path, id = %claimed.id, %code, "parked outbox Action after denied fetch")
+                    }
+                    Ok(false) => {
+                        tracing::warn!(id = %claimed.id, "outbox lease changed before parking")
+                    }
+                    Err(error) => {
+                        tracing::error!(id = %claimed.id, %error, "could not park outbox Action")
+                    }
+                }
+            }
             Err(error) => {
                 let _ = control
                     .retry_action(
                         &fallback_session.route,
                         &claimed.id,
                         claimed.attempts,
-                        &error,
+                        &error.to_string(),
                     )
                     .await;
                 // No inline sleep: the claim skips Actions that are not

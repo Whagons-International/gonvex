@@ -610,6 +610,7 @@ struct ActiveCall {
 /// module can catch the JavaScript error the op returns, and swallowing a
 /// denial must not turn into a successful invocation.
 enum Violation {
+    FetchOriginDenied,
     Denied(String),
     Bridge(String),
 }
@@ -662,11 +663,8 @@ async fn host_call(state: Rc<RefCell<OpState>>, request: String) -> HostCallOutc
                 })
                 .unwrap_or(false);
             if !permitted {
-                let message = "fetch origin is not declared for this Action".to_owned();
-                active
-                    .violation
-                    .get_or_insert(Violation::Denied(message.clone()));
-                return HostCallOutcome::denied(message);
+                active.violation.get_or_insert(Violation::FetchOriginDenied);
+                return HostCallOutcome::denied(ModuleError::FetchOriginDenied.to_string());
             }
         }
         if let HostCall::ToolInvoke { tool, .. } = &call {
@@ -1356,6 +1354,7 @@ impl ModuleIsolate {
             // module catches the error, so a module cannot quietly probe for
             // capabilities it was not granted.
             Err(match violation {
+                Violation::FetchOriginDenied => ModuleError::FetchOriginDenied,
                 Violation::Denied(message) => ModuleError::Execution(message),
                 Violation::Bridge(message) => {
                     healthy = false;

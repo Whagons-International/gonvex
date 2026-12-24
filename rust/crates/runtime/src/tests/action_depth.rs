@@ -12,6 +12,18 @@ use sqlx::Row;
 use super::*;
 
 const CODE: &str = r#"
+export async function enqueueDenied(ctx) {
+  await ctx.actions.enqueue("denied", {});
+  await ctx.actions.enqueue("ordinary", {});
+  return null;
+}
+export async function denied(ctx) {
+  try { await ctx.fetch("https://unlisted.invalid/"); } catch {}
+  return null;
+}
+export async function ordinary() {
+  throw new Error("fetch origin is not declared for this Action");
+}
 export async function burst(ctx, args) {
   for (let i = 0; i < args.n; i++) await ctx.actions.enqueue("work", { i });
   return null;
@@ -87,6 +99,9 @@ async fn lab(action_concurrency: usize) -> Lab {
 
     let mut functions = serde_json::json!({});
     for (path, kind, internal) in [
+        ("enqueueDenied", "reducer", false),
+        ("denied", "action", false),
+        ("ordinary", "action", false),
         ("burst", "reducer", false),
         ("work", "action", false),
         ("begin", "reducer", true),
@@ -98,6 +113,8 @@ async fn lab(action_concurrency: usize) -> Lab {
             "handler":path,"file":"test.js","delivery":"oneShot",
             "args":{"kind":"any"},"result":{"kind":"any"}});
     }
+    functions["denied"]["actionCapabilities"] =
+        serde_json::json!({"networkOrigins":["https://allowed.invalid"]});
     functions["work"]["actionCapabilities"] = serde_json::json!({"tools":{
         "begin":{"kind":"internalReducer","function":"begin"},
         "end":{"kind":"internalReducer","function":"end"}}});
@@ -138,6 +155,39 @@ async fn count(pool: &sqlx::SqlitePool, sql: &str) -> i64 {
         .await
         .unwrap()
         .get::<i64, _>(0)
+}
+
+#[test]
+fn only_host_denied_fetches_park_outbox_deliveries() {
+    crate::in_process::tests::run(async {
+        let lab = lab(1).await;
+        lab.runtime
+            .execute_tenant_reducer(
+                &lab.session,
+                "enqueueDenied",
+                None,
+                "enqueueDenied",
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while count(
+            &lab.fixture,
+            "SELECT count(*) FROM _gonvex_action_outbox WHERE last_error IS NOT NULL",
+        )
+        .await
+            < 2
+        {
+            assert!(Instant::now() < deadline, "deliveries did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(&lab.fixture,
+            "SELECT count(*) FROM _gonvex_action_outbox WHERE action_path='denied' AND attempts=1 AND status='pending' AND locked_at IS NULL AND available_at=253402300799999 AND last_error LIKE '%fetch origin is not declared%'").await, 1);
+        assert_eq!(count(&lab.fixture,
+            "SELECT count(*) FROM _gonvex_action_outbox WHERE action_path='ordinary' AND available_at<253402300799999").await, 1);
+        lab.runtime.inner.module_host.shutdown().await;
+    });
 }
 
 #[test]

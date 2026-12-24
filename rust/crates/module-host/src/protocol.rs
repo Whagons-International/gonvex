@@ -41,6 +41,7 @@ pub mod codes {
     pub const INVALID_ARGS: &str = "invalid_args";
     pub const INVALID_RESULT: &str = "invalid_result";
     pub const BUDGET_EXCEEDED: &str = "budget_exceeded";
+    pub const FETCH_ORIGIN_DENIED: &str = "fetch_origin_denied";
     pub const EXECUTION_FAILED: &str = "execution_failed";
     pub const CANCELLED: &str = "cancelled";
     pub const SHUTTING_DOWN: &str = "shutting_down";
