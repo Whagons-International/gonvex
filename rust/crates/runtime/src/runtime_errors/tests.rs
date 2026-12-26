@@ -565,3 +565,89 @@ async fn prune_removes_old_releases_and_groups_seen_only_in_them() {
         2
     );
 }
+
+#[tokio::test]
+async fn server_originated_failures_without_client_release_use_runtime_release() {
+    let (_directory, control) = control().await;
+    let mut outbox = entry("chat.resolveLinkPreview", "fetch origin is not declared");
+    outbox.kind = "action";
+    outbox.client_release = String::new();
+    outbox.client_environment = String::new();
+    outbox.connection_id = None;
+    outbox.channel = Some("system");
+    let fingerprint = runtime_fingerprint(&outbox);
+
+    let mut window = Coalescer::default();
+    window.push(outbox);
+    let modules = BTreeMap::from([("project".to_owned(), "g10:53cbcda5d725".to_owned())]);
+    persist_window(
+        &control,
+        window,
+        &modules,
+        "637a5b83942cdf957a43ffd274916599c2c12dea",
+    )
+    .await
+    .unwrap();
+
+    let expected_release = "runtime@637a5b8+g10:53cbcda5d725";
+    let row = group(&control, &fingerprint).await;
+    let Json(releases) = row.get::<Json<Value>, _>("releases");
+    assert_eq!(releases, json!({ expected_release: 1 }));
+    let Json(latest) = row.get::<Json<Value>, _>("latest_event");
+    assert_eq!(latest["release"], expected_release);
+    let mut transaction = control.begin_control_transaction(true).await.unwrap();
+    let stored_release = sqlx::query_scalar::<_, String>(
+        "SELECT release FROM gonvex_error_events WHERE fingerprint=$1 LIMIT 1",
+    )
+    .bind(&fingerprint)
+    .fetch_one(&mut **transaction.transaction())
+    .await
+    .unwrap();
+    assert_eq!(stored_release, expected_release);
+
+    assert_eq!(
+        server_release("", "637a5b83942cdf957a43ffd274916599c2c12dea"),
+        "runtime@637a5b8"
+    );
+    assert_eq!(
+        server_release("g10:53cbcda5d725", ""),
+        "runtime@module+g10:53cbcda5d725"
+    );
+    assert_eq!(server_release("", ""), "");
+}
+
+#[tokio::test]
+async fn coalesced_window_attributes_only_unversioned_occurrences_to_runtime_release() {
+    let (_directory, control) = control().await;
+    let mut window = Coalescer::default();
+    let fingerprint = runtime_fingerprint(&entry("tasks.get", "Task 1 not found"));
+    for index in 0..(STORM_EVENTS_PER_FLUSH + 4) {
+        let mut failure = entry("tasks.get", &format!("Task {index} not found"));
+        failure.client_release = if index % 2 == 0 {
+            "5.6.0+abfd864".to_owned()
+        } else {
+            String::new()
+        };
+        window.push(failure);
+    }
+    let modules = BTreeMap::from([("project".to_owned(), "g10:53cbcda5d725".to_owned())]);
+    persist_window(
+        &control,
+        window,
+        &modules,
+        "637a5b83942cdf957a43ffd274916599c2c12dea",
+    )
+    .await
+    .unwrap();
+
+    let row = group(&control, &fingerprint).await;
+    let Json(releases) = row.get::<Json<Value>, _>("releases");
+    let half = ((STORM_EVENTS_PER_FLUSH + 4) / 2) as u64;
+    assert_eq!(
+        releases,
+        json!({
+            "5.6.0+abfd864": half,
+            "runtime@637a5b8+g10:53cbcda5d725": half,
+        })
+    );
+}

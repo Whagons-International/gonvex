@@ -539,11 +539,23 @@ pub(crate) async fn persist_window(
     let mut transaction = control.begin_control_transaction(false).await?;
     let mut projects = Vec::<String>::new();
     let mut tenant_names = BTreeMap::<(String, String), String>::new();
-    for (fingerprint, group) in window.into_groups() {
+    for (fingerprint, mut group) in window.into_groups() {
         let module_version = module_versions
             .get(&group.first.project)
             .map(String::as_str)
             .unwrap_or("");
+        let fallback_release = server_release(module_version, runtime_version);
+        if !fallback_release.is_empty() {
+            let attributed: u64 = group.occurrences.releases.values().sum();
+            let missing = group.occurrences.count.saturating_sub(attributed);
+            if missing > 0 {
+                *group
+                    .occurrences
+                    .releases
+                    .entry(fallback_release)
+                    .or_insert(0) += missing;
+            }
+        }
         let tenant_key = (group.first.project.clone(), group.first.tenant.clone());
         if !tenant_names.contains_key(&tenant_key) {
             let name = sqlx::query_scalar::<_, String>(
@@ -608,6 +620,33 @@ fn module_version(generation: u64, artifact_hash: &str) -> String {
     format!("g{generation}:{}", &hash[..hash.len().min(12)])
 }
 
+/// Canonical server release when a runtime failure has no calling client
+/// release (outbox Actions, crons, HTTP/External API).
+pub(crate) fn server_release(module_version: &str, runtime_version: &str) -> String {
+    let runtime = runtime_version.trim();
+    let short_runtime = if runtime.len() >= 7 && runtime.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &runtime[..7]
+    } else {
+        runtime
+    };
+    let module = module_version.trim();
+    match (short_runtime.is_empty(), module.is_empty()) {
+        (false, false) => format!("runtime@{short_runtime}+{module}"),
+        (false, true) => format!("runtime@{short_runtime}"),
+        (true, false) => format!("runtime@module+{module}"),
+        (true, true) => String::new(),
+    }
+}
+
+fn effective_release(client_release: &str, module_version: &str, runtime_version: &str) -> String {
+    let client = client_release.trim();
+    if !client.is_empty() {
+        client.to_owned()
+    } else {
+        server_release(module_version, runtime_version)
+    }
+}
+
 /// The stored event for a window of one group.
 pub(crate) fn runtime_event(
     group: &CoalescedGroup,
@@ -616,6 +655,7 @@ pub(crate) fn runtime_event(
     tenant_name: &str,
 ) -> Value {
     let entry = &group.first;
+    let release = effective_release(&entry.client_release, module_version, runtime_version);
     let message = clean_message(&entry.raw_error);
     let mut tags = Map::new();
     tags.insert("source".into(), json!("runtime"));
@@ -669,7 +709,7 @@ pub(crate) fn runtime_event(
         "project": entry.project,
         "tenant": entry.tenant,
         "environment": "server",
-        "release": entry.client_release,
+        "release": release,
         "count": group.occurrences.count,
         "tags": tags,
         "context": context,
