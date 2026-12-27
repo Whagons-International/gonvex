@@ -1286,6 +1286,160 @@ async fn single_tenant_password_reset_ignores_deleted_tenants_and_removed_tombst
     pools.close().await;
 }
 
+#[tokio::test]
+async fn whsec_2026_158_empty_email_existing_account_fails_closed_for_password_reset() {
+    let data = tempfile::tempdir().unwrap();
+    let control_url = gonvex_store::database_url(&data.path().join("control.db"));
+    let tenant_url = gonvex_store::database_url(&data.path().join("tenant-a.db"));
+    let pools = PoolRegistry::new(PoolLimits::default());
+    let control = ControlPlane::connect(&control_url, pools.clone(), BTreeMap::new())
+        .await
+        .unwrap();
+    control
+        .clone()
+        .provision_tenant_database(
+            TenantRoute {
+                project_id: "project".into(),
+                tenant_id: "tenant-a".into(),
+                database_url: tenant_url.clone(),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let fixture = pools.pool(&control_url).await.unwrap();
+    let tenant_db = pools.pool(&tenant_url).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','hybrid')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_runtime_tenants(relationship_id,project_id,tenant_id,name,database_url,status) VALUES('tenant-a','project','tenant-a','Tenant A',$1,'active')")
+        .bind(&tenant_url).execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO members(id,account_id,status,role) VALUES('caller','caller','active','admin'),('blank','blank','active','member'),('spaces','spaces','active','member'),('valid','valid','active','member')")
+        .execute(&tenant_db).await.unwrap();
+    for (account_id, email) in [
+        ("blank", ""),
+        ("spaces", "   "),
+        ("valid", "valid@example.test"),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,$1)")
+            .bind(account_id)
+            .bind(email)
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO gonvex_account_passwords(project_id,account_id,password_hash) VALUES('project',$1,'old-hash')")
+            .bind(account_id).execute(&fixture).await.unwrap();
+    }
+
+    let identity = SessionIdentity {
+        project_id: "project".into(),
+        account: Account {
+            id: "caller".into(),
+            email: "caller@example.test".into(),
+            email_verified: true,
+            name: "Caller".into(),
+            avatar_url: String::new(),
+            provider: "password".into(),
+        },
+    };
+    let connection = ControlConnection {
+        project_id: "project".into(),
+        identity: Some(identity.clone()),
+        tenant: Some(TenantSession {
+            identity,
+            route: TenantRoute {
+                project_id: "project".into(),
+                tenant_id: "tenant-a".into(),
+                database_url: tenant_url.clone(),
+            },
+            member: Member {
+                id: "caller".into(),
+                account_id: "caller".into(),
+                status: "active".into(),
+                display_name: "Caller".into(),
+                avatar_url: String::new(),
+                role: "admin".into(),
+                permissions: serde_json::json!({}),
+                membership_revision: 1,
+            },
+            admission_revision: 0,
+            delegation: None,
+            developer_session: None,
+        }),
+        ..ControlConnection::default()
+    };
+
+    let runtime = Runtime::new(test_config(control_url.clone()));
+    runtime.start().await.unwrap();
+
+    for member in ["blank", "spaces"] {
+        let eligibility = runtime
+            .execute_control_query(
+                &connection,
+                "control.accounts.passwordResetEligibility",
+                &serde_json::json!({"memberId": member}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            eligibility["eligible"], false,
+            "member={member}: {eligibility}"
+        );
+        assert_eq!(eligibility["reason"], "account_recovery_required");
+        assert_eq!(eligibility["existingAccount"], true);
+        assert_eq!(eligibility["email"], "");
+
+        let err = runtime
+            .execute_control_reducer(
+                &connection,
+                "control.accounts.resetMemberPassword",
+                &serde_json::json!({"memberId": member, "newPassword": "new-password-1234"}),
+                &format!("reset-{member}"),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ACCOUNT_RECOVERY_REQUIRED"),
+            "member={member}: {err}"
+        );
+        let stored_hash: String = sqlx::query_scalar(
+            "SELECT password_hash FROM gonvex_account_passwords WHERE project_id='project' AND account_id=$1",
+        )
+        .bind(member)
+        .fetch_one(&fixture)
+        .await
+        .unwrap();
+        assert_eq!(stored_hash, "old-hash");
+    }
+
+    // Positive control: single-tenant existing password account with a valid email stays eligible.
+    let valid_eligibility = runtime
+        .execute_control_query(
+            &connection,
+            "control.accounts.passwordResetEligibility",
+            &serde_json::json!({"memberId": "valid"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_eligibility["eligible"], true);
+    assert_eq!(valid_eligibility["existingAccount"], true);
+    assert_eq!(valid_eligibility["email"], "valid@example.test");
+
+    let valid_reset = runtime
+        .execute_control_reducer(
+            &connection,
+            "control.accounts.resetMemberPassword",
+            &serde_json::json!({"memberId": "valid", "newPassword": "new-password-1234"}),
+            "reset-valid",
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_reset["updated"], true);
+
+    runtime.shutdown().await;
+    pools.close().await;
+}
+
 /// Real sign-ins, including directory routing and tenant-local admission, with
 /// only two control connections and two shared SQL slots.
 #[tokio::test]
