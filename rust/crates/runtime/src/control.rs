@@ -386,109 +386,42 @@ impl Runtime {
         args: &Value,
         idempotency_key: &str,
     ) -> Result<Value, ControlError> {
-        let external = if path == "control.auth.exchangeExternalToken" {
-            let object = exact_object(
-                args,
-                &["provider", "token", "tenantId", "previousRefreshToken"],
-            )?;
-            let provider = required_string(object, "provider")?;
-            if !matches!(provider, "firebase" | "external-oidc") {
-                return Err(ControlError::InvalidArguments(
-                    "provider must be firebase or external-oidc".to_owned(),
-                ));
-            }
-            let mut transaction = control.begin_control_transaction(true).await?;
-            let configuration = load_external_configuration(
-                self,
-                &mut transaction,
-                &connection.project_id,
-                provider,
-            )
-            .await?;
-            transaction.commit().await?;
-            Some(verify_external_token(&configuration, required_string(object, "token")?).await?)
-        } else {
-            None
-        };
-        let subject = auth_subject(path, args)?;
-        let mut transaction = control.begin_control_transaction(false).await?;
-        if let Some(result) = claim_control_idempotency(
-            &mut transaction,
-            &connection.project_id,
-            &subject,
-            idempotency_key,
-            ControlKind::Action,
-            path,
-        )
-        .await?
-        {
-            if path == "control.auth.refreshSession" {
-                verify_refresh_replay(
+        match path {
+            "control.auth.passwordLogin" => {
+                let object = exact_object(args, &["email", "password"])?;
+                let email = normalize_email(required_string(object, "email")?)?;
+                let password = required_string(object, "password")?;
+                let mut transaction = control.begin_control_transaction(false).await?;
+                let account = authenticate_password_account(
+                    &mut transaction,
+                    &connection.project_id,
+                    &email,
+                    password,
+                )
+                .await?;
+                let subject = password_auth_subject(&account.id);
+                if let Some(mut result) = claim_control_idempotency(
                     &mut transaction,
                     &connection.project_id,
                     &subject,
                     idempotency_key,
-                    &result,
+                    ControlKind::Action,
+                    path,
                 )
-                .await?;
-            }
-            transaction.commit().await?;
-            return session_result_from_directory(control, &connection.project_id, result).await;
-        }
-        let (grant, account, requested_tenant) = match path {
-            "control.auth.passwordLogin" => {
-                let object = exact_object(args, &["email", "password"])?;
-                let mode: String = sqlx::query_scalar(
-                    "SELECT COALESCE(NULLIF(auth_mode,''),'gonvex-native') FROM gonvex_runtime_projects WHERE id=$1",
-                )
-                .bind(&connection.project_id)
-                .fetch_one(&mut **transaction.transaction())
-                .await?;
-                if !matches!(mode.as_str(), "gonvex-native" | "hybrid") {
-                    return Err(ControlError::InvalidArguments(
-                        "password authentication is disabled; use the project's external identity provider".to_owned(),
-                    ));
+                .await?
+                {
+                    verify_session_replay(
+                        &mut transaction,
+                        &connection.project_id,
+                        &account.id,
+                        &result,
+                    )
+                    .await?;
+                    result["account"] = auth_account_json(&account);
+                    transaction.commit().await?;
+                    return session_result_from_directory(control, &connection.project_id, result)
+                        .await;
                 }
-                let email = normalize_email(required_string(object, "email")?)?;
-                let row = sqlx::query(
-                    r#"SELECT account.id,password.password_hash,account.email,
-                              account.name,account.avatar_url,
-                              COALESCE((SELECT verified_email FROM account_identities identity
-                                        WHERE identity.project_id=account.auth_realm_id
-                                          AND identity.account_id=account.id AND identity.provider='password'
-                                        ORDER BY identity.updated_at DESC LIMIT 1),FALSE) AS email_verified
-                       FROM accounts account
-                       JOIN gonvex_account_passwords password
-                         ON password.project_id=account.auth_realm_id
-                        AND password.account_id=account.id
-                       WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2)
-                         AND account.disabled_at IS NULL"#,
-                )
-                .bind(&connection.project_id)
-                .bind(email)
-                .fetch_optional(&mut **transaction.transaction())
-                .await?;
-                let Some(row) = row else {
-                    return Err(ControlError::InvalidArguments(
-                        "invalid email or password".to_owned(),
-                    ));
-                };
-                if !verify_password(
-                    required_string(object, "password")?,
-                    &row.get::<String, _>("password_hash"),
-                ) {
-                    return Err(ControlError::InvalidArguments(
-                        "invalid email or password".to_owned(),
-                    ));
-                }
-                let account = AuthAccount {
-                    id: row.get("id"),
-                    email: row.get("email"),
-                    email_verified: row.get("email_verified"),
-                    name: row.get("name"),
-                    picture: row.get("avatar_url"),
-                    provider: "password".to_owned(),
-                };
                 let grant = issue_session(
                     &mut transaction,
                     &connection.project_id,
@@ -497,54 +430,86 @@ impl Runtime {
                     Utc::now() + chrono::Duration::days(30),
                 )
                 .await?;
-                (grant, account, String::new())
+                complete_auth_action_receipt(
+                    control,
+                    transaction,
+                    &connection.project_id,
+                    &subject,
+                    idempotency_key,
+                    &grant,
+                    &account,
+                    "",
+                )
+                .await
             }
             "control.auth.exchangeExternalToken" => {
                 let object = exact_object(
                     args,
                     &["provider", "token", "tenantId", "previousRefreshToken"],
                 )?;
-                let identity = external.as_ref().expect("verified above");
-                let account =
-                    resolve_external_account(&mut transaction, &connection.project_id, identity)
-                        .await?;
-                let grant = issue_session(
+                let provider = required_string(object, "provider")?;
+                if !matches!(provider, "firebase" | "external-oidc") {
+                    return Err(ControlError::InvalidArguments(
+                        "provider must be firebase or external-oidc".to_owned(),
+                    ));
+                }
+                let token = required_string(object, "token")?;
+                let mut transaction = control.begin_control_transaction(true).await?;
+                let configuration = load_external_configuration(
+                    self,
                     &mut transaction,
                     &connection.project_id,
-                    &account.id,
-                    &random_id("family"),
-                    Utc::now() + chrono::Duration::days(30),
+                    provider,
                 )
                 .await?;
-                if let Some(previous) = optional_string(object, "previousRefreshToken")
-                    .filter(|value| !value.is_empty())
-                {
-                    sqlx::query(
-                        r#"UPDATE gonvex_auth_refresh_tokens
-                           SET revoked_at=COALESCE(revoked_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
-                           WHERE project_id=$1 AND account_id=$2 AND family_id=(
-                             SELECT family_id FROM gonvex_auth_refresh_tokens
-                             WHERE project_id=$1 AND account_id=$2 AND token_hash=$3 LIMIT 1
-                           )"#,
-                    )
-                    .bind(&connection.project_id)
-                    .bind(&account.id)
-                    .bind(sha256_hex(previous.as_bytes()))
-                    .execute(&mut **transaction.transaction())
-                    .await?;
-                }
-                (
-                    grant,
-                    account,
-                    optional_string(object, "tenantId").unwrap_or("").to_owned(),
+                transaction.commit().await?;
+                let identity = verify_external_token(&configuration, token).await?;
+                execute_verified_external_exchange(
+                    control,
+                    &connection.project_id,
+                    provider,
+                    token,
+                    optional_string(object, "tenantId").unwrap_or(""),
+                    optional_string(object, "previousRefreshToken")
+                        .filter(|value| !value.is_empty()),
+                    &identity,
+                    idempotency_key,
                 )
+                .await
             }
             "control.auth.refreshSession" => {
                 let object = exact_object(args, &["refreshToken"])?;
-                match refresh_session(
+                let refresh_token = required_string(object, "refreshToken")?;
+                let subject = auth_subject(path, args)?;
+                let mut transaction = control.begin_control_transaction(false).await?;
+                if let Some(mut result) = claim_control_idempotency(
                     &mut transaction,
                     &connection.project_id,
-                    required_string(object, "refreshToken")?,
+                    &subject,
+                    idempotency_key,
+                    ControlKind::Action,
+                    path,
+                )
+                .await?
+                {
+                    let account = verify_refresh_replay(
+                        &mut transaction,
+                        &connection.project_id,
+                        &subject,
+                        idempotency_key,
+                        refresh_token,
+                        &result,
+                    )
+                    .await?;
+                    result["account"] = auth_account_json(&account);
+                    transaction.commit().await?;
+                    return session_result_from_directory(control, &connection.project_id, result)
+                        .await;
+                }
+                let (grant, account, requested_tenant) = match refresh_session(
+                    &mut transaction,
+                    &connection.project_id,
+                    refresh_token,
                 )
                 .await?
                 {
@@ -565,26 +530,21 @@ impl Runtime {
                         transaction.commit().await?;
                         return Err(ControlError::InvalidArguments(message.to_owned()));
                     }
-                }
+                };
+                complete_auth_action_receipt(
+                    control,
+                    transaction,
+                    &connection.project_id,
+                    &subject,
+                    idempotency_key,
+                    &grant,
+                    &account,
+                    &requested_tenant,
+                )
+                .await
             }
             _ => unreachable!(),
-        };
-        // Persist credentials atomically with idempotency before tenant admission.
-        // Admission may need this same control pool or the same shared SQL slots.
-        let result = session_result(&grant, &account, &requested_tenant);
-        sqlx::query(
-            r#"UPDATE gonvex_control_idempotency
-               SET state='completed',result=$4,error='',updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
-               WHERE project_id=$1 AND subject_id=$2 AND idempotency_key=$3"#,
-        )
-        .bind(&connection.project_id)
-        .bind(&subject)
-        .bind(idempotency_key)
-        .bind(Json(result.clone()))
-        .execute(&mut **transaction.transaction())
-        .await?;
-        transaction.commit().await?;
-        session_result_from_directory(control, &connection.project_id, result).await
+        }
     }
 
     pub(crate) async fn password_reset_eligibility_for_session(
@@ -4179,13 +4139,270 @@ pub(crate) async fn refresh_session(
     ))))
 }
 
+async fn authenticate_password_account(
+    transaction: &mut TenantTransaction,
+    project: &str,
+    email: &str,
+    password: &str,
+) -> Result<AuthAccount, ControlError> {
+    let mode: String = sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(auth_mode,''),'gonvex-native') FROM gonvex_runtime_projects WHERE id=$1",
+    )
+    .bind(project)
+    .fetch_optional(&mut **transaction.transaction())
+    .await?
+    .ok_or(ControlError::AuthenticationRequired)?;
+    if !matches!(mode.as_str(), "gonvex-native" | "hybrid") {
+        return Err(ControlError::InvalidArguments(
+            "password authentication is disabled; use the project's external identity provider"
+                .to_owned(),
+        ));
+    }
+    let row = sqlx::query(
+        r#"SELECT account.id,password.password_hash,account.email,
+                  account.name,account.avatar_url,
+                  COALESCE((SELECT verified_email FROM account_identities identity
+                            WHERE identity.project_id=account.auth_realm_id
+                              AND identity.account_id=account.id AND identity.provider='password'
+                            ORDER BY identity.updated_at DESC LIMIT 1),FALSE) AS email_verified
+           FROM accounts account
+           JOIN gonvex_account_passwords password
+             ON password.project_id=account.auth_realm_id
+            AND password.account_id=account.id
+           WHERE account.auth_realm_id=$1 AND lower(account.email)=lower($2)
+             AND account.disabled_at IS NULL"#,
+    )
+    .bind(project)
+    .bind(email)
+    .fetch_optional(&mut **transaction.transaction())
+    .await?;
+    let Some(row) = row else {
+        return Err(ControlError::InvalidArguments(
+            "invalid email or password".to_owned(),
+        ));
+    };
+    if !verify_password(password, &row.get::<String, _>("password_hash")) {
+        return Err(ControlError::InvalidArguments(
+            "invalid email or password".to_owned(),
+        ));
+    }
+    Ok(AuthAccount {
+        id: row.get("id"),
+        email: row.get("email"),
+        email_verified: row.get("email_verified"),
+        name: row.get("name"),
+        picture: row.get("avatar_url"),
+        provider: "password".to_owned(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_auth_action_receipt(
+    control: &gonvex_store::ControlPlane,
+    mut transaction: TenantTransaction,
+    project: &str,
+    subject: &str,
+    idempotency_key: &str,
+    grant: &SessionGrant,
+    account: &AuthAccount,
+    requested_tenant: &str,
+) -> Result<Value, ControlError> {
+    // Persist credentials atomically with idempotency before tenant admission.
+    // Admission may need this same control pool or the same shared SQL slots.
+    let result = session_result(grant, account, requested_tenant);
+    sqlx::query(
+        r#"UPDATE gonvex_control_idempotency
+           SET state='completed',result=$4,error='',updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)
+           WHERE project_id=$1 AND subject_id=$2 AND idempotency_key=$3"#,
+    )
+    .bind(project)
+    .bind(subject)
+    .bind(idempotency_key)
+    .bind(Json(result.clone()))
+    .execute(&mut **transaction.transaction())
+    .await?;
+    transaction.commit().await?;
+    session_result_from_directory(control, project, result).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_verified_external_exchange(
+    control: &gonvex_store::ControlPlane,
+    project: &str,
+    provider: &str,
+    token: &str,
+    requested_tenant: &str,
+    previous_refresh_token: Option<&str>,
+    identity: &VerifiedExternalIdentity,
+    idempotency_key: &str,
+) -> Result<Value, ControlError> {
+    let subject = external_auth_subject(provider, token);
+    let mut transaction = control.begin_control_transaction(false).await?;
+    if let Some(mut result) = claim_control_idempotency(
+        &mut transaction,
+        project,
+        &subject,
+        idempotency_key,
+        ControlKind::Action,
+        "control.auth.exchangeExternalToken",
+    )
+    .await?
+    {
+        let account = verify_external_replay(&mut transaction, project, identity, &result).await?;
+        result["account"] = auth_account_json(&account);
+        transaction.commit().await?;
+        return session_result_from_directory(control, project, result).await;
+    }
+    let account = resolve_external_account(&mut transaction, project, identity).await?;
+    let grant = issue_session(
+        &mut transaction,
+        project,
+        &account.id,
+        &random_id("family"),
+        Utc::now() + chrono::Duration::days(30),
+    )
+    .await?;
+    if let Some(previous) = previous_refresh_token {
+        sqlx::query(
+            r#"UPDATE gonvex_auth_refresh_tokens
+               SET revoked_at=COALESCE(revoked_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+               WHERE project_id=$1 AND account_id=$2 AND family_id=(
+                 SELECT family_id FROM gonvex_auth_refresh_tokens
+                 WHERE project_id=$1 AND account_id=$2 AND token_hash=$3 LIMIT 1
+               )"#,
+        )
+        .bind(project)
+        .bind(&account.id)
+        .bind(sha256_hex(previous.as_bytes()))
+        .execute(&mut **transaction.transaction())
+        .await?;
+    }
+    complete_auth_action_receipt(
+        control,
+        transaction,
+        project,
+        &subject,
+        idempotency_key,
+        &grant,
+        &account,
+        requested_tenant,
+    )
+    .await
+}
+
+/// Validates that a cached login/exchange receipt still names the same account
+/// and that its recorded access and refresh credentials remain live, unrevoked,
+/// and unrotated within the same session family.
+async fn verify_session_replay(
+    transaction: &mut TenantTransaction,
+    project: &str,
+    account_id: &str,
+    result: &Value,
+) -> Result<(), ControlError> {
+    let stale =
+        || ControlError::InvalidArguments("authentication session is no longer active".to_owned());
+    let recorded_account = result["account"]["id"].as_str().unwrap_or("");
+    if recorded_account.is_empty() || recorded_account != account_id {
+        return Err(stale());
+    }
+    let access_token = result["accessToken"].as_str().unwrap_or("");
+    let refresh_token = result["refreshToken"].as_str().unwrap_or("");
+    if access_token.is_empty() || refresh_token.is_empty() {
+        return Err(stale());
+    }
+    let session = sqlx::query(
+        r#"SELECT family_id,expires_at,revoked_at FROM gonvex_auth_sessions
+           WHERE project_id=$1 AND account_id=$2 AND token_hash=$3"#,
+    )
+    .bind(project)
+    .bind(account_id)
+    .bind(sha256_hex(access_token.as_bytes()))
+    .fetch_optional(&mut **transaction.transaction())
+    .await?
+    .ok_or_else(stale)?;
+    if row_optional_time(&session, "revoked_at").is_some()
+        || row_time(&session, "expires_at") <= Utc::now()
+    {
+        return Err(stale());
+    }
+    let family_id: String = session.get("family_id");
+    let refresh = sqlx::query(
+        r#"SELECT family_id,expires_at,used_at,revoked_at FROM gonvex_auth_refresh_tokens
+           WHERE project_id=$1 AND account_id=$2 AND token_hash=$3"#,
+    )
+    .bind(project)
+    .bind(account_id)
+    .bind(sha256_hex(refresh_token.as_bytes()))
+    .fetch_optional(&mut **transaction.transaction())
+    .await?
+    .ok_or_else(stale)?;
+    if refresh.get::<String, _>("family_id") != family_id
+        || row_optional_time(&refresh, "revoked_at").is_some()
+        || row_optional_time(&refresh, "used_at").is_some()
+        || row_time(&refresh, "expires_at") <= Utc::now()
+    {
+        return Err(stale());
+    }
+    Ok(())
+}
+
+/// Validates that an external-exchange receipt still corresponds to the
+/// persisted identity link, an enabled local account, and a live grant without
+/// performing fresh account provisioning.
+async fn verify_external_replay(
+    transaction: &mut TenantTransaction,
+    project: &str,
+    identity: &VerifiedExternalIdentity,
+    result: &Value,
+) -> Result<AuthAccount, ControlError> {
+    let stale =
+        || ControlError::InvalidArguments("authentication session is no longer active".to_owned());
+    let recorded_account = result["account"]["id"].as_str().unwrap_or("");
+    if recorded_account.is_empty() {
+        return Err(stale());
+    }
+    let mut linked_account = sqlx::query_scalar::<_, String>(
+        r#"SELECT account_id FROM account_identities
+           WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4"#,
+    )
+    .bind(project)
+    .bind(&identity.provider)
+    .bind(&identity.issuer)
+    .bind(&identity.subject)
+    .fetch_optional(&mut **transaction.transaction())
+    .await?;
+    if linked_account.is_none() {
+        if let (Some(legacy_issuer), Some(legacy_subject)) =
+            (&identity.legacy_issuer, &identity.legacy_subject)
+        {
+            linked_account = sqlx::query_scalar::<_, String>(
+                r#"SELECT account_id FROM account_identities
+                   WHERE project_id=$1 AND provider=$2 AND issuer=$3 AND subject=$4"#,
+            )
+            .bind(project)
+            .bind(&identity.provider)
+            .bind(legacy_issuer)
+            .bind(legacy_subject)
+            .fetch_optional(&mut **transaction.transaction())
+            .await?;
+        }
+    }
+    if linked_account.as_deref() != Some(recorded_account) {
+        return Err(stale());
+    }
+    let account = load_auth_account(transaction, project, recorded_account).await?;
+    verify_session_replay(transaction, project, &account.id, result).await?;
+    Ok(account)
+}
+
 /// How long a client may retry a refresh whose reply it lost and receive the
 /// same rotated session. Shorter than the 15-minute access token lifetime.
 const REFRESH_REPLAY_WINDOW_MS: i64 = 10 * 60 * 1000;
 
 /// A retried refresh (same refresh token, same idempotency key) receives the
 /// stored rotated session instead of tripping reuse detection, but only while
-/// that session is still the live, unused head of an unrevoked family. A token
+/// the presented token's account is still enabled and the recorded replacement
+/// remains the live, unused head of that same family and account. A token
 /// replayed after the family moved on, was revoked, or after the window still
 /// fails exactly like an unretried reuse.
 async fn verify_refresh_replay(
@@ -4193,8 +4410,10 @@ async fn verify_refresh_replay(
     project: &str,
     subject: &str,
     key: &str,
+    presented_refresh_token: &str,
     result: &Value,
-) -> Result<(), ControlError> {
+) -> Result<AuthAccount, ControlError> {
+    let invalid = || ControlError::InvalidArguments("invalid or expired refresh token".to_owned());
     let completed_at: i64 = sqlx::query_scalar(
         r#"SELECT updated_at FROM gonvex_control_idempotency
            WHERE project_id=$1 AND subject_id=$2 AND idempotency_key=$3"#,
@@ -4204,34 +4423,75 @@ async fn verify_refresh_replay(
     .bind(key)
     .fetch_one(&mut **transaction.transaction())
     .await?;
+    if Utc::now().timestamp_millis() - completed_at > REFRESH_REPLAY_WINDOW_MS {
+        return Err(invalid());
+    }
+    let presented = sqlx::query(
+        r#"SELECT account_id,family_id,expires_at,revoked_at FROM gonvex_auth_refresh_tokens
+           WHERE project_id=$1 AND token_hash=$2"#,
+    )
+    .bind(project)
+    .bind(sha256_hex(presented_refresh_token.as_bytes()))
+    .fetch_optional(&mut **transaction.transaction())
+    .await?
+    .ok_or_else(invalid)?;
+    if row_optional_time(&presented, "revoked_at").is_some()
+        || row_time(&presented, "expires_at") <= Utc::now()
+    {
+        return Err(invalid());
+    }
+    let account_id: String = presented.get("account_id");
+    let family_id: String = presented.get("family_id");
+    let recorded_account = result["account"]["id"].as_str().unwrap_or("");
+    if recorded_account.is_empty() || recorded_account != account_id {
+        return Err(invalid());
+    }
     let issued = result["refreshToken"].as_str().unwrap_or("");
+    if issued.is_empty() {
+        return Err(invalid());
+    }
     let head = sqlx::query(
-        r#"SELECT expires_at,used_at,revoked_at FROM gonvex_auth_refresh_tokens
+        r#"SELECT account_id,family_id,expires_at,used_at,revoked_at FROM gonvex_auth_refresh_tokens
            WHERE project_id=$1 AND token_hash=$2"#,
     )
     .bind(project)
     .bind(sha256_hex(issued.as_bytes()))
     .fetch_optional(&mut **transaction.transaction())
-    .await?;
-    let Some(head) = head else {
-        return Err(ControlError::InvalidArguments(
-            "invalid or expired refresh token".to_owned(),
-        ));
-    };
-    if row_optional_time(&head, "revoked_at").is_some()
+    .await?
+    .ok_or_else(invalid)?;
+    if head.get::<String, _>("account_id") != account_id
+        || head.get::<String, _>("family_id") != family_id
+        || row_optional_time(&head, "revoked_at").is_some()
         || row_time(&head, "expires_at") <= Utc::now()
-        || Utc::now().timestamp_millis() - completed_at > REFRESH_REPLAY_WINDOW_MS
     {
-        return Err(ControlError::InvalidArguments(
-            "invalid or expired refresh token".to_owned(),
-        ));
+        return Err(invalid());
     }
     if row_optional_time(&head, "used_at").is_some() {
         return Err(ControlError::InvalidArguments(
             "refresh token was already rotated; use the latest session".to_owned(),
         ));
     }
-    Ok(())
+    let access_token = result["accessToken"].as_str().unwrap_or("");
+    if access_token.is_empty() {
+        return Err(invalid());
+    }
+    let session = sqlx::query(
+        r#"SELECT account_id,family_id,expires_at,revoked_at FROM gonvex_auth_sessions
+           WHERE project_id=$1 AND token_hash=$2"#,
+    )
+    .bind(project)
+    .bind(sha256_hex(access_token.as_bytes()))
+    .fetch_optional(&mut **transaction.transaction())
+    .await?
+    .ok_or_else(invalid)?;
+    if session.get::<String, _>("account_id") != account_id
+        || session.get::<String, _>("family_id") != family_id
+        || row_optional_time(&session, "revoked_at").is_some()
+        || row_time(&session, "expires_at") <= Utc::now()
+    {
+        return Err(invalid());
+    }
+    load_auth_account(transaction, project, &account_id).await
 }
 
 pub(crate) async fn revoke_family(
@@ -4324,6 +4584,13 @@ pub(crate) async fn session_result_from_directory(
     Ok(result)
 }
 
+fn auth_account_json(account: &AuthAccount) -> Value {
+    serde_json::json!({
+        "id":account.id,"email":account.email,"emailVerified":account.email_verified,
+        "name":account.name,"picture":account.picture,"provider":account.provider,
+    })
+}
+
 pub(crate) fn session_result(
     grant: &SessionGrant,
     account: &AuthAccount,
@@ -4336,13 +4603,19 @@ pub(crate) fn session_result(
         "expiresAt":grant.access_expires_at.timestamp_millis(),
         "refreshToken":grant.refresh_token,
         "refreshExpiresAt":grant.refresh_expires_at.timestamp_millis(),
-        "account":{
-            "id":account.id,"email":account.email,"emailVerified":account.email_verified,
-            "name":account.name,"picture":account.picture,"provider":account.provider,
-        },
+        "account":auth_account_json(account),
         "tenants":[],
         "activeTenantId":requested_tenant,
     })
+}
+
+fn password_auth_subject(account_id: &str) -> String {
+    format!("auth:password:{}", sha256_hex(account_id.as_bytes()))
+}
+
+fn external_auth_subject(provider: &str, token: &str) -> String {
+    let material = format!("{provider}\0{token}");
+    format!("auth:{}", sha256_hex(material.as_bytes()))
 }
 
 fn auth_subject(path: &str, args: &Value) -> Result<String, ControlError> {
@@ -4350,12 +4623,12 @@ fn auth_subject(path: &str, args: &Value) -> Result<String, ControlError> {
         .as_object()
         .ok_or_else(|| ControlError::InvalidArguments("expected an object".to_owned()))?;
     let material = match path {
-        "control.auth.passwordLogin" => normalize_email(required_string(object, "email")?)?,
-        "control.auth.exchangeExternalToken" => format!(
-            "{}\0{}",
-            required_string(object, "provider")?,
-            required_string(object, "token")?
-        ),
+        "control.auth.exchangeExternalToken" => {
+            return Ok(external_auth_subject(
+                required_string(object, "provider")?,
+                required_string(object, "token")?,
+            ));
+        }
         "control.auth.refreshSession" => required_string(object, "refreshToken")?.to_owned(),
         _ => "public".to_owned(),
     };
@@ -6217,5 +6490,149 @@ mod tests {
         transaction.commit().await.unwrap();
         assert!(error.to_string().contains("explicit identity linking"));
         pools.close().await;
+    }
+
+    #[tokio::test]
+    async fn whsec_2026_173_external_exchange_receipt_revalidates_link_account_and_grant() {
+        let data = tempfile::tempdir().unwrap();
+        let database_url = gonvex_store::database_url(&data.path().join("control.db"));
+        let pools = gonvex_store::PoolRegistry::new(gonvex_store::PoolLimits::default());
+        let control =
+            gonvex_store::ControlPlane::connect(&database_url, pools.clone(), BTreeMap::new())
+                .await
+                .unwrap();
+        let fixture = pools.pool(&database_url).await.unwrap();
+        for statement in [
+            "INSERT INTO gonvex_runtime_projects(id,name,status,auth_mode) VALUES('project','Project','active','hybrid')",
+            "INSERT INTO gonvex_auth_providers(project_id,provider,enabled,signup_mode) VALUES('project','external-oidc',TRUE,'personal')",
+        ] {
+            sqlx::query(statement).execute(&fixture).await.unwrap();
+        }
+        let identity = VerifiedExternalIdentity {
+            provider: "external-oidc".into(),
+            issuer: "https://idp.example.test".into(),
+            subject: "subject-1".into(),
+            email: "person@example.test".into(),
+            email_verified: true,
+            name: "Person".into(),
+            sign_in_provider: "external-oidc".into(),
+            auth_time: Utc::now().timestamp(),
+            ..Default::default()
+        };
+
+        let first = execute_verified_external_exchange(
+            &control,
+            "project",
+            "external-oidc",
+            "provider-token-1",
+            "",
+            None,
+            &identity,
+            "exchange-key-1",
+        )
+        .await
+        .unwrap();
+        let replayed = execute_verified_external_exchange(
+            &control,
+            "project",
+            "external-oidc",
+            "provider-token-1",
+            "",
+            None,
+            &identity,
+            "exchange-key-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed["accessToken"], first["accessToken"]);
+        assert_eq!(replayed["refreshToken"], first["refreshToken"]);
+        let account_id = first["account"]["id"].as_str().unwrap().to_owned();
+
+        // Disabling the local account blocks replay without minting a new account.
+        sqlx::query(
+            "UPDATE accounts SET disabled_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE id=$1",
+        )
+        .bind(&account_id)
+        .execute(&fixture)
+        .await
+        .unwrap();
+        let disabled_err = execute_verified_external_exchange(
+            &control,
+            "project",
+            "external-oidc",
+            "provider-token-1",
+            "",
+            None,
+            &identity,
+            "exchange-key-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(disabled_err.to_string().contains("account is unavailable"));
+        sqlx::query("UPDATE accounts SET disabled_at=NULL WHERE id=$1")
+            .bind(&account_id)
+            .execute(&fixture)
+            .await
+            .unwrap();
+
+        // Identity drift (unlinked or reassigned identity) blocks replay without re-provisioning.
+        let accounts_before: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts")
+            .fetch_one(&fixture)
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM account_identities WHERE project_id='project' AND provider='external-oidc' AND subject='subject-1'",
+        )
+        .execute(&fixture)
+        .await
+        .unwrap();
+        let drift_err = execute_verified_external_exchange(
+            &control,
+            "project",
+            "external-oidc",
+            "provider-token-1",
+            "",
+            None,
+            &identity,
+            "exchange-key-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(drift_err.to_string().contains("no longer active"));
+        let accounts_after: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts")
+            .fetch_one(&fixture)
+            .await
+            .unwrap();
+        assert_eq!(accounts_after, accounts_before);
+        sqlx::query(
+            "INSERT INTO account_identities(project_id,account_id,provider,issuer,subject,email,verified_email,sign_in_provider) VALUES('project',$1,'external-oidc','https://idp.example.test','subject-1','person@example.test',TRUE,'external-oidc')",
+        )
+        .bind(&account_id)
+        .execute(&fixture)
+        .await
+        .unwrap();
+
+        // Revoking the recorded session blocks replay.
+        sqlx::query("UPDATE gonvex_auth_sessions SET revoked_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE token_hash=$1")
+            .bind(sha256_hex(first["accessToken"].as_str().unwrap().as_bytes()))
+            .execute(&fixture)
+            .await
+            .unwrap();
+        let revoked_err = execute_verified_external_exchange(
+            &control,
+            "project",
+            "external-oidc",
+            "provider-token-1",
+            "",
+            None,
+            &identity,
+            "exchange-key-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(revoked_err.to_string().contains("no longer active"));
+
+        pools.close().await;
+        drop(data);
     }
 }
