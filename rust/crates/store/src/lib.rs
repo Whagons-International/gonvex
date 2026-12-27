@@ -333,6 +333,111 @@ macro_rules! latest_identity_join {
     };
 }
 
+const AUTHORITATIVE_ACCOUNT_EMAIL_PREDICATE: &str = r#"
+    account.id = $2
+    AND account.auth_realm_id = $1
+    AND account.disabled_at IS NULL
+    AND account.email <> ''
+    AND NOT EXISTS(
+        SELECT 1 FROM gonvex_demo_accounts demo
+        WHERE demo.project_id = $1 AND demo.account_id = account.id
+    )
+    AND NOT EXISTS(
+        SELECT 1 FROM gonvex_member_login_provisioning provisioning
+        WHERE provisioning.project_id = $1 AND provisioning.account_id = account.id
+    )
+    AND EXISTS(
+        SELECT 1 FROM account_identities identity
+        WHERE identity.project_id = $1
+          AND identity.account_id = account.id
+          AND identity.verified_email = 1
+          AND identity.email <> ''
+          AND lower(identity.email) = lower(account.email)
+    )
+"#;
+
+pub async fn account_has_project_role_in_tx(
+    transaction: &mut TenantTransaction,
+    project_id: &str,
+    account_id: &str,
+    roles: &[&str],
+) -> Result<bool, DatabaseError> {
+    if project_id.trim().is_empty() || account_id.trim().is_empty() || roles.is_empty() {
+        return Ok(false);
+    }
+    let allow_owner = roles.contains(&"owner");
+    let role_json = serde_json::Value::from(roles.to_vec()).to_string();
+    let query = format!(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM accounts account
+               WHERE {AUTHORITATIVE_ACCOUNT_EMAIL_PREDICATE}
+                 AND (
+                   ($4 AND EXISTS(
+                     SELECT 1 FROM gonvex_runtime_projects project
+                     WHERE project.id = $1
+                       AND project.owner_email <> ''
+                       AND lower(project.owner_email) = lower(account.email)
+                   ))
+                   OR EXISTS(
+                     SELECT 1 FROM gonvex_project_members member
+                     WHERE member.project_id = $1
+                       AND lower(member.email) = lower(account.email)
+                       AND member.role IN (SELECT value FROM json_each($3))
+                   )
+                 )
+           )"#
+    );
+    Ok(sqlx::query_scalar(&query)
+        .bind(project_id)
+        .bind(account_id)
+        .bind(role_json)
+        .bind(allow_owner)
+        .fetch_one(&mut **transaction.transaction())
+        .await?)
+}
+
+impl ControlPlane {
+    /// Returns true only when `account_id` in `project_id` is enabled, is not a
+    /// demo or tenant-admin-provisioned account, and holds a verified identity
+    /// proving ownership of its exact canonical `accounts.email`.
+    pub async fn account_owns_canonical_email(
+        &self,
+        project_id: &str,
+        account_id: &str,
+    ) -> Result<bool, DatabaseError> {
+        if project_id.trim().is_empty() || account_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let _admission = self.pools.admit(&self.database_url).await?;
+        let query = format!(
+            r#"SELECT EXISTS(
+                   SELECT 1 FROM accounts account
+                   WHERE {AUTHORITATIVE_ACCOUNT_EMAIL_PREDICATE}
+               )"#
+        );
+        Ok(sqlx::query_scalar(&query)
+            .bind(project_id)
+            .bind(account_id)
+            .fetch_one(&self.reader)
+            .await?)
+    }
+
+    /// Authorizes `account_id` for one of `roles` in `project_id` only when the
+    /// account authoritatively owns its canonical email address.
+    pub async fn account_has_project_role(
+        &self,
+        project_id: &str,
+        account_id: &str,
+        roles: &[&str],
+    ) -> Result<bool, DatabaseError> {
+        let mut transaction = self.begin_control_transaction(true).await?;
+        let allowed =
+            account_has_project_role_in_tx(&mut transaction, project_id, account_id, roles).await?;
+        transaction.commit().await?;
+        Ok(allowed)
+    }
+}
+
 impl ControlPlane {
     pub async fn listener(&self, channels: &[&str]) -> Result<DatabaseListener, DatabaseError> {
         let mut listener = self.pools.listener(&self.database_url).await?;
@@ -1097,21 +1202,22 @@ impl ControlPlane {
         tenant_id: &str,
         account_id: &str,
     ) -> Result<(TenantRoute, Member, u64), DatabaseError> {
-        let row = sqlx::query(
+        let query = format!(
             r#"SELECT account.name,account.avatar_url FROM accounts account
-               WHERE account.id=$2 AND account.auth_realm_id=$1 AND account.disabled_at IS NULL
+               WHERE {AUTHORITATIVE_ACCOUNT_EMAIL_PREDICATE}
                  AND (EXISTS(SELECT 1 FROM gonvex_runtime_projects project
                             WHERE project.id=$1 AND project.owner_email<>''
                               AND lower(project.owner_email)=lower(account.email))
                    OR EXISTS(SELECT 1 FROM gonvex_project_members member
                              WHERE member.project_id=$1 AND lower(member.email)=lower(account.email)
-                               AND member.role IN ('owner','admin','dev')))"#,
-        )
-        .bind(project_id)
-        .bind(account_id)
-        .fetch_optional(&self.reader)
-        .await?
-        .ok_or(DatabaseError::InvalidSession)?;
+                               AND member.role IN ('owner','admin','dev')))"#
+        );
+        let row = sqlx::query(&query)
+            .bind(project_id)
+            .bind(account_id)
+            .fetch_optional(&self.reader)
+            .await?
+            .ok_or(DatabaseError::InvalidSession)?;
         let route = self.resolve_public_tenant(project_id, tenant_id).await?;
         match self
             .admit_member(project_id, &route.tenant_id, account_id)
