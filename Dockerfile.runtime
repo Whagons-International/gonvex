@@ -55,6 +55,6 @@ ENV GONVEX_ADDR=0.0.0.0:8080 \
 WORKDIR /var/lib/gonvex
 USER 0:0
 EXPOSE 8080
-HEALTHCHECK --interval=5s --timeout=5s --start-period=5s --retries=30 \
-  CMD curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/healthz >/dev/null
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=6 \
+  CMD ["curl", "--fail", "--silent", "--show-error", "--max-time", "3", "http://127.0.0.1:8080/healthz"]
 CMD ["gonvex-runtime"]
