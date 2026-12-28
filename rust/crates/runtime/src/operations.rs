@@ -1924,6 +1924,143 @@ fn default_log_replay() -> String {
     "1".to_owned()
 }
 
+enum LogStreamGrant {
+    AdminKey {
+        incarnation: Option<String>,
+    },
+    ProjectKey {
+        key_hash: String,
+        incarnation: String,
+    },
+}
+
+fn project_status_is_active(status: &str) -> bool {
+    !matches!(status, "deleted" | "disabled" | "deleting")
+}
+
+async fn authorize_log_stream_upgrade(
+    runtime: &Runtime,
+    project: &str,
+    presented_key: &str,
+) -> Option<LogStreamGrant> {
+    let presented_key = presented_key.trim();
+    if presented_key.is_empty() {
+        return None;
+    }
+    let configured_admin = runtime.inner.config.admin_key.as_deref().unwrap_or("");
+    if !configured_admin.is_empty() && constant_time_eq(configured_admin, presented_key) {
+        let incarnation = if let Some(control) = runtime.inner.control_plane.read().await.clone() {
+            let mut transaction = control.begin_control_transaction(true).await.ok()?;
+            let row =
+                sqlx::query("SELECT status,incarnation FROM gonvex_runtime_projects WHERE id=$1")
+                    .bind(project)
+                    .fetch_optional(&mut **transaction.transaction())
+                    .await
+                    .ok()?;
+            let _ = transaction.commit().await;
+            if let Some(row) = row {
+                let status: String = row.get("status");
+                let incarnation: String = row.get("incarnation");
+                if !project_status_is_active(&status) || incarnation.is_empty() {
+                    return None;
+                }
+                Some(incarnation)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Some(LogStreamGrant::AdminKey { incarnation });
+    }
+    let control = runtime.inner.control_plane.read().await.clone()?;
+    let mut transaction = control.begin_control_transaction(true).await.ok()?;
+    let row = sqlx::query(
+        "SELECT project_key,status,incarnation FROM gonvex_runtime_projects WHERE id=$1",
+    )
+    .bind(project)
+    .fetch_optional(&mut **transaction.transaction())
+    .await
+    .ok()??;
+    let _ = transaction.commit().await;
+    let stored_key: String = row.get("project_key");
+    let status: String = row.get("status");
+    let incarnation: String = row.get("incarnation");
+    if !project_status_is_active(&status)
+        || stored_key.is_empty()
+        || incarnation.is_empty()
+        || !constant_time_eq(&stored_key, presented_key)
+    {
+        return None;
+    }
+    Some(LogStreamGrant::ProjectKey {
+        key_hash: sha256_hex(presented_key.as_bytes()),
+        incarnation,
+    })
+}
+
+async fn revalidate_log_stream_grant(
+    transaction: &mut gonvex_store::TenantTransaction,
+    project: &str,
+    grant: &mut LogStreamGrant,
+) -> bool {
+    match grant {
+        LogStreamGrant::ProjectKey {
+            key_hash,
+            incarnation,
+        } => {
+            let Ok(Some(row)) = sqlx::query(
+                "SELECT project_key,status,incarnation FROM gonvex_runtime_projects WHERE id=$1",
+            )
+            .bind(project)
+            .fetch_optional(&mut **transaction.transaction())
+            .await
+            else {
+                return false;
+            };
+            let stored_key: String = row.get("project_key");
+            let status: String = row.get("status");
+            let current_incarnation: String = row.get("incarnation");
+            project_status_is_active(&status)
+                && !stored_key.is_empty()
+                && !current_incarnation.is_empty()
+                && current_incarnation == *incarnation
+                && constant_time_eq(&sha256_hex(stored_key.as_bytes()), key_hash)
+        }
+        LogStreamGrant::AdminKey { incarnation } => {
+            let Ok(row) =
+                sqlx::query("SELECT status,incarnation FROM gonvex_runtime_projects WHERE id=$1")
+                    .bind(project)
+                    .fetch_optional(&mut **transaction.transaction())
+                    .await
+            else {
+                return false;
+            };
+            match (incarnation.as_deref(), row) {
+                (Some(expected), Some(row)) => {
+                    let status: String = row.get("status");
+                    let current_incarnation: String = row.get("incarnation");
+                    project_status_is_active(&status)
+                        && !current_incarnation.is_empty()
+                        && current_incarnation == expected
+                }
+                (Some(_), None) => false,
+                (None, Some(row)) => {
+                    let status: String = row.get("status");
+                    let current_incarnation: String = row.get("incarnation");
+                    if project_status_is_active(&status) && !current_incarnation.is_empty() {
+                        *incarnation = Some(current_incarnation);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (None, None) => true,
+            }
+        }
+    }
+}
+
 async fn log_stream(
     State(runtime): State<Runtime>,
     Query(query): Query<LogStreamQuery>,
@@ -1933,20 +2070,9 @@ async fn log_stream(
     if project.is_empty() {
         return error(StatusCode::BAD_REQUEST, "project id is required");
     }
-    let configured_admin = runtime.inner.config.admin_key.as_deref().unwrap_or("");
-    let allowed = (!configured_admin.is_empty()
-        && constant_time_eq(configured_admin, query.key.trim()))
-        || if let Some(control) = runtime.inner.control_plane.read().await.clone() {
-            control
-                .project_accepts_sync_key(&project, query.key.trim(), None)
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
-    if !allowed {
+    let Some(mut grant) = authorize_log_stream_upgrade(&runtime, &project, &query.key).await else {
         return error(StatusCode::UNAUTHORIZED, "invalid Gonvex sync key");
-    }
+    };
     let replay = !matches!(
         query.replay.trim().to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"
@@ -1966,13 +2092,20 @@ async fn log_stream(
         loop {
             interval.tick().await;
             let Some(control) = runtime.inner.control_plane.read().await.clone() else {
+                let _ = socket.send(Message::Close(None)).await;
                 break;
             };
             let Ok(mut transaction) = control.begin_control_transaction(true).await else {
+                let _ = socket.send(Message::Close(None)).await;
                 break;
             };
+            if !revalidate_log_stream_grant(&mut transaction, &project, &mut grant).await {
+                drop(transaction);
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
             let rows = if first && replay {
-                sqlx::query(
+                let fetched = sqlx::query(
                     r#"SELECT kind,path,outcome,error,client_duration_ms,reason,tenant_id,account_id,created_at,event_id
                        FROM gonvex_performance_events WHERE project_id=$1
                        ORDER BY created_at DESC,event_id DESC LIMIT 200"#,
@@ -1983,7 +2116,34 @@ async fn log_stream(
                 .map(|mut rows| {
                     rows.reverse();
                     rows
-                })
+                });
+                if let Ok(ref rows) = fetched {
+                    if rows.is_empty() {
+                        last_time = DateTime::from_timestamp_millis(0);
+                    }
+                }
+                fetched
+            } else if first {
+                match sqlx::query(
+                    r#"SELECT created_at,event_id
+                       FROM gonvex_performance_events WHERE project_id=$1
+                       ORDER BY created_at DESC,event_id DESC LIMIT 1"#,
+                )
+                .bind(&project)
+                .fetch_optional(&mut **transaction.transaction())
+                .await
+                {
+                    Ok(Some(row)) => {
+                        last_time = Some(row_time(&row, "created_at"));
+                        last_id = row.get::<String, _>("event_id");
+                        Ok(Vec::new())
+                    }
+                    Ok(None) => {
+                        last_time = DateTime::from_timestamp_millis(0);
+                        Ok(Vec::new())
+                    }
+                    Err(error) => Err(error),
+                }
             } else if let Some(last_time) = last_time {
                 sqlx::query(
                     r#"SELECT kind,path,outcome,error,client_duration_ms,reason,tenant_id,account_id,created_at,event_id
@@ -1997,14 +2157,9 @@ async fn log_stream(
                 .fetch_all(&mut **transaction.transaction())
                 .await
             } else {
-                sqlx::query(
-                    r#"SELECT kind,path,outcome,error,client_duration_ms,reason,tenant_id,account_id,created_at,event_id
-                       FROM gonvex_performance_events WHERE project_id=$1 AND FALSE"#,
-                )
-                .bind(&project)
-                .fetch_all(&mut **transaction.transaction())
-                .await
+                Ok(Vec::new())
             };
+            let _ = transaction.commit().await;
             first = false;
             let Ok(rows) = rows else {
                 break;

@@ -12,9 +12,15 @@ CREATE TABLE IF NOT EXISTS gonvex_runtime_projects (
   runtime_created BOOLEAN NOT NULL DEFAULT 1, test_tab BOOLEAN NOT NULL DEFAULT 0,
   error_tracking_enabled BOOLEAN NOT NULL DEFAULT 0, owner_email TEXT NOT NULL DEFAULT '',
   auth_mode TEXT NOT NULL DEFAULT 'gonvex-native',
+  incarnation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
   created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
   updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
 );
+-- A random incarnation prevents deleting and recreating a project with the same
+-- ID from keeping an established operator stream alive. Older files gain the
+-- column with an empty default (ADDITIVE_COLUMNS); populate each such row here.
+UPDATE gonvex_runtime_projects SET incarnation = lower(hex(randomblob(16)))
+  WHERE incarnation = '';
 CREATE TABLE IF NOT EXISTS accounts (
   id TEXT PRIMARY KEY, auth_realm_id TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
   name TEXT NOT NULL DEFAULT '', avatar_url TEXT NOT NULL DEFAULT '', disabled_at INTEGER,
