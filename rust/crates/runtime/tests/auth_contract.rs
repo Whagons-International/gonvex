@@ -1721,3 +1721,235 @@ async fn support_sessions_carry_account_and_tenant_labels() {
     fixture_pools.close().await;
     drop(data);
 }
+
+#[tokio::test]
+async fn whsec_2026_173_password_and_refresh_receipts_revalidate_current_state() {
+    let (data, database_url, fixture_pools, fixture) = sqlite_fixture("control").await;
+    let runtime = Runtime::new(test_config(database_url.clone()));
+    runtime.start().await.unwrap();
+    seed_password_account(&fixture).await;
+    let connection = ControlConnection {
+        project_id: "project".to_owned(),
+        ..ControlConnection::default()
+    };
+
+    // Valid login + valid retry return the same live credentials.
+    let login_args = serde_json::json!({
+        "email": "person@example.test",
+        "password": "correct horse battery staple",
+    });
+    let first = runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.passwordLogin",
+            &login_args,
+            "pw-key-1",
+        )
+        .await
+        .unwrap();
+    let replay = runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.passwordLogin",
+            &login_args,
+            "pw-key-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["accessToken"], first["accessToken"]);
+    assert_eq!(replay["refreshToken"], first["refreshToken"]);
+
+    // Wrong password, missing password, and unexpected fields must never replay cached credentials.
+    for bad_args in [
+        serde_json::json!({"email": "person@example.test", "password": "wrong password"}),
+        serde_json::json!({"email": "person@example.test"}),
+        serde_json::json!({"email": "person@example.test", "password": "correct horse battery staple", "extra": true}),
+    ] {
+        assert!(
+            runtime
+                .execute_control_action(
+                    &connection,
+                    "control.auth.passwordLogin",
+                    &bad_args,
+                    "pw-key-1",
+                )
+                .await
+                .is_err(),
+            "invalid password login arguments must not return cached receipt: {bad_args}"
+        );
+    }
+
+    // Switching project auth mode to external-only blocks password receipt replay.
+    sqlx::query("UPDATE gonvex_runtime_projects SET auth_mode='firebase' WHERE id='project'")
+        .execute(&fixture)
+        .await
+        .unwrap();
+    assert!(runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.passwordLogin",
+            &login_args,
+            "pw-key-1",
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("password authentication is disabled"));
+    sqlx::query("UPDATE gonvex_runtime_projects SET auth_mode='gonvex-native' WHERE id='project'")
+        .execute(&fixture)
+        .await
+        .unwrap();
+
+    // Disabling the account blocks password receipt replay.
+    sqlx::query(&format!(
+        "UPDATE accounts SET disabled_at={NOW_MS} WHERE id='account'"
+    ))
+    .execute(&fixture)
+    .await
+    .unwrap();
+    assert!(runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.passwordLogin",
+            &login_args,
+            "pw-key-1",
+        )
+        .await
+        .is_err());
+    sqlx::query("UPDATE accounts SET disabled_at=NULL WHERE id='account'")
+        .execute(&fixture)
+        .await
+        .unwrap();
+
+    // Legacy email-keyed receipt without immutable account binding is never returned.
+    sqlx::query(
+        r#"INSERT INTO gonvex_control_idempotency
+           (project_id,subject_id,idempotency_key,kind,path,state,result,error)
+           VALUES('project',$1,'legacy-pw-key','action','control.auth.passwordLogin','completed',$2,'')"#,
+    )
+    .bind(format!("auth:{}", token_hash("person@example.test")))
+    .bind(serde_json::json!({
+        "accessToken": "gvx_session_legacy_stolen",
+        "refreshToken": "gvx_refresh_legacy_stolen",
+        "account": {"id": "account", "email": "person@example.test"},
+    }))
+    .execute(&fixture)
+    .await
+    .unwrap();
+    let fresh_after_legacy = runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.passwordLogin",
+            &login_args,
+            "legacy-pw-key",
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        fresh_after_legacy["accessToken"],
+        "gvx_session_legacy_stolen"
+    );
+
+    // Revoking the recorded session blocks password receipt replay.
+    sqlx::query(&format!(
+        "UPDATE gonvex_auth_sessions SET revoked_at={NOW_MS} WHERE token_hash=$1"
+    ))
+    .bind(token_hash(first["accessToken"].as_str().unwrap()))
+    .execute(&fixture)
+    .await
+    .unwrap();
+    assert!(runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.passwordLogin",
+            &login_args,
+            "pw-key-1",
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("no longer active"));
+
+    // Refresh replay must revalidate account liveness, exact arguments, and recorded access grant.
+    let original_refresh = fresh_after_legacy["refreshToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rotated = runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.refreshSession",
+            &serde_json::json!({"refreshToken": original_refresh}),
+            "refresh-key-1",
+        )
+        .await
+        .unwrap();
+    // Valid replay still works.
+    let replayed_refresh = runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.refreshSession",
+            &serde_json::json!({"refreshToken": original_refresh}),
+            "refresh-key-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed_refresh["accessToken"], rotated["accessToken"]);
+    assert_eq!(replayed_refresh["refreshToken"], rotated["refreshToken"]);
+
+    // Extra arguments are rejected on refresh replay.
+    assert!(runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.refreshSession",
+            &serde_json::json!({"refreshToken": original_refresh, "unexpected": 1}),
+            "refresh-key-1",
+        )
+        .await
+        .is_err());
+
+    // Disabling the account blocks refresh replay even while replacement refresh row is live.
+    sqlx::query(&format!(
+        "UPDATE accounts SET disabled_at={NOW_MS} WHERE id='account'"
+    ))
+    .execute(&fixture)
+    .await
+    .unwrap();
+    assert!(runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.refreshSession",
+            &serde_json::json!({"refreshToken": original_refresh}),
+            "refresh-key-1",
+        )
+        .await
+        .is_err());
+    sqlx::query("UPDATE accounts SET disabled_at=NULL WHERE id='account'")
+        .execute(&fixture)
+        .await
+        .unwrap();
+
+    // Revoking the recorded access session blocks refresh replay.
+    sqlx::query(&format!(
+        "UPDATE gonvex_auth_sessions SET revoked_at={NOW_MS} WHERE token_hash=$1"
+    ))
+    .bind(token_hash(rotated["accessToken"].as_str().unwrap()))
+    .execute(&fixture)
+    .await
+    .unwrap();
+    assert!(runtime
+        .execute_control_action(
+            &connection,
+            "control.auth.refreshSession",
+            &serde_json::json!({"refreshToken": original_refresh}),
+            "refresh-key-1",
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("invalid or expired refresh token"));
+
+    runtime.shutdown().await;
+    fixture_pools.close().await;
+    drop(data);
+}
