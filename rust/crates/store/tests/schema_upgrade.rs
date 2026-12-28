@@ -117,12 +117,27 @@ async fn control_schema_upgrades_an_older_layout_in_place() {
         assert!(tenant_columns.iter().any(|name| name == column), "{column}");
     }
     let project_columns = columns(&fixture, "gonvex_runtime_projects").await;
-    for column in ["test_tab", "auth_mode", "owner_email", "database_mode"] {
+    for column in [
+        "test_tab",
+        "auth_mode",
+        "owner_email",
+        "database_mode",
+        "incarnation",
+    ] {
         assert!(
             project_columns.iter().any(|name| name == column),
             "{column}"
         );
     }
+    let project_incarnation: String =
+        sqlx::query_scalar("SELECT incarnation FROM gonvex_runtime_projects WHERE id='project'")
+            .fetch_one(&fixture)
+            .await
+            .unwrap();
+    assert!(
+        !project_incarnation.is_empty(),
+        "upgraded project rows must receive a non-empty incarnation"
+    );
     assert!(columns(&fixture, "gonvex_scheduled_jobs")
         .await
         .iter()

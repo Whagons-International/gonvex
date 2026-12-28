@@ -889,7 +889,7 @@ impl ControlPlane {
     ) -> Result<bool, DatabaseError> {
         let _admission = self.pools.admit(&self.database_url).await?;
         let project_key = sqlx::query_scalar::<_, String>(
-            "SELECT project_key FROM gonvex_runtime_projects WHERE id=$1 AND status NOT IN ('deleted','disabled')",
+            "SELECT project_key FROM gonvex_runtime_projects WHERE id=$1 AND status NOT IN ('deleted','disabled','deleting')",
         )
         .bind(project_id)
         .fetch_optional(&self.reader)

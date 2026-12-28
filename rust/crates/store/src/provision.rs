@@ -181,6 +181,11 @@ const ADDITIVE_COLUMNS: &[(&str, &str, &str)] = &[
         "TEXT NOT NULL DEFAULT 'gonvex-native'",
     ),
     (
+        "gonvex_runtime_projects",
+        "incarnation",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
         "account_identities",
         "sign_in_provider",
         "TEXT NOT NULL DEFAULT ''",

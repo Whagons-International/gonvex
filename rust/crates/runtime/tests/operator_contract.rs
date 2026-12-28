@@ -429,3 +429,259 @@ async fn dashboard_sessions_follow_account_security_lifecycle() {
     runtime.shutdown().await;
     fixture_pools.close().await;
 }
+
+#[tokio::test]
+async fn whsec_2026_172_log_stream_revokes_on_key_rotation_deletion_and_recreation() {
+    use futures_util::StreamExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let control_url = gonvex_store::database_url(&data.path().join("control.db"));
+    let fixture_pools = PoolRegistry::new(PoolLimits::default());
+    let fixture = fixture_pools.pool(&control_url).await.unwrap();
+    let runtime = Runtime::new(test_config(
+        control_url.clone(),
+        gonvex_store::database_url(data.path()),
+    ));
+    runtime.start().await.unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO gonvex_runtime_projects(id,name,database_mode,status,project_key)
+           VALUES('project-a','Project A','multiTenant','active','gvx_proj_key_a_1'),
+                 ('project-b','Project B','multiTenant','active','gvx_proj_key_b_1')"#,
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+
+    async fn insert_event(pool: &sqlx::SqlitePool, project: &str, event_id: &str, ts_ms: i64) {
+        sqlx::query(
+            r#"INSERT INTO gonvex_performance_events
+               (project_id,event_id,tenant_id,account_id,kind,path,reason,outcome,error,client_received_at_ms,created_at)
+               VALUES($1,$2,'tenant','acct','query','tasks.list','','ok','',1.0,$3)"#,
+        )
+        .bind(project)
+        .bind(event_id)
+        .bind(ts_ms)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn next_text_json<S>(socket: &mut S) -> Value
+    where
+        S: futures_util::Stream<
+                Item = Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("timed out waiting for text frame")
+            .expect("stream ended early")
+            .expect("websocket error");
+        assert!(frame.is_text(), "expected text frame, got {frame:?}");
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    async fn expect_close_without_event<S>(socket: &mut S, forbidden_event_id: &str)
+    where
+        S: futures_util::Stream<
+                Item = Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(frame)) if frame.is_text() => {
+                        let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                        assert_ne!(
+                            value["log"]["operationId"].as_str(),
+                            Some(forbidden_event_id),
+                            "revoked socket must never receive {forbidden_event_id}: {value}"
+                        );
+                    }
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for revoked socket close");
+        assert!(
+            matches!(closed, Some(Ok(ref frame)) if frame.is_close()) || closed.is_none(),
+            "expected close frame, got {closed:?}"
+        );
+    }
+
+    // Seed initial event before connecting.
+    insert_event(&fixture, "project-a", "ev-1", 1_000).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = runtime.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // Unknown/malformed key is rejected with HTTP 401 on WebSocket upgrade.
+    let bad_err = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-a&key=wrong-key"
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            bad_err,
+            tokio_tungstenite::tungstenite::Error::Http(ref response)
+                if response.status() == StatusCode::UNAUTHORIZED
+        ),
+        "expected HTTP 401 on invalid key upgrade, got {bad_err:?}"
+    );
+
+    // Connect: project-a replay=1, project-a replay=0, project-a admin key, project-b unaffected.
+    let (mut sock_a_replay, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-a&key=gvx_proj_key_a_1&replay=1"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_text_json(&mut sock_a_replay).await["type"], "ready");
+    let first_log = next_text_json(&mut sock_a_replay).await;
+    assert_eq!(first_log["type"], "log");
+    assert_eq!(first_log["log"]["operationId"], "ev-1");
+
+    let (mut sock_a_live, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-a&key=gvx_proj_key_a_1&replay=0"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_text_json(&mut sock_a_live).await["type"], "ready");
+
+    let (mut sock_a_admin, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-a&key=operator-admin-key&replay=0"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_text_json(&mut sock_a_admin).await["type"], "ready");
+
+    let (mut sock_b, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-b&key=gvx_proj_key_b_1&replay=0"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_text_json(&mut sock_b).await["type"], "ready");
+
+    // Allow replay=0 streams to seed their cursor on their first tick before inserting ev-2.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    insert_event(&fixture, "project-a", "ev-2", 2_000).await;
+    assert_eq!(
+        next_text_json(&mut sock_a_replay).await["log"]["operationId"],
+        "ev-2"
+    );
+    assert_eq!(
+        next_text_json(&mut sock_a_live).await["log"]["operationId"],
+        "ev-2"
+    );
+    assert_eq!(
+        next_text_json(&mut sock_a_admin).await["log"]["operationId"],
+        "ev-2"
+    );
+
+    // Rotate project-a's key via the real operator route.
+    let (rotate_status, rotate_body) = json_response(
+        &runtime,
+        Request::post("/dev/projects/project-a/key/rotate")
+            .header("authorization", "Bearer operator-admin-key")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rotate_status, StatusCode::OK);
+    let new_key_a = rotate_body["projectKey"].as_str().unwrap().to_owned();
+    assert_ne!(new_key_a, "gvx_proj_key_a_1");
+
+    // Insert post-rotation events for both project-a and unaffected project-b.
+    insert_event(&fixture, "project-a", "ev-3", 3_000).await;
+    insert_event(&fixture, "project-b", "ev-b-1", 3_000).await;
+
+    // Both old-key sockets must close without ever delivering ev-3.
+    expect_close_without_event(&mut sock_a_replay, "ev-3").await;
+    expect_close_without_event(&mut sock_a_live, "ev-3").await;
+
+    // Admin socket on project-a and unaffected project-b socket continue receiving logs.
+    assert_eq!(
+        next_text_json(&mut sock_a_admin).await["log"]["operationId"],
+        "ev-3"
+    );
+    assert_eq!(
+        next_text_json(&mut sock_b).await["log"]["operationId"],
+        "ev-b-1"
+    );
+
+    // A socket using the new rotated key connects and receives ev-3 on replay.
+    let (mut sock_a_new, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-a&key={new_key_a}&replay=1"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_text_json(&mut sock_a_new).await["type"], "ready");
+    loop {
+        let frame = next_text_json(&mut sock_a_new).await;
+        if frame["log"]["operationId"] == "ev-3" {
+            break;
+        }
+    }
+
+    // Transitioning project-a to 'deleting' immediately revokes active project streams
+    // and rejects new handshakes even when unread rows exist.
+    sqlx::query("UPDATE gonvex_runtime_projects SET status='deleting' WHERE id='project-a'")
+        .execute(&fixture)
+        .await
+        .unwrap();
+    insert_event(&fixture, "project-a", "ev-4", 4_000).await;
+    expect_close_without_event(&mut sock_a_new, "ev-4").await;
+    expect_close_without_event(&mut sock_a_admin, "ev-4").await;
+    let deleting_err = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-a&key={new_key_a}"
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            deleting_err,
+            tokio_tungstenite::tungstenite::Error::Http(ref response)
+                if response.status() == StatusCode::UNAUTHORIZED
+        ),
+        "expected HTTP 401 on deleting project upgrade, got {deleting_err:?}"
+    );
+
+    // Same-ID deletion and recreation (even with the same project_key) mints a new
+    // incarnation and closes any socket established on the prior incarnation.
+    let (mut sock_b_recreate, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/dev/logs/stream?project=project-b&key=gvx_proj_key_b_1&replay=0"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(next_text_json(&mut sock_b_recreate).await["type"], "ready");
+    sqlx::query("DELETE FROM gonvex_runtime_projects WHERE id='project-b'")
+        .execute(&fixture)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO gonvex_runtime_projects(id,name,database_mode,status,project_key)
+           VALUES('project-b','Project B Recreated','multiTenant','active','gvx_proj_key_b_1')"#,
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    insert_event(&fixture, "project-b", "ev-b-recreated", 5_000).await;
+    expect_close_without_event(&mut sock_b, "ev-b-recreated").await;
+    expect_close_without_event(&mut sock_b_recreate, "ev-b-recreated").await;
+
+    server.abort();
+    drop(fixture);
+    runtime.shutdown().await;
+    fixture_pools.close().await;
+    drop(data);
+}
