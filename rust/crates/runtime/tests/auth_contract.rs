@@ -89,10 +89,27 @@ async fn tenant_directory_allows_project_developers_without_support_administrati
     sqlx::query(
         "INSERT INTO gonvex_runtime_projects(id,name,status,owner_email) VALUES('project','Project','active','owner@example.test'),('other','Other','active','other-owner@example.test')",
     ).execute(&fixture).await.unwrap();
-    sqlx::query("INSERT INTO accounts(id,email,name) VALUES('dev','dev@example.test','Dev')")
+    for (id, email, name) in [
+        ("owner", "owner@example.test", "Owner"),
+        ("admin", "admin@example.test", "Admin"),
+        ("dev", "dev@example.test", "Dev"),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,$3)")
+            .bind(id)
+            .bind(email)
+            .bind(name)
+            .execute(&fixture)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES($1,'project','password','gonvex-native',$2,$2,TRUE)",
+        )
+        .bind(id)
+        .bind(email)
         .execute(&fixture)
         .await
         .unwrap();
+    }
     sqlx::query(
         "INSERT INTO gonvex_project_members(project_id,email,name,role) VALUES('project','admin@example.test','Admin','admin'),('project','dev@example.test','Dev','dev'),('other','other-dev@example.test','Other developer','dev')",
     ).execute(&fixture).await.unwrap();
@@ -1318,11 +1335,20 @@ async fn concurrent_signins_complete_with_two_sql_slots() {
     );
     for i in 0..20 {
         let id = format!("account-{i}");
+        let email = format!("person{i}@example.test");
         sqlx::query(
             "INSERT INTO accounts(id,auth_realm_id,email,name) VALUES($1,'project',$2,'Person')",
         )
         .bind(&id)
-        .bind(format!("person{i}@example.test"))
+        .bind(&email)
+        .execute(&fixture)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES($1,'project','password','gonvex-native',$2,$2,TRUE)",
+        )
+        .bind(&id)
+        .bind(&email)
         .execute(&fixture)
         .await
         .unwrap();
@@ -1651,6 +1677,14 @@ async fn support_sessions_carry_account_and_tenant_labels() {
     sqlx::query(
         "INSERT INTO gonvex_runtime_projects(id,name,status,owner_email) VALUES('project','Project','active','owner@example.test'),('other','Other','active','other@example.test')",
     ).execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('owner','project','owner@example.test','Owner')")
+        .execute(&fixture)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('owner','project','password','gonvex-native','owner@example.test','owner@example.test',TRUE)")
+        .execute(&fixture)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO accounts(id,email,name) VALUES('ana','ana@example.test','Ana Mora'),('blank','','')")
         .execute(&fixture)
         .await
@@ -1719,6 +1753,321 @@ async fn support_sessions_carry_account_and_tenant_labels() {
     assert_eq!(detail["tenantName"], "Acme");
     runtime.shutdown().await;
     fixture_pools.close().await;
+    drop(data);
+}
+
+#[tokio::test]
+async fn whsec_2026_174_project_roles_require_authoritative_email_ownership() {
+    let data = tempfile::tempdir().unwrap();
+    let control_url = gonvex_store::database_url(&data.path().join("control.db"));
+    let tenant_url = gonvex_store::database_url(&data.path().join("tenant.db"));
+    let pools = PoolRegistry::new(PoolLimits::default());
+    let control = ControlPlane::connect(&control_url, pools.clone(), BTreeMap::new())
+        .await
+        .unwrap();
+    control
+        .clone()
+        .provision_tenant_database(
+            TenantRoute {
+                project_id: "project".into(),
+                tenant_id: "tenant-a".into(),
+                database_url: tenant_url.clone(),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    pools.close_database(&tenant_url).await;
+    let fixture = pools.pool(&control_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO gonvex_runtime_projects(id,name,database_mode,database_url,status,auth_mode,owner_email) VALUES('project','Project','multiTenant',$1,'active','hybrid','owner@example.test')",
+    )
+    .bind(&control_url)
+    .execute(&fixture)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gonvex_runtime_tenants(relationship_id,project_id,tenant_id,name,database_url,status) VALUES('tenant-a','project','tenant-a','Tenant A',$1,'active')",
+    )
+    .bind(&tenant_url)
+    .execute(&fixture)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gonvex_project_members(project_id,email,name,role) VALUES('project','admin@example.test','Admin','admin'),('project','dev@example.test','Dev','dev'),('project','provisioned@example.test','Provisioned','dev'),('project','legacy-demo@example.test','Legacy Demo','admin')",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gonvex_dashboard_accounts(email,name,role,password_hash) VALUES('owner@example.test','Owner','admin','unused'),('admin@example.test','Admin','standard','unused')",
+    )
+    .execute(&fixture)
+    .await
+    .unwrap();
+
+    // 1. Legitimate verified owner.
+    sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('legit-owner','project','owner@example.test','Owner')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('legit-owner','project','external-oidc','https://idp.example.test','owner-sub','owner@example.test',TRUE)")
+        .execute(&fixture).await.unwrap();
+
+    // 2. Unverified external signup claiming owner@example.test.
+    sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('unverified-owner','project','owner@example.test','Spoof')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('unverified-owner','project','external-oidc','https://idp.example.test','spoof-sub','owner@example.test',FALSE)")
+        .execute(&fixture).await.unwrap();
+
+    // 3. Account claiming admin@example.test whose only verified identity is an unrelated address.
+    sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('mismatched-admin','project','admin@example.test','Mismatch')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('mismatched-admin','project','external-oidc','https://idp.example.test','other-sub','other@example.test',TRUE)")
+        .execute(&fixture).await.unwrap();
+
+    // 4. Tenant-admin provisioned login matching a later project-role entry.
+    sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('provisioned-dev','project','provisioned@example.test','Provisioned')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('provisioned-dev','project','password','project','provisioned@example.test','provisioned@example.test',TRUE)")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_member_login_provisioning(project_id,tenant_id,email,account_id,created_by) VALUES('project','tenant-a','provisioned@example.test','provisioned-dev','legit-owner')")
+        .execute(&fixture).await.unwrap();
+
+    // 5. Pre-existing legacy demo account with synthetic verified_email=TRUE.
+    sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('legacy-demo','project','legacy-demo@example.test','Legacy Demo')")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('legacy-demo','project','password','project','legacy-demo@example.test','legacy-demo@example.test',TRUE)")
+        .execute(&fixture).await.unwrap();
+    sqlx::query("INSERT INTO gonvex_demo_accounts(project_id,account_id,tenant_id,label) VALUES('project','legacy-demo','tenant-a','demo')")
+        .execute(&fixture).await.unwrap();
+
+    let runtime = Runtime::new(test_config(control_url.clone()));
+    runtime.start().await.unwrap();
+
+    let make_conn = |id: &str, email: &str| ControlConnection {
+        project_id: "project".into(),
+        identity: Some(SessionIdentity {
+            project_id: "project".into(),
+            account: Account {
+                id: id.into(),
+                email: email.into(),
+                email_verified: true,
+                name: id.into(),
+                avatar_url: String::new(),
+                provider: "external-oidc".into(),
+            },
+        }),
+        ..ControlConnection::default()
+    };
+
+    // All unverified / mismatched / provisioned / demo principals are denied project roles.
+    for (id, email) in [
+        ("unverified-owner", "owner@example.test"),
+        ("mismatched-admin", "admin@example.test"),
+        ("provisioned-dev", "provisioned@example.test"),
+        ("legacy-demo", "legacy-demo@example.test"),
+    ] {
+        let conn = make_conn(id, email);
+        assert!(
+            matches!(
+                runtime
+                    .execute_control_query(
+                        &conn,
+                        "control.support.listTenants",
+                        &serde_json::json!({})
+                    )
+                    .await,
+                Err(ControlError::DeveloperRequired)
+            ),
+            "{id} must not satisfy Developer"
+        );
+        assert!(
+            matches!(
+                runtime
+                    .execute_control_query(
+                        &conn,
+                        "control.project.developers.list",
+                        &serde_json::json!({})
+                    )
+                    .await,
+                Err(ControlError::ProjectAdminRequired)
+            ),
+            "{id} must not satisfy ProjectAdmin"
+        );
+        let status = runtime
+            .execute_control_query(&conn, "control.developer.status", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            status["developer"], false,
+            "{id} must not report developer=true"
+        );
+
+        // Pre-minted developer grant redemption must also reject non-authoritative accounts.
+        let grant_token = format!("gvx_imp_{id}");
+        sqlx::query(&format!(
+            "INSERT INTO gonvex_impersonation_grants(id,project_id,token_hash,actor_account_id,target_account_id,tenant_id,reason,expires_at) VALUES($1,'project',$2,$3,$3,'tenant-a','developer mode',{NOW_MS}+300000)"
+        ))
+        .bind(format!("devmode_{id}"))
+        .bind(token_hash(&grant_token))
+        .bind(id)
+        .execute(&fixture)
+        .await
+        .unwrap();
+        assert!(
+            control
+                .authenticate_impersonation(&grant_token, Some("project"), Some("tenant-a"), "c1")
+                .await
+                .is_err(),
+            "{id} must not redeem developer grant"
+        );
+    }
+
+    // Native session dashboard auth must reject mismatched verified identity.
+    sqlx::query(&format!(
+        "INSERT INTO gonvex_auth_sessions(token_hash,project_id,account_id,family_id,expires_at) VALUES($1,'project','mismatched-admin','f1',{NOW_MS}+3600000),($2,'project','legit-owner','f2',{NOW_MS}+3600000)"
+    ))
+    .bind(token_hash("gvx_session_mismatched"))
+    .bind(token_hash("gvx_session_legit_owner"))
+    .execute(&fixture)
+    .await
+    .unwrap();
+    let denied_me = runtime
+        .router()
+        .oneshot(
+            Request::get("/dev/auth/me")
+                .header("authorization", "Bearer gvx_session_mismatched")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_me.status(), StatusCode::UNAUTHORIZED);
+    let allowed_me = runtime
+        .router()
+        .oneshot(
+            Request::get("/dev/auth/me")
+                .header("authorization", "Bearer gvx_session_legit_owner")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed_me.status(), StatusCode::OK);
+
+    // Legitimate verified owner succeeds on ProjectAdmin, Developer, and demo lifecycle.
+    let owner_conn = make_conn("legit-owner", "owner@example.test");
+    assert_eq!(
+        runtime
+            .execute_control_query(
+                &owner_conn,
+                "control.developer.status",
+                &serde_json::json!({})
+            )
+            .await
+            .unwrap()["developer"],
+        true
+    );
+    let tenants = runtime
+        .execute_control_query(
+            &owner_conn,
+            "control.support.listTenants",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tenants.as_array().unwrap().len(), 1);
+
+    // Demo creation must refuse role-listed addresses (owner and project members).
+    for reserved in ["owner@example.test", "dev@example.test"] {
+        let err = runtime
+            .execute_control_reducer(
+                &owner_conn,
+                "control.demos.create",
+                &serde_json::json!({
+                    "tenantId": "tenant-a",
+                    "email": reserved,
+                    "name": "Reserved Demo",
+                    "password": "demo-password-1234",
+                    "label": "demo"
+                }),
+                &format!("demo-reserved-{reserved}"),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("project role"), "{err}");
+    }
+
+    // Creating a normal demo account still works and signs into its tenant,
+    // is stored unverified, and cannot later be granted a project role.
+    let created_demo = runtime
+        .execute_control_reducer(
+            &owner_conn,
+            "control.demos.create",
+            &serde_json::json!({
+                "tenantId": "tenant-a",
+                "email": "fresh-demo@example.test",
+                "name": "Fresh Demo",
+                "password": "demo-password-1234",
+                "label": "demo"
+            }),
+            "demo-create-fresh",
+        )
+        .await
+        .unwrap();
+    let demo_account_id = created_demo["accountId"].as_str().unwrap();
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT verified_email FROM account_identities WHERE project_id='project' AND account_id=$1 AND provider='password'",
+    )
+    .bind(demo_account_id)
+    .fetch_one(&fixture)
+    .await
+    .unwrap());
+    let demo_login = runtime
+        .execute_control_action(
+            &ControlConnection {
+                project_id: "project".into(),
+                ..Default::default()
+            },
+            "control.auth.passwordLogin",
+            &serde_json::json!({"email":"fresh-demo@example.test","password":"demo-password-1234"}),
+            "demo-login-fresh",
+        )
+        .await
+        .unwrap();
+    assert_eq!(demo_login["activeTenantId"], "tenant-a");
+
+    // Granting a project role to a demo account is refused via both Control Plane and operator HTTP.
+    let invite_err = runtime
+        .execute_control_reducer(
+            &owner_conn,
+            "control.project.developers.invite",
+            &serde_json::json!({"email":"fresh-demo@example.test","name":"Demo","role":"dev"}),
+            "invite-demo-dev",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        invite_err.to_string().contains("demo accounts"),
+        "{invite_err}"
+    );
+    let http_invite = runtime
+        .router()
+        .oneshot(
+            Request::post("/dev/projects/project/members")
+                .header("authorization", "Bearer test-admin-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"email":"fresh-demo@example.test","name":"Demo","role":"dev"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_invite.status(), StatusCode::BAD_REQUEST);
+
+    runtime.shutdown().await;
+    pools.close().await;
     drop(data);
 }
 

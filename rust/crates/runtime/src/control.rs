@@ -1357,6 +1357,23 @@ impl Runtime {
             reserve_tx.commit().await?;
             return Ok(result);
         }
+        let role_reserved: bool = sqlx::query_scalar(
+            r#"SELECT
+                 EXISTS(SELECT 1 FROM gonvex_runtime_projects project
+                        WHERE project.id=$1 AND project.owner_email<>''
+                          AND lower(project.owner_email)=lower($2))
+                 OR EXISTS(SELECT 1 FROM gonvex_project_members developer
+                           WHERE developer.project_id=$1 AND lower(developer.email)=lower($2))"#,
+        )
+        .bind(&connection.project_id)
+        .bind(&email)
+        .fetch_one(&mut **reserve_tx.transaction())
+        .await?;
+        if role_reserved {
+            return Err(ControlError::InvalidArguments(
+                "email belongs to a project role and cannot be used for a demo account".to_owned(),
+            ));
+        }
         let existing = sqlx::query(
             r#"SELECT account.id,
                       EXISTS(SELECT 1 FROM gonvex_demo_accounts demo
@@ -1395,10 +1412,10 @@ impl Runtime {
         sqlx::query(
             r#"INSERT INTO account_identities
                (project_id,account_id,provider,issuer,subject,email,verified_email,updated_at)
-               VALUES($1,$2,'password',$1,$3,$3,TRUE,CAST(unixepoch('subsec')*1000 AS INTEGER))
+               VALUES($1,$2,'password',$1,$3,$3,FALSE,CAST(unixepoch('subsec')*1000 AS INTEGER))
                ON CONFLICT(project_id,provider,issuer,subject) DO UPDATE SET
                  account_id=EXCLUDED.account_id,email=EXCLUDED.email,
-                 verified_email=TRUE,updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)"#,
+                 verified_email=FALSE,updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER)"#,
         )
         .bind(&connection.project_id)
         .bind(&account_id)
@@ -2045,10 +2062,10 @@ impl Runtime {
                 .ok_or(ControlError::TenantAdminRequired)?;
             let control = self.control_plane().await?;
             if tenant.developer_session.is_some()
-                && is_project_developer_email(
+                && is_project_developer_account(
                     &control,
                     &identity.project_id,
-                    &identity.account.email,
+                    &identity.account.id,
                 )
                 .await?
             {
@@ -2072,27 +2089,14 @@ impl Runtime {
             return Err(ControlError::AdministrationDuringImpersonation);
         }
         let control = self.control_plane().await?;
-        let mut transaction = control.begin_control_transaction(true).await?;
         let roles: &[&str] = if authorization == Authorization::ProjectAdmin {
             &["owner", "admin"]
         } else {
             &["owner", "admin", "dev"]
         };
-        let allowed: bool = sqlx::query_scalar(
-            r#"SELECT EXISTS(
-                   SELECT 1 FROM gonvex_runtime_projects
-                   WHERE id=$1 AND lower(owner_email)=lower($2) AND owner_email<>''
-                   UNION ALL
-                   SELECT 1 FROM gonvex_project_members
-                   WHERE project_id=$1 AND lower(email)=lower($2) AND role IN (SELECT value FROM json_each($3))
-               )"#,
-        )
-        .bind(&connection.project_id)
-        .bind(&identity.account.email)
-        .bind(Value::from(roles.to_vec()).to_string())
-        .fetch_one(&mut **transaction.transaction())
-        .await?;
-        transaction.commit().await?;
+        let allowed = control
+            .account_has_project_role(&connection.project_id, &identity.account.id, roles)
+            .await?;
         if allowed {
             Ok(())
         } else if authorization == Authorization::ProjectAdmin {
@@ -2360,18 +2364,12 @@ impl Runtime {
             "control.developer.status" => {
                 empty_args(args)?;
                 let identity = account(connection)?;
-                let developer: bool = sqlx::query_scalar(
-                    r#"SELECT EXISTS(
-                           SELECT 1 FROM gonvex_runtime_projects
-                           WHERE id=$1 AND lower(owner_email)=lower($2)
-                           UNION ALL
-                           SELECT 1 FROM gonvex_project_members
-                           WHERE project_id=$1 AND lower(email)=lower($2)
-                       )"#,
+                let developer = gonvex_store::account_has_project_role_in_tx(
+                    transaction,
+                    &connection.project_id,
+                    &identity.account.id,
+                    &["owner", "admin", "dev"],
                 )
-                .bind(&connection.project_id)
-                .bind(&identity.account.email)
-                .fetch_one(&mut **transaction.transaction())
                 .await?;
                 Ok(serde_json::json!({
                     "developer":developer,
@@ -3157,6 +3155,23 @@ impl Runtime {
                 let role = required_string(object, "role")?;
                 if !matches!(role, "owner" | "admin" | "dev") {
                     return Err(ControlError::InvalidArguments("role is invalid".to_owned()));
+                }
+                let is_demo: bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS(
+                           SELECT 1 FROM gonvex_demo_accounts demo
+                           JOIN accounts account ON account.id=demo.account_id
+                           WHERE demo.project_id=$1 AND account.auth_realm_id=$1
+                             AND lower(account.email)=lower($2)
+                       )"#,
+                )
+                .bind(&connection.project_id)
+                .bind(&email)
+                .fetch_one(&mut **transaction.transaction())
+                .await?;
+                if is_demo {
+                    return Err(ControlError::InvalidArguments(
+                        "demo accounts cannot be granted project roles".to_owned(),
+                    ));
                 }
                 sqlx::query("INSERT INTO gonvex_project_members(project_id,email,name,role) VALUES($1,$2,$3,$4) ON CONFLICT(project_id,email) DO UPDATE SET name=EXCLUDED.name,role=EXCLUDED.role")
                     .bind(&connection.project_id).bind(email).bind(name).bind(role)
@@ -4767,31 +4782,14 @@ struct PasswordResetEligibility {
     account_email: String,
 }
 
-async fn is_project_developer_email(
+async fn is_project_developer_account(
     control: &gonvex_store::ControlPlane,
     project_id: &str,
-    email: &str,
+    account_id: &str,
 ) -> Result<bool, ControlError> {
-    let normalized = email.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return Ok(false);
-    }
-    let mut tx = control.begin_control_transaction(true).await?;
-    let allowed: bool = sqlx::query_scalar(
-        r#"SELECT EXISTS(
-               SELECT 1 FROM gonvex_runtime_projects
-               WHERE id=$1 AND owner_email<>'' AND lower(owner_email)=$2
-               UNION ALL
-               SELECT 1 FROM gonvex_project_members
-               WHERE project_id=$1 AND lower(email)=$2
-           )"#,
-    )
-    .bind(project_id)
-    .bind(&normalized)
-    .fetch_one(&mut **tx.transaction())
-    .await?;
-    tx.commit().await?;
-    Ok(allowed)
+    Ok(control
+        .account_has_project_role(project_id, account_id, &["owner", "admin", "dev"])
+        .await?)
 }
 
 async fn check_member_password_reset_eligibility(
@@ -4810,7 +4808,7 @@ async fn check_member_password_reset_eligibility(
     let route = control.resolve_tenant(project_id, tenant_id).await?;
     let mut tenant_tx = control.begin_tenant_transaction(&route, true).await?;
     let caller_rank = if caller.developer_session.is_some()
-        && is_project_developer_email(control, project_id, &caller.identity.account.email).await?
+        && is_project_developer_account(control, project_id, &caller.identity.account.id).await?
     {
         3
     } else {

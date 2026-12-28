@@ -237,6 +237,34 @@ async fn tenant_database_is_the_final_membership_authority() {
         .await
         .is_err());
 
+    // An unverified account matching a project-role email cannot redeem a developer grant.
+    sqlx::query("INSERT INTO gonvex_project_members(project_id,email,role) VALUES('project','unverified-dev@example.test','dev')")
+        .execute(&grants)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO accounts(id,auth_realm_id,email,name) VALUES('account-unverified','project','unverified-dev@example.test','Unverified')")
+        .execute(&grants)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_identities(account_id,project_id,provider,issuer,subject,email,verified_email) VALUES('account-unverified','project','firebase','https://securetoken.google.com/project','unverified-uid','unverified-dev@example.test',0)")
+        .execute(&grants)
+        .await
+        .unwrap();
+    sqlx::query(&format!("INSERT INTO gonvex_impersonation_grants(id,project_id,token_hash,actor_account_id,target_account_id,tenant_id,reason,expires_at) VALUES('devmode_unverified','project',$1,'account-unverified','account-unverified','tenant-b','developer mode',{NOW_MS}+300000)"))
+        .bind(token_hash("gvx_imp_unverified_dev"))
+        .execute(&grants)
+        .await
+        .unwrap();
+    assert!(control
+        .authenticate_impersonation(
+            "gvx_imp_unverified_dev",
+            Some("project"),
+            Some("tenant-b"),
+            "unverified-support"
+        )
+        .await
+        .is_err());
+
     control
         .ensure_reducer_idempotency(&tenant_session.route)
         .await

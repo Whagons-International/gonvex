@@ -510,6 +510,33 @@ async fn upsert_project_member(
             "project member store is unavailable",
         );
     };
+    let is_demo = sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM gonvex_demo_accounts demo
+               JOIN accounts account ON account.id=demo.account_id
+               WHERE demo.project_id=$1 AND account.auth_realm_id=$1
+                 AND lower(account.email)=lower($2)
+           )"#,
+    )
+    .bind(&project)
+    .bind(&email)
+    .fetch_one(&mut **transaction.transaction())
+    .await;
+    match is_demo {
+        Ok(true) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "demo accounts cannot be granted project roles",
+            );
+        }
+        Ok(false) => {}
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "project member store is unavailable",
+            );
+        }
+    }
     let stored = sqlx::query(
         r#"INSERT INTO gonvex_project_members(project_id,email,name,role)
            VALUES($1,$2,$3,$4)
@@ -3366,7 +3393,11 @@ pub(crate) async fn authenticate(
         if token.starts_with("gvx_session_") {
             if let Some(project) = runtime.inner.config.dashboard_auth_project_id.as_deref() {
                 if let Ok(identity) = control.load_session_identity(token, Some(project)).await {
-                    if identity.account.email_verified {
+                    if control
+                        .account_owns_canonical_email(&identity.project_id, &identity.account.id)
+                        .await
+                        .unwrap_or(false)
+                    {
                         if let Some(actor) = actor_for_email(
                             runtime,
                             &identity.account.email,
