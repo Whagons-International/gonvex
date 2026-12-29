@@ -29,7 +29,7 @@ import type { ReplicaModule } from "./definition.ts";
 import { applyTransaction, EventShare, TransactionReads, type FeedFrame } from "./feed.ts";
 import { busyFrame, compactTransaction, deltaBody, deltaFrame, deltaTail, errorFrame, needHashesFrame, readyFrame, resetFrame, serializedJsonLength, transactionFrame, watermarkFrame } from "./frames.ts";
 import { CollapsedChanges, readClock, readTransactions, type FeedTransaction } from "./log.ts";
-import { BUSY_FRAME_TYPE, type BusyReply, REPLICA_DELIVERY_VERSION, initialCompletion, initialDeliveryOnly, type InitialCompletion, type ReplicaDelivery, type ReplicaReceipt, type InitialRequestRef, type SocketOp, type SocketWork } from "./protocol.ts";
+import { BUSY_FRAME_TYPE, type BusyReply, REPLICA_DELIVERY_VERSION, initialCompletion, initialDeliveryOnly, type InitialCompletion, type ReplicaDelivery, type ReplicaReceipt, type InitialRequestRef, type SocketOp, type SocketWork, staleScopeError } from "./protocol.ts";
 import type { ScanProgress } from "./scan.ts";
 import { openReplica, sqlOf, type OpenRequest, type Subscription } from "./subscription.ts";
 import {
@@ -869,7 +869,7 @@ export class ReplicaDeliveryEngine {
 
   private subscribeQuery(socket: SocketView, snapshot: (db: StorageSession) => string, recovery: boolean): Promise<string[]> {
     return (async () => {
-      if (socket.tenant && !this.observe(socket, false)) throw new Error("stale tenant subscription scope");
+      if (socket.tenant && !this.observe(socket, false)) throw staleScopeError();
       const connection = this.connections.get(socket.connectionId);
       const initReqs = socket.initialRequests;
       if (connection && initReqs) {

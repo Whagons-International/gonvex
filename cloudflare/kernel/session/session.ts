@@ -30,7 +30,7 @@ import { SocketDelivery, type TrackedReplicas } from "../delivery/socket";
 import { recoveryOf, type RecoverySocketView, type ScopedSocketWork } from "../delivery/recovery";
 import { assertInitialState } from "./initial-state";
 import { InitialAdmission } from "./initial-admission";
-import { validRecoveryInitialRefs, sameInitialRef, initialCompletion, validInitialCompletions, validInitialRef, type InitialCompletion, type InitialCompletionStatus, type InitialRequestRef, type ReplicaDelivery, type SocketOp, type SocketWork, BUSY_MAX_ATTEMPTS, BUSY_MAX_WAIT_MS, busyReply, type BusyReply } from "../delivery/protocol";
+import { validRecoveryInitialRefs, sameInitialRef, initialCompletion, validInitialCompletions, validInitialRef, type InitialCompletion, type InitialCompletionStatus, type InitialRequestRef, type ReplicaDelivery, type SocketOp, type SocketWork, BUSY_MAX_ATTEMPTS, BUSY_MAX_WAIT_MS, busyReply, type BusyReply, isStaleScopeError } from "../delivery/protocol";
 import { ADMISSION_MAX_AGE_MS } from "../public/config";
 import { UNKNOWN_ADDRESS } from "../public/address";
 import { ADMISSION_ERROR, frameCost, publicAdmissionErrors, publicLimitErrors, runsTenantCode } from "../public/frames";
@@ -1130,7 +1130,14 @@ export class Session {
     entry.inFlight.add(tracker);
     return promise.then(
       (value) => { entry.inFlight.delete(tracker); done(); return value; },
-      (error) => { this.markTenantAmbiguous(route); entry.inFlight.delete(tracker); done(); throw error; },
+      (error) => {
+        // A socket that closes mid-request bumps the epoch first, so the tenant may refuse the frame it overtook.
+        // That answer is definite: calling it ambiguous kept the closed connection's authority charge for good.
+        if (!isStaleScopeError(error)) this.markTenantAmbiguous(route);
+        entry.inFlight.delete(tracker);
+        done();
+        throw error;
+      },
     );
   }
 

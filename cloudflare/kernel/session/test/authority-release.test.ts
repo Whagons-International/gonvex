@@ -4,6 +4,7 @@ import { LIMITS } from "../protocol";
 import type { Ports, SocketView, TenantRoute, TenantSession } from "../ports";
 import { ReplicaDeliveryEngine, type DeliveryOutlet } from "../../delivery/engine";
 import { authorityPressure } from "../../delivery/authority";
+import { staleScopeError } from "../../delivery/protocol";
 import type { ReplicaModule } from "../../delivery/definition";
 import type { StorageSession } from "../../storage/index";
 import { missingMethod } from "../../assembly/gateway";
@@ -78,7 +79,7 @@ function makePorts(options: {
       dispatch: async (socket, frame) => {
         const base = async () => {
           const eng = options.engines.get(socket.tenant!.route.tenantId)!;
-          if (!eng.observe(socket, false)) throw new Error("stale tenant subscription scope");
+          if (!eng.observe(socket, false)) throw staleScopeError();
           if (frame.type === "query.call") return [JSON.stringify({ type: "query.result", id: frame.id, path: frame.path, result: null })];
           return [];
         };
@@ -221,6 +222,37 @@ describe("0065/0069 Session terminal connection release", () => {
     await Promise.all(waitUntilWork);
     expect(events).toEqual(["reset:inflight-ws:2", "release:inflight-ws:2"]);
     expect(engine.authorityStats()).toMatchObject({ count: 0, bytes: 0, epochs: 0 });
+  });
+
+  it("releases sockets that close before the tenant has read their request", async () => {
+    const engine = createEngine("t-main");
+    const waitUntilWork: Array<Promise<unknown>> = [];
+    const deliver: Array<() => void> = [];
+    const ports = makePorts({
+      engines: new Map([["t-main", engine]]),
+      dispatchOverride: async (_socket, frame, base) => {
+        // The second request reaches the tenant only after the close has reset the connection.
+        if ((frame as { id?: string }).id === "late") await new Promise<void>((resolve) => { deliver.push(resolve); });
+        return base();
+      },
+    });
+    for (let i = 0; i < 3; i++) {
+      const session = Session.open({
+        ports, host: "gw-0", connectionId: `reload-${i}`, publicTransport: false,
+        ready: { runtimeVersion: "test", presence: false },
+        sink: { send: () => {}, close: () => {} },
+        hooks: { waitUntil: (p) => waitUntilWork.push(p) },
+      });
+      await session.receive(JSON.stringify({ type: "auth", id: "a1", project: "p", tenant: "t-main", token: "alice" }));
+      await session.receive(JSON.stringify({ type: "query.call", id: "first", path: "items.list", args: {} }));
+      const late = session.receive(JSON.stringify({ type: "query.call", id: "late", path: "items.list", args: {} }));
+      while (!deliver.length) await Promise.resolve();
+      await session.closedByPeer();
+      for (const go of deliver.splice(0)) go();
+      await late;
+      await Promise.all(waitUntilWork.splice(0));
+      expect(engine.authorityStats()).toMatchObject({ count: 0, bytes: 0, epochs: 0 });
+    }
   });
 
   it("NEVER releases authority when a tenant RPC rejects/fails or the session stalls (stays UNKNOWN)", async () => {
