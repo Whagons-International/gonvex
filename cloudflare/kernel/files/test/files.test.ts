@@ -344,6 +344,82 @@ describe("signed proxy uploads", () => {
     expect(await env.FILES.head(key)).toBeNull();
   });
 
+  /** A file as the first K13 version left it: the ticket table without the added columns, then this version's migration. */
+  async function uploadedBeforeReservations(t: ReturnType<typeof tenant>, visibility: "tenant" | "private" = "tenant") {
+    const fileId = crypto.randomUUID().replaceAll("-", "");
+    const key = objectKey("proj", t.id, fileId);
+    await env.FILES.put(key, PNG, { httpMetadata: { contentType: "image/png" } });
+    await t.within((_instance, state) => {
+      const { sql } = state.storage;
+      sql.exec("DROP TABLE _gonvex_storage_uploads");
+      sql.exec(`CREATE TABLE _gonvex_storage_uploads (
+        object_key TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', file_id TEXT NOT NULL DEFAULT '', consumed_at INTEGER
+      )`);
+      sql.exec("INSERT INTO _gonvex_storage_uploads(object_key,project_id,file_id,consumed_at) VALUES(?,?,?,?)", key, "proj", fileId, 1_792_000_000_000);
+      sql.exec(
+        `INSERT INTO _gonvex_files (id,tenant_id,owner_id,bucket,object_key,content_type,size_bytes,checksum,visibility,status,uploaded_at)
+         VALUES (?,?,?,?,?,?,?,?,?,'uploaded',?)`,
+        fileId, t.id, t.alice.memberId, config.bucket, key, "image/png", PNG.byteLength, "etag", visibility, 1_792_000_000_500,
+      );
+      new TenantFiles({
+        sql,
+        transactionSync: (closure) => state.storage.transactionSync(closure),
+        bucket: env.FILES,
+        config,
+      }).ensureSchema();
+    });
+    expect(await t.rows("SELECT reserved_size_bytes,content_type,claimed_size_bytes FROM _gonvex_storage_uploads WHERE object_key=?", key)).toEqual([
+      { reserved_size_bytes: null, content_type: null, claimed_size_bytes: null },
+    ]);
+    const url = await t.as(t.alice).call("generateDownloadUrl", { fileId }) as string;
+    return { fileId, key, url };
+  }
+
+  it("downloads a file whose upload finished before tickets carried a reservation", async () => {
+    const t = tenant();
+    const { fileId, url } = await uploadedBeforeReservations(t);
+    const response = await SELF.fetch(url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(PNG);
+    // Reading does not reopen the upload: the same key still refuses a second body.
+    const key = objectKey("proj", t.id, fileId);
+    const upload = await proxyUrl(config.publicUrl, config.secret, key, Math.floor(Date.now() / 1000) + 60, { kind: "upload" });
+    expect((await post(upload, PNG, "image/png")).status).toBe(409);
+  });
+
+  it("keeps the signature, expiry and owner checks for such a file", async () => {
+    const t = tenant();
+    const { key, url } = await uploadedBeforeReservations(t, "private");
+    const owned = await SELF.fetch(url);
+    expect(owned.status).toBe(200);
+    expect(new Uint8Array(await owned.arrayBuffer())).toEqual(PNG);
+    const exp = Math.floor(Date.now() / 1000) + 60;
+    const unbound = await proxyUrl(config.publicUrl, config.secret, key, exp, { kind: "download" });
+    const otherOwner = await proxyUrl(config.publicUrl, config.secret, key, exp, { kind: "private", ownerId: t.bob.memberId });
+    const expired = await proxyUrl(config.publicUrl, config.secret, key, 1, { kind: "private", ownerId: t.alice.memberId });
+    for (const refused of [unbound, otherOwner, expired]) expect((await SELF.fetch(refused)).status).toBe(403);
+  });
+
+  it.each([
+    ["only a reserved size", "UPDATE _gonvex_storage_uploads SET reserved_size_bytes=1024 WHERE file_id=?"],
+    ["only a content type", "UPDATE _gonvex_storage_uploads SET content_type='image/png' WHERE file_id=?"],
+    ["only a claimed size", "UPDATE _gonvex_storage_uploads SET claimed_size_bytes=1024 WHERE file_id=?"],
+    ["no claimed size", "UPDATE _gonvex_storage_uploads SET reserved_size_bytes=1024,content_type='image/png' WHERE file_id=?"],
+    ["no content type", "UPDATE _gonvex_storage_uploads SET reserved_size_bytes=1024,claimed_size_bytes=1024 WHERE file_id=?"],
+    ["no reserved size", "UPDATE _gonvex_storage_uploads SET content_type='image/png',claimed_size_bytes=1024 WHERE file_id=?"],
+    ["an unconsumed ticket", "UPDATE _gonvex_storage_uploads SET consumed_at=NULL WHERE file_id=?"],
+    ["a pending file", "UPDATE _gonvex_files SET status='pending' WHERE id=?"],
+    ["a deleted file", "UPDATE _gonvex_files SET deleted_at=1 WHERE id=?"],
+  ])("refuses the download of an old upload with %s", async (_label, change) => {
+    const t = tenant();
+    const { fileId, url } = await uploadedBeforeReservations(t);
+    await t.rows(change, fileId);
+    const response = await SELF.fetch(url);
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe("object not found");
+  });
+
   it("answers OPTIONS preflights only for valid upload signatures", async () => {
     const t = tenant();
     const target = await t.as(t.alice).call("generateUploadUrl", { size: 1, contentType: "application/octet-stream" }) as Upload;
