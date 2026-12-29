@@ -1,8 +1,9 @@
 name: UI diff policy
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+  # workflow_run always uses this file from the default branch, never the PR's version.
+  workflow_run:
+    workflows: [UI diff policy trigger]
+    types: [completed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -30,13 +31,5 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
         with:
           script: |
-            if (context.eventName === 'workflow_dispatch') {
-              if (!/^[0-9]+$/.test(process.env.PR_NUMBER || '')) throw new Error('Invalid PR number');
-              context.payload.pull_request = (await github.rest.pulls.get({ ...context.repo, pull_number: Number(process.env.PR_NUMBER) })).data;
-            }
-            const candidate = context.payload.pull_request;
-            if (candidate.state !== 'open' || candidate.draft || candidate.base.ref !== 'main') return;
-            await github.rest.repos.createCommitStatus({ ...context.repo, sha: candidate.head.sha, context: `UI merge policy / ${candidate.base.ref}`, state: 'pending', description: 'Rechecking complete changed-file diff and current UI policy' });
-            const { reconcileBrowserLabels, reconcileUiMergeStatus } = require('./scripts/pr-ui-policy.cjs');
-            await reconcileBrowserLabels({ github, context });
-            await reconcileUiMergeStatus({ github, context });
+            const { applyUiPolicy } = require('./scripts/pr-ui-policy.cjs');
+            await applyUiPolicy({ github, context, prNumber: process.env.PR_NUMBER });
