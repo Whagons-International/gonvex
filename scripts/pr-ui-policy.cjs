@@ -11,6 +11,15 @@ function classifyGonvexDiff(input) {
   return { ...diff, uiFiles, isUi: uiFiles.length > 0, classification: uiFiles.length ? 'ui' : 'non-ui',
     reason: uiFiles.length ? diff.reason : 'no dashboard UI source changed' };
 }
+// A UI PR records its browser check in its body. The evidence covers one head, so a
+// new push needs a new check. AGENTS.md describes the three lines. This repo is
+// public and a fork's author writes its body, so a fork PR never vouches for itself.
+function hasBrowserEvidence({ body, head, base }) {
+  if (!head.repo || head.repo.full_name !== base.repo?.full_name) return false;
+  const field = name => (body || '').match(new RegExp(`^${name}: *(.+?) *$`, 'm'))?.[1] ?? '';
+  const tested = field('Tested head');
+  return field('Browser-tested') === 'yes' && /^[0-9a-f]{7,40}$/.test(tested) && head.sha.startsWith(tested) && /https:\/\/\S+/.test(field('Media'));
+}
 const eligible = pr => pr.state === 'open' && !pr.draft && pr.base?.ref === 'main';
 const membership = pulls => JSON.stringify(pulls.map(pr => [pr.number, pr.head.sha, pr.base.sha, pr.body]).sort((a, b) => a[0] - b[0]));
 async function existingBlocker({ github, context }, pr) {
@@ -36,7 +45,7 @@ async function reconcileUiMergeStatus({ github, context }) {
   const sha = context.payload.pull_request.head.sha;
   const members = async () => (await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 })).filter(pr => eligible(pr) && pr.head.sha === sha && pr.base.ref === context.payload.pull_request.base.ref);
   const pulls = await members();
-  let ui = false, blocked = null;
+  let ui = false, unproven = false, blocked = null;
   for (const summary of pulls) {
     const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: summary.number })).data;
     if (membership([summary]) !== membership([pr])) throw new Error('PR changed while classifying UI policy.');
@@ -44,22 +53,23 @@ async function reconcileUiMergeStatus({ github, context }) {
     const diff = classifyGonvexDiff({ files, expectedCount: pr.changed_files });
     if (!diff.complete) throw new Error(diff.reason);
     ui ||= diff.isUi;
+    unproven ||= diff.isUi && !hasBrowserEvidence(pr);
     blocked ||= await existingBlocker({ github, context }, pr);
   }
   if (membership(pulls) !== membership(await members())) throw new Error('PR membership changed while classifying UI policy.');
   await github.rest.repos.createCommitStatus({ ...context.repo, sha, context: `UI merge policy / ${context.payload.pull_request.base.ref}`,
-    state: ui || blocked ? 'pending' : 'success',
-    description: blocked || (ui ? 'UI diff: browser evidence, AI visual review and 24h veto policy pending' : 'Complete diff: no dashboard UI source changed'),
+    state: unproven || blocked ? 'pending' : 'success',
+    description: blocked || (unproven ? 'UI diff: record a browser check of this head in the PR body (AGENTS.md)'
+      : ui ? 'UI diff: browser check recorded for this head' : 'Complete diff: no dashboard UI source changed'),
     target_url: `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}` });
 }
-async function reconcileBrowserLabels({ github, context, validate, version }) {
+async function reconcileBrowserLabels({ github, context }) {
   const pr = context.payload.pull_request;
   const labels = new Set((pr.labels || []).map(label => label.name));
   if (!eligible(pr) || [1072, 1406].includes(pr.number) || labels.has('hold')) return;
   const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number: pr.number, per_page: 100 });
   const diff = classifyGonvexDiff({ files, expectedCount: pr.changed_files });
   if (!diff.complete) throw new Error(diff.reason);
-  const result = validate({ body: pr.body || '', files, expectedCount: pr.changed_files, version, login: pr.user.login, draft: pr.draft });
   const fresh = (await github.rest.pulls.get({ ...context.repo, pull_number: pr.number })).data;
   if (fresh.state !== 'open' || fresh.draft || fresh.head.sha !== pr.head.sha || fresh.base.sha !== pr.base.sha || fresh.body !== pr.body) throw new Error('PR changed; wait for its fresh event.');
   if ((fresh.labels || []).some(label => label.name === 'hold')) return;
@@ -72,11 +82,14 @@ async function reconcileBrowserLabels({ github, context, validate, version }) {
       removed.push(name);
     }
     if (removed.length) await github.rest.issues.createComment({ ...context.repo, issue_number: pr.number,
-      body: `[Codex] Diff-only UI policy (${diff.version}) at head ${pr.head.sha}: no rendered UI source changed. Removed ${removed.map(name => '`' + name + '`').join(', ')}. Required CI, explicit holds and product-fit flags still apply.` });
+      body: `Diff-only UI policy (${diff.version}) at head ${pr.head.sha}: no rendered UI source changed. Removed ${removed.map(name => '`' + name + '`').join(', ')}. Required CI, explicit holds and product-fit flags still apply.` });
     return diff;
   }
-  if (!result.needsBrowser) return diff;
   const name = 'needs-browser-test';
+  if (hasBrowserEvidence(pr)) {
+    if (currentLabels.has(name)) await github.rest.issues.removeLabel({ ...context.repo, issue_number: pr.number, name });
+    return diff;
+  }
   try { await github.rest.issues.getLabel({ ...context.repo, name }); }
   catch (error) {
     if (error.status !== 404) throw error;

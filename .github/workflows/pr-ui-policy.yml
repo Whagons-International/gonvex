@@ -38,5 +38,5 @@ jobs:
             if (candidate.state !== 'open' || candidate.draft || candidate.base.ref !== 'main') return;
             await github.rest.repos.createCommitStatus({ ...context.repo, sha: candidate.head.sha, context: `UI merge policy / ${candidate.base.ref}`, state: 'pending', description: 'Rechecking complete changed-file diff and current UI policy' });
             const { reconcileBrowserLabels, reconcileUiMergeStatus } = require('./scripts/pr-ui-policy.cjs');
-            await reconcileBrowserLabels({ github, context, validate: () => ({ needsBrowser: true }) });
+            await reconcileBrowserLabels({ github, context });
             await reconcileUiMergeStatus({ github, context });
