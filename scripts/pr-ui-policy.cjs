@@ -111,4 +111,25 @@ async function recheckPrFormat({ github, context, validate, version }) {
     description: result.errors.length ? result.errors[0].slice(0, 140) : 'Trusted base validator: declaration and diff-only UI policy valid',
     target_url: `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}` });
 }
-module.exports = { classifyGonvexDiff, reconcileBrowserLabels, reconcileUiMergeStatus, recheckPrFormat };
+// workflow_run carries no PR for a fork, so the open PRs are matched by the head SHA that raised the event.
+async function eventPullRequests({ github, context, prNumber }) {
+  if (context.eventName === 'workflow_dispatch') {
+    if (!/^[0-9]+$/.test(prNumber || '')) throw new Error('Invalid PR number');
+    return [(await github.rest.pulls.get({ ...context.repo, pull_number: Number(prNumber) })).data];
+  }
+  const run = context.payload.workflow_run;
+  if (context.eventName !== 'workflow_run' || run?.event !== 'pull_request' || !/^[0-9a-f]{40}$/.test(run.head_sha || '')) throw new Error('Unexpected event for the UI policy.');
+  return (await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', base: 'main', per_page: 100 })).filter(pr => pr.head.sha === run.head_sha);
+}
+async function applyUiPolicy({ github, context, prNumber }) {
+  for (const { number } of await eventPullRequests({ github, context, prNumber })) {
+    // The list endpoint omits changed_files, which proves the diff is complete.
+    const pr = (await github.rest.pulls.get({ ...context.repo, pull_number: number })).data;
+    if (!eligible(pr)) continue;
+    const scoped = { github, context: { repo: context.repo, runId: context.runId, payload: { pull_request: pr } } };
+    await github.rest.repos.createCommitStatus({ ...context.repo, sha: pr.head.sha, context: `UI merge policy / ${pr.base.ref}`, state: 'pending', description: 'Rechecking complete changed-file diff and current UI policy' });
+    await reconcileBrowserLabels(scoped);
+    await reconcileUiMergeStatus(scoped);
+  }
+}
+module.exports = { applyUiPolicy, classifyGonvexDiff, reconcileBrowserLabels, reconcileUiMergeStatus, recheckPrFormat };
