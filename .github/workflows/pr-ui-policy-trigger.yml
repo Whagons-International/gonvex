@@ -1,0 +1,14 @@
+name: UI diff policy trigger
+# GitHub blocks pull_request_target on public repositories, so this workflow only announces a PR event.
+# It runs the PR's own version with no token permissions. "UI diff policy" then runs from main on workflow_run.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+permissions: {}
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "UI diff policy runs next, from main."

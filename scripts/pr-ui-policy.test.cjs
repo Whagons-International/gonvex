@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { classifyGonvexDiff, reconcileBrowserLabels, reconcileUiMergeStatus } = require('./pr-ui-policy.cjs');
+const { applyUiPolicy, classifyGonvexDiff, reconcileBrowserLabels, reconcileUiMergeStatus } = require('./pr-ui-policy.cjs');
 function fixture(files, changes = {}) {
   const pr = { number: 7, state: 'open', draft: false, base: { ref: 'main', sha: 'base', repo: { full_name: 'x/r' } }, head: { sha: 'head', repo: { full_name: 'x/r' } }, body: 'Browser-tested: no', user: { login: 'agent' }, changed_files: files.length, labels: ['needs-review', 'needs-browser-test'].map(name => ({name})), ...changes };
   const removed = [], added = [], comments = [], statuses = [];
@@ -90,4 +90,40 @@ test('an SDK-only diff passes the UI merge policy', async () => {
   const f = fixture([{filename:'packages/react/src/index.tsx'}, {filename:'rust/crates/runtime/src/control.rs'}]);
   await reconcileBrowserLabels(f); await reconcileUiMergeStatus(f);
   assert.equal(f.statuses[0].state, 'success');
+});
+
+const sha = 'a'.repeat(40);
+const event = (f, changes = {}) => ({ github: f.github, context: { repo: f.context.repo, runId: 1, eventName: 'workflow_run', payload: { workflow_run: { event: 'pull_request', head_sha: sha, pull_requests: [], ...changes } } } });
+test('a PR event reaches the policy through workflow_run and sets the final status', async () => {
+  const f = fixture([{filename:'src/backend/api.ts'}], {head:{sha,repo}});
+  await applyUiPolicy(event(f));
+  assert.deepEqual(f.statuses.map(status => [status.sha, status.state]), [[sha,'pending'],[sha,'success']]);
+  assert.deepEqual(f.removed,['needs-review','needs-browser-test']);
+});
+test('a fork PR is classified but its own body never proves a browser check', async () => {
+  const f = fixture(uiFile, {head:{sha,repo:{full_name:'fork/r'}}, body:evidence.replace('abcdef1', sha), labels:[]});
+  await applyUiPolicy(event(f));
+  assert.deepEqual(f.statuses.map(status => status.state), ['pending','pending']); assert.deepEqual(f.added,['needs-browser-test']);
+});
+test('stale heads, drafts and non-PR events set no status', async () => {
+  const f = fixture([{filename:'src/backend/api.ts'}], {head:{sha,repo}});
+  await applyUiPolicy(event(f, {head_sha:'b'.repeat(40)}));
+  await assert.rejects(applyUiPolicy(event(f, {event:'push'})), /Unexpected event/);
+  await assert.rejects(applyUiPolicy(event(f, {head_sha:'main'})), /Unexpected event/);
+  assert.deepEqual(f.statuses,[]);
+  const draft = fixture([{filename:'src/backend/api.ts'}], {head:{sha,repo}, draft:true});
+  await applyUiPolicy(event(draft)); assert.deepEqual(draft.statuses,[]);
+});
+test('a manual run takes a PR number and nothing else', async () => {
+  const f = fixture([{filename:'src/backend/api.ts'}], {head:{sha,repo}});
+  const dispatch = { github: f.github, context: { ...f.context, eventName: 'workflow_dispatch', payload: {} } };
+  await applyUiPolicy({ ...dispatch, prNumber: '7' }); assert.equal(f.statuses.at(-1).state,'success');
+  await assert.rejects(applyUiPolicy({ ...dispatch, prNumber: '7; x' }), /Invalid PR number/);
+});
+test('the policy workflow has no event that runs a PR version with a write token', () => {
+  const read = name => require('node:fs').readFileSync(require('node:path').join(__dirname, '../.github/workflows', name), 'utf8');
+  const policy = read('pr-ui-policy.yml'), trigger = read('pr-ui-policy-trigger.yml');
+  assert.doesNotMatch(policy, /^ {2}pull_request(?:_target)?:/m); assert.match(policy, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.equal(policy.match(/workflows: \[(.+)\]/)[1], trigger.match(/^name: (.+)$/m)[1]);
+  assert.match(trigger, /^permissions: \{\}$/m); assert.doesNotMatch(trigger, /secrets\.|uses:/);
 });
