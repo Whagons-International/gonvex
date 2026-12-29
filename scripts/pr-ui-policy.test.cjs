@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { classifyGonvexDiff, reconcileBrowserLabels, reconcileUiMergeStatus } = require('./pr-ui-policy.cjs');
 function fixture(files, changes = {}) {
-  const pr = { number: 7, state: 'open', draft: false, base: { ref: 'main', sha: 'base' }, head: { sha: 'head' }, body: 'Browser-tested: no', user: { login: 'agent' }, changed_files: files.length, labels: ['needs-review', 'needs-browser-test'].map(name => ({name})), ...changes };
+  const pr = { number: 7, state: 'open', draft: false, base: { ref: 'main', sha: 'base', repo: { full_name: 'x/r' } }, head: { sha: 'head', repo: { full_name: 'x/r' } }, body: 'Browser-tested: no', user: { login: 'agent' }, changed_files: files.length, labels: ['needs-review', 'needs-browser-test'].map(name => ({name})), ...changes };
   const removed = [], added = [], comments = [], statuses = [];
   const github = { paginate: async endpoint => endpoint === 'files' ? files : endpoint === 'pulls' ? [pr] : [], rest: {
     pulls: { listFiles: 'files', listReviews: 'reviews', list: 'pulls', get: async () => ({data: pr}) },
@@ -27,21 +27,24 @@ test('retired branch events leave labels and status untouched', async () => {
   assert.deepEqual(f.statuses, []);
 });
 const uiFile = [{filename:'apps/dashboard/src/pages/Task.tsx'}];
+const repo = {full_name:'x/r'};
 const evidence = 'Browser-tested: yes\r\nTested head: abcdef1\r\nMedia: https://pageup.whagons.com/f/1/after.png';
 test('a UI PR passes and loses the browser label once its body proves a check of the current head', async () => {
-  const f = fixture(uiFile, {head:{sha:'abcdef1234'}, body:evidence});
+  const f = fixture(uiFile, {head:{sha:'abcdef1234',repo}, body:evidence});
   await reconcileBrowserLabels(f); await reconcileUiMergeStatus(f);
   assert.deepEqual(f.removed,['needs-browser-test']); assert.deepEqual(f.added,[]);
   assert.equal(f.statuses[0].state,'success');
 });
 test('a UI PR stays pending and labelled without complete evidence for the current head', async () => {
-  const head = {sha:'abcdef1234'};
+  const head = {sha:'abcdef1234',repo};
   for (const changes of [
     {head, body:'Browser-tested: no'},
     {head, body:evidence.replace('yes','no')},
     {head, body:evidence.replace(/\r\nTested head: .*/,'')},
     {head, body:evidence.replace(/https.*/,'none')},
-    {head:{sha:'9999999999'}, body:evidence},
+    {head:{sha:'9999999999',repo}, body:evidence},
+    {head:{sha:'abcdef1234',repo:{full_name:'fork/r'}}, body:evidence},
+    {head:{sha:'abcdef1234',repo:null}, body:evidence},
   ]) {
     const f = fixture(uiFile, {...changes, labels:[]});
     await reconcileBrowserLabels(f); await reconcileUiMergeStatus(f);
@@ -49,7 +52,7 @@ test('a UI PR stays pending and labelled without complete evidence for the curre
   }
 });
 test('an open change request still blocks a UI PR with browser evidence', async () => {
-  const f = fixture(uiFile, {head:{sha:'abcdef1234'}, body:evidence});
+  const f = fixture(uiFile, {head:{sha:'abcdef1234',repo}, body:evidence});
   const paginate = f.github.paginate;
   f.github.paginate = async endpoint => endpoint === 'reviews' ? [{user:{login:'desarso'},state:'CHANGES_REQUESTED'}] : paginate(endpoint);
   await reconcileUiMergeStatus(f); assert.equal(f.statuses[0].state,'pending');

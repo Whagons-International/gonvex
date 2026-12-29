@@ -15,7 +15,7 @@ Source: 2026-10-18 code-quality comparison F8 (client stale generators: 35/51 fi
 - Include clearly labeled before and after screenshots in the PR description for UI changes.
 - Open ready-for-review PRs. An agent that did not write the change reviews every PR against this file, the docs it names and the code. Once its findings are resolved and required CI is green, merge without waiting for a person.
 - UI scope comes only from the complete changed-file diff through `.github/scripts/ui-diff-classifier.cjs`, including rename originals. Tests, docs, workflows, server, bridge, backend and Rust skip UI labels and browser evidence.
-- UI PRs also need a real-browser check of the current head. Record it in the PR body as three lines: `Browser-tested: yes`, `Tested head: <sha>` and `Media: <https links to the screenshots>`. The reviewing agent looks at the captures. Every push needs a fresh check.
+- UI PRs also need a real-browser check of the current head. Record it in the PR body as three lines: `Browser-tested: yes`, `Tested head: <sha>` and `Media: <https links to the screenshots>`. The reviewing agent looks at the captures. Every push needs a fresh check. The lines do not count on a PR from a fork: push its branch to this repository first.
 - Trusted automation sets UI labels and the `UI merge policy` status from the diff and those lines; agents never set them by hand. Preserve explicit holds, product-fit flags and drafts; never bypass required protection. Deployment still requires authorization.
 - Change the rules in this file only when the owner directs it.
 - Verify CI and the exact healthy dev deployment before promoting production. Follow the release checks in `scripts/release-gates.mjs` and the ordered rollout in `scripts/deploy-coolify.mjs`.

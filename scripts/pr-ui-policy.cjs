@@ -12,11 +12,13 @@ function classifyGonvexDiff(input) {
     reason: uiFiles.length ? diff.reason : 'no dashboard UI source changed' };
 }
 // A UI PR records its browser check in its body. The evidence covers one head, so a
-// new push needs a new check. AGENTS.md describes the three lines.
-function hasBrowserEvidence({ body, sha }) {
+// new push needs a new check. AGENTS.md describes the three lines. This repo is
+// public and a fork's author writes its body, so a fork PR never vouches for itself.
+function hasBrowserEvidence({ body, head, base }) {
+  if (!head.repo || head.repo.full_name !== base.repo?.full_name) return false;
   const field = name => (body || '').match(new RegExp(`^${name}: *(.+?) *$`, 'm'))?.[1] ?? '';
   const tested = field('Tested head');
-  return field('Browser-tested') === 'yes' && /^[0-9a-f]{7,40}$/.test(tested) && sha.startsWith(tested) && /https:\/\/\S+/.test(field('Media'));
+  return field('Browser-tested') === 'yes' && /^[0-9a-f]{7,40}$/.test(tested) && head.sha.startsWith(tested) && /https:\/\/\S+/.test(field('Media'));
 }
 const eligible = pr => pr.state === 'open' && !pr.draft && pr.base?.ref === 'main';
 const membership = pulls => JSON.stringify(pulls.map(pr => [pr.number, pr.head.sha, pr.base.sha, pr.body]).sort((a, b) => a[0] - b[0]));
@@ -51,7 +53,7 @@ async function reconcileUiMergeStatus({ github, context }) {
     const diff = classifyGonvexDiff({ files, expectedCount: pr.changed_files });
     if (!diff.complete) throw new Error(diff.reason);
     ui ||= diff.isUi;
-    unproven ||= diff.isUi && !hasBrowserEvidence({ body: pr.body, sha });
+    unproven ||= diff.isUi && !hasBrowserEvidence(pr);
     blocked ||= await existingBlocker({ github, context }, pr);
   }
   if (membership(pulls) !== membership(await members())) throw new Error('PR membership changed while classifying UI policy.');
@@ -84,7 +86,7 @@ async function reconcileBrowserLabels({ github, context }) {
     return diff;
   }
   const name = 'needs-browser-test';
-  if (hasBrowserEvidence({ body: pr.body, sha: pr.head.sha })) {
+  if (hasBrowserEvidence(pr)) {
     if (currentLabels.has(name)) await github.rest.issues.removeLabel({ ...context.repo, issue_number: pr.number, name });
     return diff;
   }
