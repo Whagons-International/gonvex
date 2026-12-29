@@ -260,3 +260,12 @@ export function busyReply(replies: readonly string[]): BusyReply | undefined {
   for (const text of replies) if (text.startsWith(`{"type":"${BUSY_FRAME_TYPE}"`)) return JSON.parse(text) as BusyReply;
   return undefined;
 }
+
+/**
+ * 0069: the tenant's refusal of a frame whose subscription epoch was already reset or retired. It is thrown before any
+ * tenant work starts, so the RPC is settled and its outcome is known, unlike a lost or timed-out one.
+ */
+const STALE_SCOPE = "stale tenant subscription scope";
+export const staleScopeError = (): Error => new Error(STALE_SCOPE);
+/** Matched by message: Workers RPC keeps an exception's message, not its class. */
+export const isStaleScopeError = (error: unknown): boolean => String((error as Error | undefined)?.message ?? "").includes(STALE_SCOPE);

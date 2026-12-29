@@ -53,6 +53,7 @@ import { flushReferences } from "../reducer/reference/integrity";
 import { overrunMarkerKey } from "./deadline";
 import { writeAdmissionError } from "../reducer/admission";
 import { DeliveryAdmissionError, MemberAccessChangedError } from "../delivery/authority";
+import { staleScopeError } from "../delivery/protocol";
 import { retryable } from "../reducer/errors";
 
 
@@ -354,7 +355,7 @@ export class AssemblyTenant extends ReplicaTenantObject<AssemblyTenantEnv> {
     // Every real caller supplies its current server-owned scope, including a
     // writer with no subscriptions. Its no-op commit watermark is scoped too.
     try {
-      if (socket.tenant && !socket.tenant.anonymous && !this.delivery.observe(socket, false)) throw new Error("stale tenant subscription scope");
+      if (socket.tenant && !socket.tenant.anonymous && !this.delivery.observe(socket, false)) throw staleScopeError();
     } catch (error) {
       // X17m: a stale admission refused at attach is answered like an admission refusal (the hand-off sent auth.error).
       // The frame's error returns on this RPC reply and auth.error on the commit channel, so the client may see the
