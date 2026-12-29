@@ -504,7 +504,8 @@ export class TenantFiles {
         claimed_size_bytes: row.claimed_size_bytes,
         consumed_at: row.consumed_at,
       };
-      if (row.status !== "uploaded" || !this.validProxyObject(reservation, Number(row.size_bytes), row.content_type)) return null;
+      if (row.status !== "uploaded") return null;
+      if (!this.usedBeforeReservations(reservation) && !this.validProxyObject(reservation, Number(row.size_bytes), row.content_type)) return null;
     }
     return { visibility: row.visibility, ownerId: row.owner_id, ...(row.bucket ? { bucket: row.bucket } : {}) };
   }
@@ -514,6 +515,18 @@ export class TenantFiles {
       "SELECT object_key,reserved_size_bytes,content_type,claimed_size_bytes,consumed_at FROM _gonvex_storage_uploads WHERE object_key=?",
       key,
     )[0];
+  }
+
+  /**
+   * A consumed ticket from before UPLOAD_TICKET_MIGRATIONS: all three added
+   * columns are NULL, so there is no reservation to compare the object with.
+   * No current ticket looks like this: minting always records a size and a type,
+   * and claiming requires them. Only the download of an `uploaded` file
+   * accepts it; claim, completion and finalize still refuse it.
+   */
+  private usedBeforeReservations(ticket: UploadReservation): boolean {
+    return ticket.consumed_at !== null && ticket.reserved_size_bytes === null
+      && ticket.content_type === null && ticket.claimed_size_bytes === null;
   }
 
   private validProxyObject(ticket: UploadReservation, size: number, contentType: string): boolean {

@@ -33,6 +33,8 @@ export const UPLOADS_TABLE_DDL = `CREATE TABLE IF NOT EXISTS _gonvex_storage_upl
 /**
  * Columns added after K13 shipped. Existing tickets receive NULL and are
  * refused by the claim path; only newly minted tickets carry a reservation.
+ * A file whose upload finished before then stays downloadable
+ * (`usedBeforeReservations` in tenant-files.ts).
  */
 export const UPLOAD_TICKET_MIGRATIONS = [
   ["reserved_size_bytes", "ALTER TABLE _gonvex_storage_uploads ADD COLUMN reserved_size_bytes INTEGER"],

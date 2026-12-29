@@ -73,7 +73,9 @@ headers (`accept-ranges`, `content-length`, `content-range`, `content-type`, `et
   never consume a ticket or call R2. Known- and unknown-length bodies are both capped before R2 can atomically commit
   an object; completion, HEAD finalization and download re-check the durable ceiling. Smaller bodies succeed and
   immediately finalize the row with their actual size. New upload URLs require a positive size and non-empty content
-  type. Migrated legacy tickets with no reservation or claim ceiling fail closed and must be regenerated.
+  type. Migrated legacy tickets with no reservation or claim ceiling cannot be used to upload and must be
+  regenerated. A file that is already `uploaded` stays downloadable when its consumed ticket has none of the three
+  added fields; a ticket with only some of them is refused.
 
 **Platform-forced:**
 - `store` decodes at most 32 MiB (R26): `storage content exceeds the 33554432 byte limit`. Its bytes are decoded and
@@ -91,7 +93,7 @@ headers (`accept-ranges`, `content-length`, `content-range`, `content-type`, `et
 
 `pnpm test` runs `vitest run --root kernel/files`: 44 tests in workerd with a SQLite-backed tenant object, the real
 router and a local R2 bucket. They cover uploads (reservations, single use, concurrent reuse, tenant isolation,
-legacy migration, release on failed PUT/R2, lying known-length streams, atomic invalid-request refusal, recovery
+legacy migration, downloads of files finished before it, release on failed PUT/R2, lying known-length streams, atomic invalid-request refusal, recovery
 guards on completion/finalize/download, every 403/409/413, OPTIONS,
 query errors), downloads (headers, inline allowlist, 206 ranges, HEAD, deleted files), the IB1 refusals on every route,
 finalize (Action and inside a Reducer through K04's host), `store` and its cap, direct presigned uploads, SigV4 against
